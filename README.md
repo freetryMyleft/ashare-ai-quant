@@ -10,6 +10,24 @@ A 股 AI 量化看盘与复盘台 | China A-Share AI Quant Dashboard (Qlib Alpha
 - **拟真撮合与事前风控闸门**（[trade_guard.py](dashboard/trade_guard.py)）：借鉴 RQAlpha 与 vn.py 设计，统一主板/创业板/科创板/北交所/ST 一字涨跌停与停牌拦截、单票/单板块集中度限制、单日开仓上限与回撤熔断保护。
 - **AI 模拟仓与 4 维综合复盘**（[sim_portfolio.py](dashboard/sim_portfolio.py)、[replay_engine.py](dashboard/replay_engine.py)、[auto_review.py](dashboard/auto_review.py)）：严格遵循 A 股 100 股一手、T+1、佣金与印花税规则，汇总推荐跟踪、模拟执行、历史回测与 Qlib 因子健康度给出 0~100 系统综合复盘分。
 
+## 界面预览
+
+### 1. 每日推荐股（分板块多维观察 + 23 册书 AI 复审）
+![每日推荐股](docs/screenshots/01-daily-picks.png)
+
+### 2. 个股行情与 K 线看板
+![个股与K线](docs/screenshots/02-stock-kline.png)
+
+### 3. Qlib 因子实验室（低乖离反转 RankIC 体检 + TopK-Dropout）
+![Qlib因子实验室](docs/screenshots/03-qlib-factor-lab.png)
+
+### 4. AI 自动复盘（四维系统综合复盘分）
+![AI自动复盘](docs/screenshots/04-ai-auto-review.png)
+
+## 架构与路线图
+
+详见 [五大开源量化系统综合集成蓝图（QUANT_INTEGRATION_CONTEXT.md）](dashboard/QUANT_INTEGRATION_CONTEXT.md)，记录了以 QuantConnect / LEAN 五层架构整合 Qlib、RQAlpha、Backtrader、vn.py 思路的设计与 5 年实测基线。
+
 ## 技术栈
 
 - **Python 3.14 + 标准库 + NumPy**（无需安装 `pyqlib`、`backtrader`、`rqalpha`、`vnpy` 等重型框架）
