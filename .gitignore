@@ -1,0 +1,21 @@
+# 本地行情、回测与复盘缓存（大文件）
+dashboard/.daily-picks/
+
+# 个人模拟仓账本与实盘持仓隐私
+dashboard/.sim-portfolio/
+.agents/skills/a-share-portfolio-advisor/resources/holdings.json
+
+# 电子书与大体积 PDF
+华章金融投资经典系列（DeepTutor 分册）/
+*.pdf
+
+# 嵌套独立仓库与临时工具目录
+Financial-API/
+.playwright-cli/
+
+# Python 与系统垃圾文件
+__pycache__/
+*.py[cod]
+.DS_Store
+.env
+.env.*

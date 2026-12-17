@@ -1,0 +1,1147 @@
+#!/usr/bin/env python3
+"""本地 A 股交互式看盘服务（代理已登录的 hithink-finance CLI）。"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+try:
+    from position_risk import (
+        MAX_BODY_BYTES,
+        evaluate_positions,
+        normalize_quote_ts,
+        parse_position_risk_request,
+    )
+except ImportError:
+    from dashboard.position_risk import (
+        MAX_BODY_BYTES,
+        evaluate_positions,
+        normalize_quote_ts,
+        parse_position_risk_request,
+    )
+
+try:
+    from risk_explanation import (
+        MAX_EXPLANATION_BODY_BYTES,
+        explain as explain_risk_event,
+        parse_risk_explanation_request,
+    )
+except ImportError:
+    from dashboard.risk_explanation import (
+        MAX_EXPLANATION_BODY_BYTES,
+        explain as explain_risk_event,
+        parse_risk_explanation_request,
+    )
+
+try:
+    from pick_strategy import score_stock as score_pick_stock
+except ImportError:
+    from dashboard.pick_strategy import score_stock as score_pick_stock
+
+try:
+    import ai_book_advisor
+except ImportError:
+    from dashboard import ai_book_advisor
+
+try:
+    from sim_portfolio import (
+        DEFAULT_ACCOUNT_PATH as SIM_ACCOUNT_PATH,
+        MAX_SIM_BODY_BYTES,
+        build_portfolio_view as build_sim_portfolio_view,
+        evaluate_sim_trade_risk,
+        execute_trade as execute_sim_trade,
+        generate_ai_proposals as generate_sim_proposals,
+        load_account as load_sim_account,
+        parse_sim_json_body,
+        reset_account as reset_sim_account,
+        update_position_plan as update_sim_plan,
+    )
+except ImportError:
+    from dashboard.sim_portfolio import (
+        DEFAULT_ACCOUNT_PATH as SIM_ACCOUNT_PATH,
+        MAX_SIM_BODY_BYTES,
+        build_portfolio_view as build_sim_portfolio_view,
+        evaluate_sim_trade_risk,
+        execute_trade as execute_sim_trade,
+        generate_ai_proposals as generate_sim_proposals,
+        load_account as load_sim_account,
+        parse_sim_json_body,
+        reset_account as reset_sim_account,
+        update_position_plan as update_sim_plan,
+    )
+
+BASE_DIR = Path(__file__).resolve().parent
+INDEX_PATH = BASE_DIR / "index.html"
+
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("DASHBOARD_PORT", "8787"))
+
+THSCODE_RE = re.compile(r"^[0-9A-Za-z._-]+$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+ALLOWED_BOARD_TYPES = {"all", "org", "hot_money"}
+SH_TZ = timezone(timedelta(hours=8))
+
+# 简单内存缓存：key -> (expire_monotonic, payload)
+_CACHE: dict[str, tuple[float, Any]] = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def now_sh_iso() -> str:
+    return datetime.now(SH_TZ).strftime("%Y-%m-%d %H:%M:%S %z")
+
+
+def validate_thscode(code: str) -> str:
+    cleaned = code.strip()
+    if not cleaned or len(cleaned) > 32 or not THSCODE_RE.match(cleaned):
+        raise ValueError(f"非法的标的代码: {code!r}")
+    return cleaned
+
+
+def _infer_ashare_code(raw: str) -> str | None:
+    s = raw.strip().upper()
+    if re.match(r"^\d{6}\.(SH|SZ|BJ)$", s):
+        return s
+    m = re.match(r"^(SH|SZ|BJ)[\s._-]*(\d{6})$", s)
+    if m:
+        return f"{m.group(2)}.{m.group(1)}"
+    m = re.match(r"^(\d{6})$", s)
+    if m:
+        d = m.group(1)
+        if d.startswith(("60", "68", "90", "5")):
+            return f"{d}.SH"
+        if d.startswith(("00", "20", "30", "15", "16", "18")):
+            return f"{d}.SZ"
+        if d.startswith(("4", "8", "92")):
+            return f"{d}.BJ"
+    return None
+
+
+def resolve_thscode(raw_input: str, refresh: bool = False) -> str:
+    """将用户输入的代码（如 600519）或中文股票名称（如 景旺电子）解析为标准 thscode。"""
+    cleaned = str(raw_input or "").strip()
+    if not cleaned:
+        raise ValueError("请输入要评分的股票代码或名称")
+    inferred = _infer_ashare_code(cleaned)
+    if inferred:
+        return inferred
+    if THSCODE_RE.match(cleaned):
+        return validate_thscode(cleaned).upper()
+
+    res = handle_search({"q": [cleaned]}, refresh)
+    items = [item for item in ((res or {}).get("item") or []) if isinstance(item, dict) and item.get("thscode")]
+    if not items:
+        raise ValueError(f"未找到匹配的股票或代码：{cleaned}")
+    exact = next((it for it in items if str(it.get("name") or "").strip().upper() == cleaned.upper()), None)
+    pick = exact or next((it for it in items if it.get("asset_type") == "a-share"), None) or items[0]
+    return validate_thscode(str(pick["thscode"])).upper()
+
+
+def validate_int(raw: str | None, default: int, min_val: int, max_val: int) -> int:
+    if raw is None or not raw.strip():
+        return default
+    val = int(raw.strip())
+    if val < min_val or val > max_val:
+        raise ValueError(f"整数参数超出范围 [{min_val}, {max_val}]: {val}")
+    return val
+
+
+def run_cli(args: list[str], ttl: int = 0, refresh: bool = False) -> Any:
+    """安全执行 hithink-finance CLI 并解析 JSON 输出。"""
+    cache_key = json.dumps(args, ensure_ascii=False)
+    if ttl > 0 and not refresh:
+        with _CACHE_LOCK:
+            hit = _CACHE.get(cache_key)
+            if hit and hit[0] > time.monotonic():
+                return hit[1]
+
+    cmd = ["hithink-finance", *args, "--format", "json"]
+
+    def invoke(*, bypass_worker: bool = False) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            cmd,
+            shell=False,
+            stdin=subprocess.DEVNULL,  # A background Node process must not inherit a macOS TTY.
+            capture_output=True,
+            text=True,
+            timeout=25,
+            check=False,
+            env={**os.environ, "HITHINK_FINANCE_NO_WORKER": "1"} if bypass_worker else None,
+        )
+
+    def parse_object(raw: str) -> dict[str, Any] | None:
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        return obj if isinstance(obj, dict) else None
+
+    def parse_result(proc: subprocess.CompletedProcess[str]) -> dict[str, Any]:
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        payload = parse_object(stdout) or (parse_object(stderr) if not stdout else None)
+        if payload is not None:
+            return payload
+        if "node::PlatformInit" in stderr and "Assertion failed" in stderr:
+            raise RuntimeError("行情工具启动时无法读取终端状态，请刷新重试")
+        if stdout:
+            raise RuntimeError(f"CLI 返回非 JSON 内容: {stdout[:200]}")
+        raise RuntimeError(stderr.splitlines()[0][:200] if stderr else f"CLI 未返回数据 (exit={proc.returncode})")
+
+    try:
+        proc = invoke()
+        payload = parse_result(proc)
+        if (payload.get("error") or {}).get("code") == "WORKER_BUSY":
+            # Retry one read-only request without the shared local worker.
+            proc = invoke(bypass_worker=True)
+            payload = parse_result(proc)
+    except FileNotFoundError as exc:
+        raise RuntimeError("未找到 hithink-finance 命令，请确认 CLI 已全局安装") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"CLI 调用超时: {' '.join(args[:3])}") from exc
+
+    if proc.returncode != 0 or not payload.get("ok"):
+        err = payload.get("error") or {}
+        raise RuntimeError(err.get("message") or payload.get("message") or "CLI 调用失败")
+
+    data = payload.get("data")
+    if ttl > 0:
+        with _CACHE_LOCK:
+            _CACHE[cache_key] = (time.monotonic() + ttl, data)
+    return data
+
+
+def handle_search(params: dict[str, list[str]], refresh: bool) -> Any:
+    q = (params.get("q", [""])[0] or "").strip()
+    if not q:
+        return {"item": [], "timestamp": None}
+    if len(q) > 64:
+        raise ValueError("搜索关键词过长")
+    return run_cli(["symbol", "search", "--q", q, "--limit", "12"], ttl=60, refresh=refresh)
+
+
+def is_etf_code(code: str) -> bool:
+    """判断是否为上交所/深交所场内 ETF 或 LOF 代码。"""
+    if "." not in code:
+        return False
+    digits, exch = code.split(".", 1)
+    if exch == "SH" and digits.startswith("5"):
+        return True
+    if exch == "SZ" and digits.startswith(("15", "16", "18")):
+        return True
+    return False
+
+
+def lookup_symbol_name(code: str, refresh: bool) -> str | None:
+    try:
+        res = run_cli(["symbol", "search", "--q", code.split(".", 1)[0], "--limit", "5"], ttl=300, refresh=refresh)
+        for item in (res or {}).get("item") or []:
+            if item.get("thscode") == code and item.get("name"):
+                return str(item["name"])
+    except Exception:
+        return None
+    return None
+
+
+def handle_stock(params: dict[str, list[str]], refresh: bool) -> Any:
+    code = validate_thscode(params.get("thscode", ["600519.SH"])[0])
+    days = validate_int(params.get("days", [None])[0], default=180, min_val=30, max_val=500)
+
+    end_ms = int(time.time() * 1000)
+    # 日历天约需交易日数量的 1.65 倍，再留 15 天缓冲以覆盖长假
+    start_ms = end_ms - int((days * 1.65 + 15) * 86400 * 1000)
+
+    if is_etf_code(code):
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_snap = pool.submit(run_cli, ["fund", "snapshot", "--thscode", code], 20, refresh)
+            f_name = pool.submit(lookup_symbol_name, code, refresh)
+            f_hist = pool.submit(
+                run_cli,
+                [
+                    "fund",
+                    "history",
+                    "--thscode",
+                    code,
+                    "--start-ms",
+                    str(start_ms),
+                    "--end-ms",
+                    str(end_ms),
+                ],
+                60,
+                refresh,
+            )
+            snap_data = f_snap.result()
+            etf_name = f_name.result()
+            hist_data = f_hist.result()
+
+        snap_items = (snap_data or {}).get("item") or []
+        hist_items = (hist_data or {}).get("item") or []
+        return {
+            "thscode": code,
+            "snapshot": snap_items[0] if snap_items else None,
+            "valuation": {"thscode": code, "name": etf_name} if etf_name else None,
+            "history": hist_items[-days:] if len(hist_items) > days else hist_items,
+            "history_adjust": "forward",
+            "snapshot_timestamp": (snap_data or {}).get("timestamp"),
+            "history_timestamp": (hist_data or {}).get("timestamp"),
+        }
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_snap = pool.submit(
+            run_cli, ["market", "snapshot", "--thscodes", code], 20, refresh
+        )
+        f_val = pool.submit(
+            run_cli, ["valuation", "snapshot", "--thscodes", code], 60, refresh
+        )
+        f_hist = pool.submit(
+            run_cli,
+            [
+                "market",
+                "history",
+                "--thscode",
+                code,
+                "--start-ms",
+                str(start_ms),
+                "--end-ms",
+                str(end_ms),
+                "--adjust",
+                "forward",
+            ],
+            60,
+            refresh,
+        )
+        snap_data = f_snap.result()
+        val_data = f_val.result()
+        hist_data = f_hist.result()
+
+    snap_items = (snap_data or {}).get("item") or []
+    val_items = (val_data or {}).get("item") or []
+    hist_items = (hist_data or {}).get("item") or []
+
+    return {
+        "thscode": code,
+        "snapshot": snap_items[0] if snap_items else None,
+        "valuation": val_items[0] if val_items else None,
+        "history": hist_items[-days:] if len(hist_items) > days else hist_items,
+        "history_adjust": "forward",
+        "snapshot_timestamp": (snap_data or {}).get("timestamp"),
+        "history_timestamp": (hist_data or {}).get("timestamp"),
+    }
+
+
+def handle_watchlist(params: dict[str, list[str]], refresh: bool) -> Any:
+    raw = (params.get("thscodes", [""])[0] or "").strip()
+    if not raw:
+        return {"item": [], "timestamp": None, "names": {}}
+    seen: set[str] = set()
+    codes: list[str] = []
+    for c in raw.split(","):
+        if not c.strip():
+            continue
+        code = validate_thscode(c)
+        if code not in seen:
+            seen.add(code)
+            codes.append(code)
+    if not codes:
+        return {"item": [], "timestamp": None, "names": {}}
+    if len(codes) > 100:
+        raise ValueError("单次最多查询 100 只标的")
+
+    etf_codes = [c for c in codes if is_etf_code(c)]
+    stock_codes = [c for c in codes if not is_etf_code(c)]
+    chunks = [stock_codes[i : i + 30] for i in range(0, len(stock_codes), 30)]
+
+    def fetch_stock_chunk(chunk: list[str]) -> tuple[list[Any], int | None, dict[str, str]]:
+        joined = ",".join(chunk)
+        with ThreadPoolExecutor(max_workers=2) as sub_pool:
+            f_snap = sub_pool.submit(
+                run_cli, ["market", "snapshot", "--thscodes", joined], 20, refresh
+            )
+            f_val = sub_pool.submit(
+                run_cli, ["valuation", "snapshot", "--thscodes", joined], 60, refresh
+            )
+            snap_data = f_snap.result() or {}
+            try:
+                val_data = f_val.result() or {}
+            except Exception:
+                val_data = {"item": []}
+        chunk_names = {
+            item["thscode"]: item.get("name")
+            for item in (val_data.get("item") or [])
+            if item.get("thscode") and item.get("name")
+        }
+        batch_ts = normalize_quote_ts(snap_data.get("timestamp"))
+        raw_items = snap_data.get("item") or []
+        tagged_items = [
+            {**item, "quote_ts": batch_ts} if isinstance(item, dict) else item
+            for item in raw_items
+        ]
+        return (
+            tagged_items,
+            batch_ts,
+            chunk_names,
+        )
+
+    def fetch_etf(code: str) -> tuple[list[Any], int | None, dict[str, str]]:
+        with ThreadPoolExecutor(max_workers=2) as sub_pool:
+            f_snap = sub_pool.submit(
+                run_cli, ["fund", "snapshot", "--thscode", code], 20, refresh
+            )
+            f_name = sub_pool.submit(lookup_symbol_name, code, refresh)
+            snap_data = f_snap.result() or {}
+            name = f_name.result()
+        names_map = {code: name} if name else {}
+        batch_ts = normalize_quote_ts(snap_data.get("timestamp"))
+        raw_items = snap_data.get("item") or []
+        tagged_items = [
+            {**item, "quote_ts": batch_ts} if isinstance(item, dict) else item
+            for item in raw_items
+        ]
+        return (tagged_items, batch_ts, names_map)
+
+    all_items: list[Any] = []
+    all_names: dict[str, str] = {}
+    latest_ts: int | None = None
+
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(chunks) + len(etf_codes)))) as pool:
+        futures = [pool.submit(fetch_stock_chunk, ch) for ch in chunks] + [
+            pool.submit(fetch_etf, ec) for ec in etf_codes
+        ]
+        for fut in futures:
+            items, ts, chunk_names = fut.result()
+            all_items.extend(items)
+            all_names.update(chunk_names)
+            if ts is not None and (latest_ts is None or ts > latest_ts):
+                latest_ts = ts
+
+    # 按传入顺序排序返回
+    order = {c: idx for idx, c in enumerate(codes)}
+    all_items.sort(key=lambda x: order.get(x.get("thscode", ""), 999999))
+
+    return {
+        "item": all_items,
+        "timestamp": latest_ts,
+        "names": all_names,
+    }
+
+
+def handle_limit_up(params: dict[str, list[str]], refresh: bool) -> Any:
+    size = validate_int(params.get("size", [None])[0], default=100, min_val=1, max_val=200)
+    return run_cli(["special", "limit-up-pool", "--size", str(size)], ttl=20, refresh=refresh)
+
+
+def handle_ladder(_params: dict[str, list[str]], refresh: bool) -> Any:
+    return run_cli(["special", "limit-up-ladder"], ttl=60, refresh=refresh)
+
+
+def handle_hot(params: dict[str, list[str]], refresh: bool) -> Any:
+    limit = validate_int(params.get("limit", [None])[0], default=50, min_val=1, max_val=100)
+    return run_cli(["special", "hot-stock", "--limit", str(limit)], ttl=20, refresh=refresh)
+
+
+def handle_dragon_tiger(params: dict[str, list[str]], refresh: bool) -> Any:
+    board_type = (params.get("board_type", ["all"])[0] or "all").strip()
+    if board_type not in ALLOWED_BOARD_TYPES:
+        raise ValueError(f"非法的榜单类别: {board_type!r}")
+    date_str = (params.get("date", [""])[0] or "").strip()
+    if date_str and not DATE_RE.match(date_str):
+        raise ValueError(f"非法日期格式 (需 YYYY-MM-DD): {date_str!r}")
+
+    args = ["special", "dragon-tiger", "--board-type", board_type]
+    if date_str:
+        args.extend(["--date", date_str])
+
+    data = run_cli(args, ttl=60, refresh=refresh)
+    fallback_note = None
+
+    # 盘中未传日期且当日尚未公布龙虎榜时，自动取最近上一交易日
+    if not date_str and not (data or {}).get("stock_items"):
+        ladder = run_cli(["special", "limit-up-ladder"], ttl=60, refresh=refresh)
+        date_list = ((ladder or {}).get("window") or {}).get("date_list") or []
+        today_str = datetime.now(SH_TZ).strftime("%Y-%m-%d")
+        prev_date = None
+        for d in date_list:
+            if d != today_str:
+                prev_date = d
+                break
+        if prev_date and DATE_RE.match(prev_date):
+            fb_data = run_cli(
+                ["special", "dragon-tiger", "--board-type", board_type, "--date", prev_date],
+                ttl=60,
+                refresh=refresh,
+            )
+            if (fb_data or {}).get("stock_items"):
+                data = fb_data
+                fallback_note = f"今日盘中龙虎榜尚未公布，已自动展示上一交易日（{prev_date}）数据。"
+
+    result = dict(data or {})
+    if fallback_note:
+        result["fallback_note"] = fallback_note
+    return result
+
+
+if __package__:
+    from . import review_api, review_store
+    from .daily_picks import handle as handle_daily_picks
+else:
+    import review_api, review_store
+    from daily_picks import handle as handle_daily_picks
+
+
+def _sim_today_str() -> str:
+    return datetime.now(SH_TZ).strftime("%Y-%m-%d")
+
+
+def _extract_quote_price(item: dict[str, Any]) -> float | None:
+    for key in ("last_price", "latest_price", "close_price", "price", "nav", "unit_nav"):
+        val = item.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return float(val)
+    return None
+
+
+def _extract_quote_num(item: dict[str, Any], keys: tuple[str, ...]) -> float | None:
+    for key in keys:
+        val = item.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return float(val)
+    return None
+
+
+def _extract_prev_close(item: dict[str, Any]) -> float | None:
+    for key in ("prev_price", "pre_close_price", "prev_close", "pre_close"):
+        val = item.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return float(val)
+    return None
+
+
+def _fetch_sim_quotes(codes: list[str], refresh: bool) -> dict[str, dict[str, Any]]:
+    clean_codes: list[str] = []
+    seen: set[str] = set()
+    for c in codes:
+        code = str(c or "").strip().upper()
+        if code and code not in seen:
+            seen.add(code)
+            clean_codes.append(code)
+    if not clean_codes:
+        return {}
+
+    try:
+        res = handle_watchlist({"thscodes": [",".join(clean_codes)]}, refresh)
+    except Exception:
+        return {}
+
+    names_map = (res or {}).get("names") or {}
+    quotes: dict[str, dict[str, Any]] = {}
+    for item in (res or {}).get("item") or []:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("thscode") or "").strip().upper()
+        if not code:
+            continue
+        price = _extract_quote_price(item)
+        prev_close = _extract_prev_close(item)
+        pct_change = item.get("price_change_ratio_pct")
+        if pct_change is None:
+            pct_change = item.get("change_ratio")
+        if pct_change is None and price is not None and prev_close:
+            pct_change = round((price - prev_close) / prev_close * 100, 2)
+        quotes[code] = {
+            "price": price,
+            "prev_close": prev_close,
+            "open": _extract_quote_num(item, ("open", "open_price")),
+            "high": _extract_quote_num(item, ("high", "high_price")),
+            "low": _extract_quote_num(item, ("low", "low_price")),
+            "volume": _extract_quote_num(item, ("volume", "vol")),
+            "pct_change": pct_change,
+            "name": names_map.get(code) or item.get("name"),
+        }
+    return quotes
+
+
+def _load_latest_picks_report(refresh: bool) -> dict[str, Any]:
+    # 模拟页复用当前交易周期的榜单，避免读到历史目录中的过期计划。
+    return handle_daily_picks({}, False)
+
+
+def handle_sim_account(_params: dict[str, list[str]], refresh: bool) -> Any:
+    account = load_sim_account(SIM_ACCOUNT_PATH)
+    codes = list((account.get("positions") or {}).keys())
+    quotes = _fetch_sim_quotes(codes, refresh)
+    return build_sim_portfolio_view(account, quotes, _sim_today_str())
+
+
+def handle_sim_proposals(_params: dict[str, list[str]], refresh: bool) -> Any:
+    account = load_sim_account(SIM_ACCOUNT_PATH)
+    picks_report = _load_latest_picks_report(refresh)
+    codes = list((account.get("positions") or {}).keys())
+    for item in (picks_report or {}).get("items") or []:
+        if isinstance(item, dict) and item.get("code"):
+            codes.append(str(item["code"]))
+    quotes = _fetch_sim_quotes(codes, refresh)
+    return generate_sim_proposals(account, picks_report, quotes, _sim_today_str())
+
+
+def handle_pick_score(params: dict[str, list[str]], refresh: bool) -> Any:
+    raw_code = (params.get("thscode", [""])[0] or "").strip()
+    if not raw_code:
+        raise ValueError("请输入要评分的股票代码或名称")
+    code = resolve_thscode(raw_code, refresh)
+    stock_data = handle_stock({"thscode": [code], "days": ["90"]}, refresh)
+    val = stock_data.get("valuation") or {}
+    name = str(val.get("name") or lookup_symbol_name(code, refresh) or code)
+    now = datetime.now(SH_TZ)
+    cutoff = now if (now.hour, now.minute) >= (15, 30) else now - timedelta(days=1)
+    days = run_cli(["market", "calendar"], ttl=300, refresh=refresh)["item"]
+    last = max(x["date_ms"] for x in days if x["date"] <= cutoff.strftime("%Y%m%d"))
+    history = [b for b in stock_data.get("history") or [] if b["date_ms"] <= last][-61:]
+    if not history or history[-1]["date_ms"] != last:
+        raise ValueError("缺少最近完整交易日的行情，暂不评分")
+    result = score_pick_stock(code, name, history)
+    result["as_of"] = datetime.fromtimestamp(last/1000, SH_TZ).strftime("%Y-%m-%d")
+    snap = stock_data.get("snapshot") or {}
+    live_price = _extract_quote_price(snap)
+    if live_price is not None:
+        result["live_price"] = live_price
+    return result
+
+
+def handle_pick_ai_analysis(params: dict[str, list[str]], refresh: bool) -> Any:
+    score_info = handle_pick_score(params, refresh)
+    return ai_book_advisor.analyze_single_stock(score_info, use_cache=not refresh)
+
+
+def handle_holdings(_params, _refresh):
+    path = BASE_DIR.parent / ".agents/skills/a-share-portfolio-advisor/resources/holdings.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return {"positions": data["positions"], "snapshot": data.get("broker_snapshot"),
+                "date": data["updated_at"]}
+    except (ValueError, KeyError, OSError):
+        raise ValueError("本机持仓档案不可用") from None
+
+
+API_ROUTES = {
+    "/api/review": lambda params, refresh: review_api.overview(SIM_ACCOUNT_PATH),
+    "/api/review/backtest": lambda params, refresh: review_api.replay(
+        params.get("years",["0"])[0],params.get("strategy",["all"])[0]),
+    "/api/review/qlib": lambda params, refresh: review_api.qlib_lab(
+        params.get("topk", ["5"])[0], params.get("n_drop", ["1"])[0], params.get("years", ["0"])[0], params.get("mode", ["reversal"])[0]),
+    "/api/review/ai": lambda params, refresh: review_api.ai(SIM_ACCOUNT_PATH,refresh),
+    "/api/local-holdings": handle_holdings,
+    "/api/daily-picks": handle_daily_picks,
+    "/api/pick-score": handle_pick_score,
+    "/api/pick-ai-analysis": handle_pick_ai_analysis,
+    "/api/sim/account": handle_sim_account,
+    "/api/sim/proposals": handle_sim_proposals,
+    "/api/search": handle_search,
+    "/api/stock": handle_stock,
+    "/api/watchlist": handle_watchlist,
+    "/api/limit-up": handle_limit_up,
+    "/api/ladder": handle_ladder,
+    "/api/hot": handle_hot,
+    "/api/dragon-tiger": handle_dragon_tiger,
+}
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    server_version = "HithinkDashboard/1.0"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # 仅保留精简请求日志，绝不输出任何凭据内容
+        pass
+
+    def send_json(self, status: int, body: dict[str, Any]) -> None:
+        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def send_html(self) -> None:
+        if not INDEX_PATH.exists():
+            self.send_json(404, {"ok": False, "error": "index.html 不存在"})
+            return
+        raw = INDEX_PATH.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path in ("/", "/index.html"):
+            self.send_html()
+            return
+
+        handler = API_ROUTES.get(path)
+        if not handler:
+            self.send_json(
+                404,
+                {"ok": False, "data": None, "error": "未知接口", "fetched_at": now_sh_iso()},
+            )
+            return
+
+        if (path == "/api/local-holdings" or path.startswith("/api/review")) and not self._private_view():
+            self.send_json(403, {"ok": False, "error": "仅限本机私人看盘页"})
+            return
+        if (path in ("/api/daily-picks", "/api/pick-score", "/api/pick-ai-analysis") or path.startswith("/api/sim/")) and self._is_cross_site_request():
+            self.send_json(403, {"ok": False, "error": "仅限本机看盘页"})
+            return
+        params = parse_qs(parsed.query)
+        refresh = (params.get("refresh", ["0"])[0] or "0").strip() == "1"
+        try:
+            data = handler(params, refresh)
+            self.send_json(
+                200,
+                {"ok": True, "data": data, "error": None, "fetched_at": now_sh_iso()},
+            )
+        except ValueError as exc:
+            self.send_json(
+                400,
+                {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()},
+            )
+        except Exception as exc:
+            self.send_json(
+                502,
+                {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()},
+            )
+
+    def _private_view(self):
+        port = self.server.server_port
+        return (self.headers.get("X-Dashboard-View") == "private"
+                and self.headers.get("Host","").lower() in {f"127.0.0.1:{port}", f"localhost:{port}"}
+                and not self._is_cross_site_request())
+
+    def _is_cross_site_request(self) -> bool:
+        """检查 Origin / Sec-Fetch-Site / Referer，拦截跨站请求。"""
+        host_header = (self.headers.get("Host") or "").strip().lower()
+
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site and sec_fetch_site not in ("same-origin", "same-site", "none"):
+            return True
+
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            origin_parsed = urlparse(origin)
+            if (
+                origin_parsed.scheme not in ("http", "https")
+                or not origin_parsed.netloc
+                or origin_parsed.netloc.lower() != host_header
+            ):
+                return True
+
+        referer = (self.headers.get("Referer") or "").strip()
+        if referer:
+            referer_parsed = urlparse(referer)
+            if (
+                referer_parsed.scheme not in ("http", "https")
+                or not referer_parsed.netloc
+                or referer_parsed.netloc.lower() != host_header
+            ):
+                return True
+
+        return False
+
+    def _read_json_body(
+        self,
+        *,
+        max_bytes: int,
+        require_content_type: bool,
+        oversize_status: int,
+    ) -> bytes | None:
+        content_type = (self.headers.get("Content-Type") or "").strip()
+        if require_content_type and not content_type:
+            self.send_json(
+                400,
+                {
+                    "ok": False,
+                    "data": None,
+                    "error": "Content-Type 必须为 application/json",
+                    "fetched_at": now_sh_iso(),
+                },
+            )
+            return None
+        if content_type:
+            media_type = content_type.split(";", 1)[0].strip().lower()
+            if media_type != "application/json":
+                self.send_json(
+                    400,
+                    {
+                        "ok": False,
+                        "data": None,
+                        "error": "Content-Type 必须为 application/json",
+                        "fetched_at": now_sh_iso(),
+                    },
+                )
+                return None
+
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        if not raw_len.isdigit():
+            self.send_json(
+                400,
+                {
+                    "ok": False,
+                    "data": None,
+                    "error": "缺少或非法的 Content-Length",
+                    "fetched_at": now_sh_iso(),
+                },
+            )
+            return None
+
+        content_length = int(raw_len)
+        if content_length == 0:
+            self.send_json(
+                400,
+                {"ok": False, "data": None, "error": "请求体不能为空", "fetched_at": now_sh_iso()},
+            )
+            return None
+        if content_length > max_bytes:
+            self.send_json(
+                oversize_status,
+                {"ok": False, "data": None, "error": "请求体过大", "fetched_at": now_sh_iso()},
+            )
+            return None
+
+        raw_body = self.rfile.read(content_length)
+        if len(raw_body) != content_length:
+            self.send_json(
+                400,
+                {"ok": False, "data": None, "error": "请求体不完整", "fetched_at": now_sh_iso()},
+            )
+            return None
+        return raw_body
+
+    def _handle_post_position_risk(self) -> None:
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            origin_parsed = urlparse(origin)
+            host_header = (self.headers.get("Host") or "").strip().lower()
+            if (
+                origin_parsed.scheme not in ("http", "https")
+                or not origin_parsed.netloc
+                or origin_parsed.netloc.lower() != host_header
+            ):
+                self.send_json(
+                    400,
+                    {"ok": False, "data": None, "error": "不允许跨源请求", "fetched_at": now_sh_iso()},
+                )
+                return
+
+        raw_body = self._read_json_body(
+            max_bytes=MAX_BODY_BYTES,
+            require_content_type=False,
+            oversize_status=400,
+        )
+        if raw_body is None:
+            return
+
+        try:
+            items = parse_position_risk_request(raw_body)
+            evaluated = evaluate_positions(items, int(time.time() * 1000))
+            self.send_json(
+                200,
+                {
+                    "ok": True,
+                    "data": {"items": evaluated},
+                    "error": None,
+                    "fetched_at": now_sh_iso(),
+                },
+            )
+        except ValueError as exc:
+            self.send_json(
+                400,
+                {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()},
+            )
+        except Exception:
+            self.send_json(
+                500,
+                {"ok": False, "data": None, "error": "风控评估失败", "fetched_at": now_sh_iso()},
+            )
+
+    def _handle_post_risk_explanation(self) -> None:
+        if self._is_cross_site_request():
+            self.send_json(
+                403,
+                {"ok": False, "data": None, "error": "不允许跨站请求", "fetched_at": now_sh_iso()},
+            )
+            return
+
+        raw_body = self._read_json_body(
+            max_bytes=MAX_EXPLANATION_BODY_BYTES,
+            require_content_type=True,
+            oversize_status=413,
+        )
+        if raw_body is None:
+            return
+
+        try:
+            event, period = parse_risk_explanation_request(raw_body)
+            data = explain_risk_event(event, period)
+            self.send_json(
+                200,
+                {
+                    "ok": True,
+                    "data": data,
+                    "error": None,
+                    "fetched_at": now_sh_iso(),
+                },
+            )
+        except ValueError as exc:
+            self.send_json(
+                400,
+                {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()},
+            )
+        except Exception:
+            self.send_json(
+                500,
+                {"ok": False, "data": None, "error": "风险解读生成失败", "fetched_at": now_sh_iso()},
+            )
+
+    def _handle_post_sim_trade(self) -> None:
+        if self._is_cross_site_request():
+            self.send_json(
+                403,
+                {"ok": False, "data": None, "error": "不允许跨站请求", "fetched_at": now_sh_iso()},
+            )
+            return
+
+        raw_body = self._read_json_body(
+            max_bytes=MAX_SIM_BODY_BYTES,
+            require_content_type=True,
+            oversize_status=413,
+        )
+        if raw_body is None:
+            return
+
+        try:
+            payload = parse_sim_json_body(raw_body)
+            side = payload.get("side")
+            thscode = validate_thscode(str(payload.get("thscode") or "")).upper()
+            shares = payload.get("shares")
+            price = payload.get("price")
+            name = payload.get("name") or ""
+
+            quotes_cache: dict[str, dict[str, Any]] = {}
+            if price is None or not str(name).strip():
+                quotes_cache = _fetch_sim_quotes([thscode], True)
+            q_info = quotes_cache.get(thscode) or {}
+            if price is None:
+                price = q_info.get("price")
+                if price is None:
+                    raise ValueError(f"未能获取 {thscode} 最新现价，请手动填写成交价")
+            if not str(name).strip():
+                name = q_info.get("name") or lookup_symbol_name(thscode, False) or thscode
+
+            account_before = load_sim_account(SIM_ACCOUNT_PATH)
+            today_str = _sim_today_str()
+            risk_check = evaluate_sim_trade_risk(
+                account_before,
+                side=str(side or ""),
+                thscode=thscode,
+                shares=int(shares or 0) if isinstance(shares, int) and not isinstance(shares, bool) else 100,
+                price=price,
+                quote=q_info,
+                today_str=today_str,
+            )
+            if risk_check.get("limit_blocked"):
+                raise ValueError("；".join(risk_check["reasons"]))
+            if not risk_check["allowed"] and str(payload.get("source") or "manual").strip().lower() == "ai":
+                raise ValueError("事前风控拦截：" + "；".join(risk_check["reasons"]))
+
+            res = execute_sim_trade(
+                side=side,
+                thscode=thscode,
+                name=name,
+                shares=shares,
+                price=price,
+                stop_price=payload.get("stop_price"),
+                target_price=payload.get("target_price"),
+                source=payload.get("source") or "manual",
+                strategy=payload.get("strategy") or "",
+                reason=payload.get("reason") or "",
+                review_id=review_store.validate_ref(payload.get("review_id"),thscode),
+                account_path=SIM_ACCOUNT_PATH,
+            )
+            account = res["account"]
+            held_codes = list((account.get("positions") or {}).keys())
+            all_quotes = _fetch_sim_quotes(held_codes, False) if held_codes else {}
+            if thscode in q_info:
+                all_quotes.setdefault(thscode, q_info)
+            portfolio = build_sim_portfolio_view(account, all_quotes, today_str)
+            self.send_json(
+                200,
+                {
+                    "ok": True,
+                    "data": {"trade": res["trade"], "portfolio": portfolio, "risk_check": risk_check},
+                    "error": None,
+                    "fetched_at": now_sh_iso(),
+                },
+            )
+        except ValueError as exc:
+            self.send_json(
+                400,
+                {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()},
+            )
+        except Exception:
+            self.send_json(
+                500,
+                {"ok": False, "data": None, "error": "模拟下单失败", "fetched_at": now_sh_iso()},
+            )
+
+    def _handle_post_sim_plan(self) -> None:
+        if self._is_cross_site_request():
+            self.send_json(
+                403,
+                {"ok": False, "data": None, "error": "不允许跨站请求", "fetched_at": now_sh_iso()},
+            )
+            return
+
+        raw_body = self._read_json_body(
+            max_bytes=MAX_SIM_BODY_BYTES,
+            require_content_type=True,
+            oversize_status=413,
+        )
+        if raw_body is None:
+            return
+
+        try:
+            payload = parse_sim_json_body(raw_body)
+            account = update_sim_plan(
+                thscode=payload.get("thscode") or "",
+                stop_price=payload.get("stop_price"),
+                target_price=payload.get("target_price"),
+                note=payload.get("note"),
+                account_path=SIM_ACCOUNT_PATH,
+            )
+            codes = list((account.get("positions") or {}).keys())
+            quotes = _fetch_sim_quotes(codes, False)
+            portfolio = build_sim_portfolio_view(account, quotes, _sim_today_str())
+            self.send_json(
+                200,
+                {
+                    "ok": True,
+                    "data": {"portfolio": portfolio},
+                    "error": None,
+                    "fetched_at": now_sh_iso(),
+                },
+            )
+        except ValueError as exc:
+            self.send_json(
+                400,
+                {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()},
+            )
+        except Exception:
+            self.send_json(
+                500,
+                {"ok": False, "data": None, "error": "更新止损止盈计划失败", "fetched_at": now_sh_iso()},
+            )
+
+    def _handle_post_sim_reset(self) -> None:
+        if self._is_cross_site_request():
+            self.send_json(
+                403,
+                {"ok": False, "data": None, "error": "不允许跨站请求", "fetched_at": now_sh_iso()},
+            )
+            return
+
+        raw_body = self._read_json_body(
+            max_bytes=MAX_SIM_BODY_BYTES,
+            require_content_type=True,
+            oversize_status=413,
+        )
+        if raw_body is None:
+            return
+
+        try:
+            payload = parse_sim_json_body(raw_body)
+            initial_cash = payload.get("initial_cash", 100000)
+            account = reset_sim_account(initial_cash=initial_cash, account_path=SIM_ACCOUNT_PATH)
+            portfolio = build_sim_portfolio_view(account, {}, _sim_today_str())
+            self.send_json(
+                200,
+                {
+                    "ok": True,
+                    "data": {"portfolio": portfolio},
+                    "error": None,
+                    "fetched_at": now_sh_iso(),
+                },
+            )
+        except ValueError as exc:
+            self.send_json(
+                400,
+                {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()},
+            )
+        except Exception:
+            self.send_json(
+                500,
+                {"ok": False, "data": None, "error": "重置模拟仓失败", "fetched_at": now_sh_iso()},
+            )
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/review/note":
+            if not self._private_view():
+                self.send_json(403, {"ok": False, "error": "仅限本机私人看盘页"})
+                return
+            raw = self._read_json_body(max_bytes=8192,require_content_type=True,oversize_status=413)
+            if raw is None:
+                return
+            try:
+                event = review_api.note(SIM_ACCOUNT_PATH,json.loads(raw))
+                self.send_json(200, {"ok": True, "data": event})
+            except ValueError as exc:
+                self.send_json(400, {"ok": False, "error": str(exc)})
+            except Exception:
+                self.send_json(500, {"ok": False, "error": "心得保存失败"})
+            return
+        if parsed.path == "/api/position-risk":
+            self._handle_post_position_risk()
+            return
+        if parsed.path == "/api/risk-explanation":
+            self._handle_post_risk_explanation()
+            return
+        if parsed.path == "/api/sim/trade":
+            self._handle_post_sim_trade()
+            return
+        if parsed.path == "/api/sim/plan":
+            self._handle_post_sim_plan()
+            return
+        if parsed.path == "/api/sim/reset":
+            self._handle_post_sim_reset()
+            return
+        self.send_json(
+            404,
+            {"ok": False, "data": None, "error": "未知接口", "fetched_at": now_sh_iso()},
+        )
+
+
+def main() -> None:
+    server = ThreadingHTTPServer((HOST, PORT), DashboardHandler)
+    print(f"看盘网页已启动: http://{HOST}:{PORT}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
