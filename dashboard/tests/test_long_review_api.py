@@ -63,3 +63,35 @@ class LongReviewTest(unittest.TestCase):
             api.ai(account,refresh=True,wait=True)
             self.assertEqual(len(api.ai(account)["history"]),1)
             self.assertEqual(build.call_count,2)
+
+    def test_fallback_cache_expires_only_after_cooldown(self):
+        import os
+        import time
+        account = self.root/"account.json"
+        api.overview(account)
+        with patch.dict(os.environ,RISK_NEON_CLI="1"), patch.object(auto_review,"build",side_effect=[
+            {"status":"fallback","summary":"临时故障"},{"status":"ready","summary":"已恢复"}]) as build:
+            api.ai(account,wait=True)
+            self.assertEqual(api.ai(account,wait=True)["status"],"fallback")
+            p = next((self.root/"reviews").glob("*.json"))
+            old = time.time()-901
+            os.utime(p,(old,old))
+            self.assertEqual(api.ai(account,wait=True)["status"],"ready")
+            self.assertEqual(build.call_count,2)
+
+    def test_partial_batches_must_call_prepare(self):
+        import time
+        folder = self.root/"history"/self.folder.name
+        feed.write_json(folder/"calendar.json",[1])
+        (folder/"partial.json.gz").touch()
+        with patch.object(history,"prepare",side_effect=ValueError("待补齐")) as prep:
+            with patch("dashboard.qlib_factors.evaluate_long_history") as evaluate:
+                data = api.qlib_lab(8,2,5)
+                for _ in range(100):
+                    if data["status"]!="running":
+                        break
+                    time.sleep(.01)
+                    data = api.qlib_lab(8,2,5)
+                self.assertEqual(data["status"],"error")
+                prep.assert_called_once()
+                evaluate.assert_not_called()

@@ -454,6 +454,10 @@ def backtest_topk_dropout(
     drawdown_circuit_pct: float = 20.0,
     max_daily_buys: int = 3,
     slippage_bps: float = 0.0,
+    enable_circuit_recovery: bool = True,
+    circuit_cooldown_steps: int = 3,
+    circuit_probe_scale: float = 0.5,
+    circuit_probe_steps: int = 3,
 ) -> dict[str, Any]:
     """Qlib 经典 TopK-Dropout 滚动换仓策略回测（次日开盘价换仓、A股 T+1、100股一手 + 拟真涨跌停与事前风控）。"""
     mode_norm = _validate_mode(mode)
@@ -477,6 +481,15 @@ def backtest_topk_dropout(
     max_drawdown = 0.0
     closed_trades = 0
     win_trades = 0
+    dd_guard = trade_guard.DrawdownCircuitGuard(
+        initial_equity=cash,
+        drawdown_circuit_pct=drawdown_circuit_pct,
+        drawdown_scale_pct=12.0,
+        enable_recovery=enable_circuit_recovery,
+        cooldown_steps=circuit_cooldown_steps,
+        probe_scale_factor=circuit_probe_scale,
+        probe_steps=circuit_probe_steps,
+    )
     exec_stats = {
         "blocked_limit_up": 0,
         "blocked_limit_down": 0,
@@ -484,6 +497,14 @@ def backtest_topk_dropout(
         "blocked_risk_gate": 0,
         "scaled_buys": 0,
         "drawdown_circuit_pct": drawdown_circuit_pct if enable_risk_guard else None,
+        "circuit_recovery_enabled": bool(enable_circuit_recovery) if enable_risk_guard else False,
+        "circuit_cooldown_steps": dd_guard.cooldown_steps if (enable_risk_guard and enable_circuit_recovery) else None,
+        "circuit_probe_scale": round(dd_guard.probe_scale_factor, 2) if (enable_risk_guard and enable_circuit_recovery) else None,
+        "circuit_triggers": 0,
+        "circuit_recoveries": 0,
+        "probe_buys": 0,
+        "final_risk_state": "normal" if enable_risk_guard else "disabled",
+        "final_risk_peak_equity": round(cash, 2),
     }
 
     for sig_ms in signal_dates:
@@ -614,13 +635,16 @@ def backtest_topk_dropout(
                 total_eq_est = cash + sum(p["shares"] * p["last_price"] for p in holdings.values())
                 budget = min(cash * 0.995, total_eq_est / topk)
                 if enable_risk_guard:
+                    dd_guard.check_pre_buy(total_eq_est)
                     gate = trade_guard.evaluate_pre_trade_risk(
                         code=code,
                         planned_amount=budget,
                         total_equity=total_eq_est,
-                        peak_equity=peak_equity,
+                        peak_equity=dd_guard.risk_peak_equity,
                         daily_buy_count=day_buys,
                         limits=risk_limits,
+                        circuit_open=dd_guard.is_circuit_open,
+                        scale_cap=dd_guard.position_scale_cap,
                     )
                     if not gate["allowed"]:
                         exec_stats["blocked_risk_gate"] += 1
@@ -642,6 +666,8 @@ def backtest_topk_dropout(
                     fee = _buy_fee(gross)
                 cash = round(cash - gross - fee, 2)
                 day_buys += 1
+                if enable_risk_guard:
+                    dd_guard.record_buy()
                 holdings[code] = {
                     "shares": shares,
                     "cost": (gross + fee) / shares,
@@ -681,7 +707,14 @@ def backtest_topk_dropout(
         dd = ((peak_equity - equity) / peak_equity * 100.0) if peak_equity > 0 else 0.0
         if dd > max_drawdown:
             max_drawdown = dd
+        if enable_risk_guard:
+            dd_guard.on_period_end(equity, has_holdings=bool(holdings))
         nav_curve.append({"date": exec_ymd, "equity": equity})
+
+    if enable_risk_guard:
+        exec_stats.update(dd_guard.snapshot())
+    else:
+        exec_stats["final_risk_peak_equity"] = round(peak_equity, 2)
 
     final_equity = nav_curve[-1]["equity"] if nav_curve else round(cash, 2)
     total_return_pct = round((final_equity / initial_cash - 1.0) * 100.0, 2)
@@ -720,6 +753,10 @@ def evaluate_long_history(
     drawdown_circuit_pct: float = 20.0,
     max_daily_buys: int = 3,
     slippage_bps: float = 0.0,
+    enable_circuit_recovery: bool = True,
+    circuit_cooldown_steps: int = 2,
+    circuit_probe_scale: float = 0.5,
+    circuit_probe_steps: int = 2,
     progress: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """流式扫描 1/3/5 年本地 .json.gz 历史日线，低内存计算跨牛熊 RankIC、分年度表现与 TopK-Dropout 回测。"""
@@ -810,6 +847,12 @@ def evaluate_long_history(
                 c_t = _to_finite(bars[ti].get("close_price"))
                 if not c_t or c_t <= 0:
                     continue
+                fac = compute_alpha_factors(bars[max(0, ti + 1 - 30) : ti + 1], mode=mode_norm)
+                if fac is None:
+                    continue
+                if (not clean_filter) or _passes_universe_filter(names.get(code, ""), bars, ti):
+                    cross_ranked[t_ms].append((fac["alpha_score"], code))
+                # 未来报价只用于评价，不得参与当日排名。
                 i5 = d2i.get(fut5_map[t_ms])
                 i10 = d2i.get(fut10_map[t_ms])
                 if i5 is None or i10 is None:
@@ -818,14 +861,10 @@ def evaluate_long_history(
                 c10 = _to_finite(bars[i10].get("close_price"))
                 if not c5 or not c10 or c5 <= 0 or c10 <= 0:
                     continue
-                fac = compute_alpha_factors(bars[max(0, ti + 1 - 30) : ti + 1], mode=mode_norm)
-                if fac is None:
-                    continue
                 cross_factors[t_ms].append([fac[k] for k in FACTOR_KEYS])
                 cross_fut5[t_ms].append((c5 / c_t - 1.0) * 100.0)
                 cross_fut10[t_ms].append((c10 / c_t - 1.0) * 100.0)
-                if (not clean_filter) or _passes_universe_filter(names.get(code, ""), bars, ti):
-                    cross_ranked[t_ms].append((fac["alpha_score"], code))
+
 
         if progress and (idx_file % 40 == 0 or idx_file == total_files):
             progress(f"正在流式扫描 {years} 年历史日线 {idx_file}/{total_files} 批（共 {len(sample_dates)} 个截面）...")
@@ -986,6 +1025,15 @@ def evaluate_long_history(
     max_drawdown = 0.0
     closed_trades = 0
     win_trades = 0
+    long_dd_guard = trade_guard.DrawdownCircuitGuard(
+        initial_equity=cash,
+        drawdown_circuit_pct=drawdown_circuit_pct,
+        drawdown_scale_pct=12.0,
+        enable_recovery=enable_circuit_recovery,
+        cooldown_steps=circuit_cooldown_steps,
+        probe_scale_factor=circuit_probe_scale,
+        probe_steps=circuit_probe_steps,
+    )
     exec_stats = {
         "blocked_limit_up": 0,
         "blocked_limit_down": 0,
@@ -993,6 +1041,14 @@ def evaluate_long_history(
         "blocked_risk_gate": 0,
         "scaled_buys": 0,
         "drawdown_circuit_pct": drawdown_circuit_pct if enable_risk_guard else None,
+        "circuit_recovery_enabled": bool(enable_circuit_recovery) if enable_risk_guard else False,
+        "circuit_cooldown_steps": long_dd_guard.cooldown_steps if (enable_risk_guard and enable_circuit_recovery) else None,
+        "circuit_probe_scale": round(long_dd_guard.probe_scale_factor, 2) if (enable_risk_guard and enable_circuit_recovery) else None,
+        "circuit_triggers": 0,
+        "circuit_recoveries": 0,
+        "probe_buys": 0,
+        "final_risk_state": "normal" if enable_risk_guard else "disabled",
+        "final_risk_peak_equity": round(cash, 2),
     }
     long_risk_limits = trade_guard.RiskLimits(
         max_single_position_pct=max(35.0, 100.0 / topk + 5.0),
@@ -1093,13 +1149,16 @@ def evaluate_long_history(
                 total_eq_est = cash + sum(p["shares"] * p["last_price"] for p in holdings.values())
                 budget = min(cash * 0.995, total_eq_est / topk)
                 if enable_risk_guard:
+                    long_dd_guard.check_pre_buy(total_eq_est)
                     gate = trade_guard.evaluate_pre_trade_risk(
                         code=code,
                         planned_amount=budget,
                         total_equity=total_eq_est,
-                        peak_equity=peak_equity,
+                        peak_equity=long_dd_guard.risk_peak_equity,
                         daily_buy_count=day_buys,
                         limits=long_risk_limits,
+                        circuit_open=long_dd_guard.is_circuit_open,
+                        scale_cap=long_dd_guard.position_scale_cap,
                     )
                     if not gate["allowed"]:
                         exec_stats["blocked_risk_gate"] += 1
@@ -1120,6 +1179,8 @@ def evaluate_long_history(
                     fee = _buy_fee(gross)
                 cash = round(cash - gross - fee, 2)
                 day_buys += 1
+                if enable_risk_guard:
+                    long_dd_guard.record_buy()
                 holdings[code] = {
                     "shares": shares,
                     "cost": (gross + fee) / shares,
@@ -1153,7 +1214,14 @@ def evaluate_long_history(
         dd = ((peak_equity - equity) / peak_equity * 100.0) if peak_equity > 0 else 0.0
         if dd > max_drawdown:
             max_drawdown = dd
+        if enable_risk_guard:
+            long_dd_guard.on_period_end(equity, has_holdings=bool(holdings))
         nav_curve.append({"date": e_ymd, "equity": equity})
+
+    if enable_risk_guard:
+        exec_stats.update(long_dd_guard.snapshot())
+    else:
+        exec_stats["final_risk_peak_equity"] = round(peak_equity, 2)
 
     final_equity = nav_curve[-1]["equity"] if nav_curve else round(cash, 2)
     topk_report = {

@@ -108,7 +108,7 @@ _strategies = ("all","breakout","pullback")
 def _output(folder,years):
     source = Path(__file__).parent
     key = hashlib.sha256()
-    for name in ("review_api.py","long_history.py","signal_cache.py","replay_engine.py","pick_strategy.py"):
+    for name in ("review_api.py","long_history.py","signal_cache.py","replay_engine.py","pick_strategy.py","trade_guard.py"):
         key.update((source/name).read_bytes())
     for path in sorted(folder.glob("*.json")):
         if path.name=="symbols.json" or (not years and len(path.stem)==64):
@@ -219,20 +219,34 @@ _ai_lock = threading.Lock()
 _ai_jobs = {}
 
 
+_LAB_VERSION = b"".join(Path(__file__).with_name(name).read_bytes()
+                        for name in ("qlib_factors.py","trade_guard.py","long_history.py"))
+
+
+def _lab_path(folder,output,years_int):
+    key = hashlib.sha256(output.name.encode())
+    key.update(_LAB_VERSION)
+    root = feed.CACHE / "history" / folder.name
+    inputs = [folder/"symbols.json"]
+    if years_int:
+        inputs.extend([root/"calendar.json",*sorted(root.glob("*.json.gz"))])
+    else:
+        inputs.extend(sorted(folder.glob("?"*64+".json")))
+    for path in inputs:
+        if path.exists():
+            st = path.stat()
+            key.update(f"{path.name}:{st.st_size}:{st.st_mtime_ns}".encode())
+    return folder / f"{output.name}-{key.hexdigest()[:16]}.json"
+
 def _latest_qlib_file():
-    folders = _market_files()
-    for folder in reversed(folders):
-        for yr_tag in ("5y", "3y", "1y", "0y"):
-            rev_matches = sorted(folder.glob(f"qlib-lab-reversal-{yr_tag}-*.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
-            if rev_matches:
-                return rev_matches[0]
-        for yr_tag in ("5y", "3y", "1y", "0y"):
-            matches = sorted(folder.glob(f"qlib-lab-{yr_tag}-*.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
-            if matches:
-                return matches[0]
-        legacy = sorted(folder.glob("qlib-lab-*.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
-        if legacy:
-            return legacy[0]
+    for folder in reversed(_market_files()):
+        for tag in ("5y","3y","1y","0y"):
+            paths = sorted(folder.glob(f"qlib-lab-*-{tag}-*.json"),
+                           key=lambda p:p.stat().st_mtime_ns, reverse=True)
+            for path in paths:
+                base = folder/path.stem.rsplit("-",1)[0]
+                if path == _lab_path(folder,base,int(tag[0])):
+                    return path
     return None
 
 
@@ -317,7 +331,10 @@ def ai(account_path,refresh=False,wait=False):
             path = max(root.glob(day+"-*.json"),default=None)
             if path and not refresh:
                 result = json.loads(path.read_text())
-                if result.pop("signature",None)==key:
+                # 有效报告当天复用。暂时失败后允许自动重试，避免整日锁在降级结果。
+                age = datetime.now(feed.SH).timestamp()-path.stat().st_mtime
+                retry = result.get("status")=="fallback" and os.getenv("RISK_NEON_CLI")=="1" and age>=900
+                if result.pop("signature",None)==key and not retry:
                     return dict(result,history=_history(path))
             future = Future()
             _ai_jobs[root] = future
@@ -357,10 +374,10 @@ def qlib_lab(topk="5", n_drop="1", years="0", mode="reversal"):
     else:
         import long_history, qlib_factors
 
-    key = hashlib.sha256(
-        (Path(__file__).with_name("qlib_factors.py").read_bytes() + f":{folder.name}:{mode_str}:{years_int}:{topk_int}:{drop_int}".encode())
-    ).hexdigest()[:16]
-    output = folder / f"qlib-lab-{mode_str}-{years_int}y-{topk_int}-{drop_int}-{key}.json"
+    # 行情补齐后重新计算缓存键，运行中的任务用固定参数去重。
+    output = folder / f"qlib-lab-{mode_str}-{years_int}y-{topk_int}-{drop_int}"
+    def cache_file():
+        return _lab_path(folder,output,years_int)
 
     def progress(msg):
         with _qlib_lock:
@@ -368,6 +385,7 @@ def qlib_lab(topk="5", n_drop="1", years="0", mode="reversal"):
 
     def run_job():
         try:
+            target = cache_file()
             if years_int == 0:
                 histories, names = _load_history(folder)
                 dates = sorted({b["date_ms"] for bars in histories.values() for b in bars})
@@ -378,14 +396,8 @@ def qlib_lab(topk="5", n_drop="1", years="0", mode="reversal"):
                 )
                 univ = len(histories)
             else:
-                hist_root = feed.CACHE / "history" / folder.name
-                cal_path = hist_root / "calendar.json"
-                gz_paths = sorted(hist_root.glob("*.json.gz"))
-                if cal_path.exists() and gz_paths:
-                    calendar = json.loads(cal_path.read_text(encoding="utf-8"))
-                    names = json.loads((folder / "symbols.json").read_text(encoding="utf-8"))
-                else:
-                    gz_paths, names, calendar = long_history.prepare(folder, progress)
+                gz_paths, names, calendar = long_history.prepare(folder, progress)
+                target = cache_file()
                 factor_report, topk_report = qlib_factors.evaluate_long_history(
                     gz_paths,
                     names,
@@ -410,7 +422,9 @@ def qlib_lab(topk="5", n_drop="1", years="0", mode="reversal"):
                 topk_report=topk_report,
                 message=f"已完成[{mode_label}]{'近20日' if years_int == 0 else f'近{years_int}年'} {univ} 只股票 · {factor_report['sample_days']} 个截面日的 RankIC 与 Top{topk_int}-Drop{drop_int} 体检",
             )
-            feed.write_json(output, payload)
+            if target != cache_file():
+                raise ValueError("行情已更新，请重新运行")
+            feed.write_json(target, payload)
             with _qlib_lock:
                 _qlib_jobs.pop(output, None)
         except Exception as exc:
@@ -421,8 +435,9 @@ def qlib_lab(topk="5", n_drop="1", years="0", mode="reversal"):
                 )
 
     with _qlib_lock:
-        if output.exists():
-            return json.loads(output.read_text(encoding="utf-8"))
+        cached = cache_file()
+        if cached.exists():
+            return json.loads(cached.read_text(encoding="utf-8"))
         job = _qlib_jobs.get(output)
         if job:
             if job.get("status") == "error":

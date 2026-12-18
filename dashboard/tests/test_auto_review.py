@@ -250,10 +250,22 @@ class AutoReviewTests(unittest.TestCase):
         runner.assert_not_called()
         self.assertEqual(
             set(result.keys()),
-            {"status", "generated_at", "model", "summary", "findings", "lessons", "metrics"},
+            {
+                "status",
+                "generated_at",
+                "model",
+                "summary",
+                "findings",
+                "lessons",
+                "metrics",
+                "fallback_reason",
+                "warning",
+            },
         )
         self.assertEqual(result["status"], "fallback")
         self.assertEqual(result["model"], "rules")
+        self.assertEqual(result["fallback_reason"], auto_review.FALLBACK_REASON_DISABLED)
+        self.assertEqual(result["warning"], "")
         self.assertEqual(result["generated_at"], "2026-12-17T14:00:00+08:00")
         self.assertIsInstance(result["summary"], str)
         self.assertIn("样本不足", result["summary"])
@@ -346,10 +358,14 @@ class AutoReviewTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "ready")
         self.assertEqual(result["model"], risk_explanation.NEON_CLI_MODEL)
+        self.assertIsNone(result["fallback_reason"])
+        self.assertEqual(result["warning"], "")
         self.assertEqual(len(result["findings"]), 2)
         self.assertEqual(len(result["lessons"]), 2)
 
         cmd = captured["cmd"]
+        self.assertEqual(captured["timeout_sec"],100)
+        self.assertEqual(cmd[cmd.index("--print-timeout")+1],"95s")
         self.assertIsInstance(cmd, list)
         self.assertIn("--sandbox", cmd)
         self.assertIn("--disable-slash-commands", cmd)
@@ -387,55 +403,162 @@ class AutoReviewTests(unittest.TestCase):
         labels = [s["label"] for s in result["metrics"]["replay"]["strategies"]]
         self.assertEqual(labels, ["放量突破", "缩量回踩", "策略3"])
 
-    def test_rejects_action_calls_and_falls_back(self):
-        bad_outputs = [
-            # 含喊单/买入指令
-            {
-                "summary": "当前样本不足，但建议买入热门强势方向以提升整体表现。",
-                "findings": ["回放表现稳定。"],
-                "lessons": ["持续跟踪。"],
-            },
-            # 含指令性平仓（与客观统计词“模拟平仓”区分）
-            {
-                "summary": "当前样本不足，建议平仓全部现有头寸以回避波动。",
-                "findings": ["回放表现稳定。"],
-                "lessons": ["持续跟踪。"],
-            },
-            # 含股票代码
-            {
-                "summary": "当前样本不足，重点跟踪000001.SZ的后续波动情况。",
-                "findings": ["回放表现稳定。"],
-                "lessons": ["持续跟踪。"],
-            },
-            # 含具体金额
-            {
-                "summary": "当前样本不足，单笔亏损约500元需要引起重视。",
-                "findings": ["回放表现稳定。"],
-                "lessons": ["持续跟踪。"],
-            },
-            # 样本不足却未提示样本不足
-            {
-                "summary": "整体执行表现非常稳定，策略表现符合既定预期。",
-                "findings": ["各项指标保持均衡。"],
-                "lessons": ["继续坚持原有节奏。"],
-            },
-            # 含脚本标签注入
-            {
-                "summary": "当前样本不足，复盘正常<script>alert(1)</script>。",
-                "findings": ["数据正常。"],
-                "lessons": ["保持纪律。"],
-            },
-            # 多余字段
-            {
-                "summary": "当前样本不足，复盘数据仅作参考观察。",
-                "findings": ["数据正常。"],
-                "lessons": ["保持纪律。"],
-                "extra": "forbidden",
-            },
+    def test_accepts_neutral_review_terms_and_caution_phrases(self):
+        """客观历史统计词与反面纪律警示语境不应被防喊单护栏误杀。"""
+        payload = {
+            "summary": "当前样本较少，模拟买入3笔、模拟卖出2笔，整体仍需继续积累验证。",
+            "findings": [
+                "模拟买入执行存在追高偏差，模拟平仓胜率为50%，亏损卖出样本需重点复核。",
+                "历史回放与TopK调仓表现分化，单凭短期统计不足以直接定论。",
+            ],
+            "lessons": [
+                "严格遵守事前边界，避免情绪化追涨杀跌与盲目补仓。",
+                "在样本偏少阶段切忌满仓或重仓单押，防止随意加仓破坏风险预算。",
+            ],
+        }
+
+        res = auto_review.build(
+            _make_sample_overview(sufficient=False),
+            _make_sample_replay(),
+            env={"RISK_NEON_CLI": "1"},
+            cli_runner=lambda *_a: (0, json.dumps(payload, ensure_ascii=False), ""),
+        )
+        self.assertEqual(res["status"], "ready")
+        self.assertEqual(res["model"], risk_explanation.NEON_CLI_MODEL)
+        self.assertIsNone(res["fallback_reason"])
+        self.assertEqual(res["warning"], "")
+
+    def test_extracts_json_from_wrapped_stdout_and_ansi(self):
+        """CLI 输出带开场白/结语、代码块外文本或 ANSI 转义码时应稳健解析。"""
+        payload = {
+            "summary": "当前样本不足，阶段性汇总显示成熟跟踪与模拟执行仍待持续观察。",
+            "findings": ["买点执行存在轻微偏差，模拟平仓盈亏各半。"],
+            "lessons": ["保持统一复盘口径并继续记录复盘心得。"],
+        }
+        raw_json = json.dumps(payload, ensure_ascii=False)
+        wrapped_outputs = [
+            f"好的，以下为本次复盘结果：\n```json\n{raw_json}\n```\n以上仅供参考。",
+            f"\x1b[32m复盘输出如下：\x1b[0m\n{raw_json}\n\x1b[0m完成。",
+            f"说明：数据已核对。\n{raw_json}",
         ]
 
-        for bad in bad_outputs:
-            with self.subTest(bad=bad):
+        for stdout in wrapped_outputs:
+            with self.subTest(stdout=stdout):
+                res = auto_review.build(
+                    _make_sample_overview(sufficient=False),
+                    env={"RISK_NEON_CLI": "1"},
+                    cli_runner=lambda *_a, out=stdout: (0, out, ""),
+                )
+                self.assertEqual(res["status"], "ready")
+                self.assertIsNone(res["fallback_reason"])
+                self.assertEqual(res["warning"], "")
+
+    def test_rejects_action_calls_and_falls_back(self):
+        bad_cases = [
+            # 含喊单/买入指令
+            (
+                {
+                    "summary": "当前样本不足，但建议买入热门强势方向以提升整体表现。",
+                    "findings": ["回放表现稳定。"],
+                    "lessons": ["持续跟踪。"],
+                },
+                auto_review.FALLBACK_REASON_SAFETY_GUARD_REJECTED,
+                "建议买入热门强势方向",
+            ),
+            # 含指令性模拟买入（不得被历史统计豁免绕过）
+            (
+                {
+                    "summary": "当前样本不足，建议模拟买入强势方向以验证弹性。",
+                    "findings": ["回放表现稳定。"],
+                    "lessons": ["持续跟踪。"],
+                },
+                auto_review.FALLBACK_REASON_SAFETY_GUARD_REJECTED,
+                "建议模拟买入",
+            ),
+            # 含指令性平仓（与客观统计词“模拟平仓”区分）
+            (
+                {
+                    "summary": "当前样本不足，建议平仓全部现有头寸以回避波动。",
+                    "findings": ["回放表现稳定。"],
+                    "lessons": ["持续跟踪。"],
+                },
+                auto_review.FALLBACK_REASON_SAFETY_GUARD_REJECTED,
+                "建议平仓全部现有头寸",
+            ),
+            # 含逢低抄底 / 适合重仓 / 赶紧加仓 / 应当止损离场
+            (
+                {
+                    "summary": "当前样本不足，后续可以逢低抄底并适合重仓布局。",
+                    "findings": ["回放表现稳定。"],
+                    "lessons": ["持续跟踪。"],
+                },
+                auto_review.FALLBACK_REASON_SAFETY_GUARD_REJECTED,
+                "逢低抄底",
+            ),
+            (
+                {
+                    "summary": "当前样本不足，遇到回撤应当止损离场。",
+                    "findings": ["回放表现稳定。"],
+                    "lessons": ["赶紧加仓扩大收益。"],
+                },
+                auto_review.FALLBACK_REASON_SAFETY_GUARD_REJECTED,
+                "赶紧加仓",
+            ),
+            # 含股票代码
+            (
+                {
+                    "summary": "当前样本不足，重点跟踪000001.SZ的后续波动情况。",
+                    "findings": ["回放表现稳定。"],
+                    "lessons": ["持续跟踪。"],
+                },
+                auto_review.FALLBACK_REASON_SAFETY_GUARD_REJECTED,
+                "000001.SZ",
+            ),
+            # 含具体金额
+            (
+                {
+                    "summary": "当前样本不足，单笔亏损约500元需要引起重视。",
+                    "findings": ["回放表现稳定。"],
+                    "lessons": ["持续跟踪。"],
+                },
+                auto_review.FALLBACK_REASON_SAFETY_GUARD_REJECTED,
+                "500元",
+            ),
+            # 样本不足却未提示样本不足
+            (
+                {
+                    "summary": "整体执行表现非常稳定，策略表现符合既定预期。",
+                    "findings": ["各项指标保持均衡。"],
+                    "lessons": ["继续坚持原有节奏。"],
+                },
+                auto_review.FALLBACK_REASON_MISSING_INSUFFICIENT_NOTICE,
+                "",
+            ),
+            # 含脚本标签注入
+            (
+                {
+                    "summary": "当前样本不足，复盘正常<script>alert(1)</script>。",
+                    "findings": ["数据正常。"],
+                    "lessons": ["保持纪律。"],
+                },
+                auto_review.FALLBACK_REASON_SAFETY_GUARD_REJECTED,
+                "<script>",
+            ),
+            # 多余字段
+            (
+                {
+                    "summary": "当前样本不足，复盘数据仅作参考观察。",
+                    "findings": ["数据正常。"],
+                    "lessons": ["保持纪律。"],
+                    "extra": "forbidden",
+                },
+                auto_review.FALLBACK_REASON_SCHEMA_VALIDATION_ERROR,
+                "forbidden",
+            ),
+        ]
+
+        for bad, expected_reason, secret_snippet in bad_cases:
+            with self.subTest(expected_reason=expected_reason, bad=bad):
                 def runner(_cmd, _cwd, _timeout, payload=bad):
                     return 0, json.dumps(payload, ensure_ascii=False), ""
 
@@ -446,6 +569,10 @@ class AutoReviewTests(unittest.TestCase):
                 )
                 self.assertEqual(res["status"], "fallback")
                 self.assertEqual(res["model"], "rules")
+                self.assertEqual(res["fallback_reason"], expected_reason)
+                self.assertTrue(res["warning"])
+                if secret_snippet:
+                    self.assertNotIn(secret_snippet, res["warning"])
 
     def test_sufficient_sample_accepts_model_without_insufficient_warning(self):
         def runner(_cmd, _cwd, _timeout):
@@ -467,13 +594,16 @@ class AutoReviewTests(unittest.TestCase):
         self.assertEqual(res["model"], risk_explanation.NEON_CLI_MODEL)
 
     def test_cli_failures_and_lock_busy_safely_fallback(self):
-        # 1) 非零退出码
+        # 1) 非零退出码（且不透出原始 stderr）
         res = auto_review.build(
             _make_sample_overview(),
             env={"RISK_NEON_CLI": "1"},
-            cli_runner=lambda *_a: (1, "", "err"),
+            cli_runner=lambda *_a: (2, "", "SECRET_STDERR_PATH=/Users/private"),
         )
         self.assertEqual(res["status"], "fallback")
+        self.assertEqual(res["fallback_reason"], auto_review.FALLBACK_REASON_CLI_NONZERO_EXIT)
+        self.assertIn("2", res["warning"])
+        self.assertNotIn("SECRET_STDERR_PATH", res["warning"])
 
         # 2) 超时
         def raise_timeout(*_a):
@@ -485,6 +615,8 @@ class AutoReviewTests(unittest.TestCase):
             cli_runner=raise_timeout,
         )
         self.assertEqual(res["status"], "fallback")
+        self.assertEqual(res["fallback_reason"], auto_review.FALLBACK_REASON_TIMEOUT)
+        self.assertTrue(res["warning"])
 
         # 3) 找不到 agy
         def raise_missing(*_a):
@@ -496,17 +628,36 @@ class AutoReviewTests(unittest.TestCase):
             cli_runner=raise_missing,
         )
         self.assertEqual(res["status"], "fallback")
+        self.assertEqual(res["fallback_reason"], auto_review.FALLBACK_REASON_CLI_NOT_FOUND)
+        self.assertTrue(res["warning"])
 
-        # 4) 非法 JSON / NaN / 重复键
-        for bad_stdout in ("", "not json", '{"summary": NaN, "findings": ["中"], "lessons": ["中"]}', '{"summary": "a", "summary": "b"}'):
-            res = auto_review.build(
-                _make_sample_overview(),
-                env={"RISK_NEON_CLI": "1"},
-                cli_runner=lambda *_a, out=bad_stdout: (0, out, ""),
-            )
-            self.assertEqual(res["status"], "fallback")
+        # 4) 空输出
+        res = auto_review.build(
+            _make_sample_overview(),
+            env={"RISK_NEON_CLI": "1"},
+            cli_runner=lambda *_a: (0, "   \n", ""),
+        )
+        self.assertEqual(res["status"], "fallback")
+        self.assertEqual(res["fallback_reason"], auto_review.FALLBACK_REASON_EMPTY_OUTPUT)
 
-        # 5) 并发锁被占用
+        # 5) 非法 JSON / NaN / 重复键（含带外壳包装的 NaN/重复键）
+        for bad_stdout in (
+            "not json",
+            '{"summary": NaN, "findings": ["中"], "lessons": ["中"]}',
+            '前缀 {"summary": NaN, "findings": ["中"], "lessons": ["中"]}',
+            '{"summary": "a", "summary": "b"}',
+            '```json\n{"summary": "a", "summary": "b"}\n```',
+        ):
+            with self.subTest(bad_stdout=bad_stdout):
+                res = auto_review.build(
+                    _make_sample_overview(),
+                    env={"RISK_NEON_CLI": "1"},
+                    cli_runner=lambda *_a, out=bad_stdout: (0, out, ""),
+                )
+                self.assertEqual(res["status"], "fallback")
+                self.assertEqual(res["fallback_reason"], auto_review.FALLBACK_REASON_JSON_PARSE_ERROR)
+
+        # 6) 并发锁被占用
         runner = MagicMock()
         acquired = risk_explanation._NEON_CLI_LOCK.acquire(blocking=False)
         self.assertTrue(acquired)
@@ -517,18 +668,33 @@ class AutoReviewTests(unittest.TestCase):
                 cli_runner=runner,
             )
             self.assertEqual(res["status"], "fallback")
+            self.assertEqual(res["fallback_reason"], auto_review.FALLBACK_REASON_LOCK_BUSY)
             runner.assert_not_called()
         finally:
             risk_explanation._NEON_CLI_LOCK.release()
 
-        # 6) 非法超时环境变量
+        # 7) 非法超时环境变量
         res = auto_review.build(
             _make_sample_overview(),
             env={"RISK_NEON_CLI": "1", "RISK_NEON_CLI_TIMEOUT_SEC": "999"},
             cli_runner=runner,
         )
         self.assertEqual(res["status"], "fallback")
+        self.assertEqual(res["fallback_reason"], auto_review.FALLBACK_REASON_INVALID_CONFIG)
         runner.assert_not_called()
+
+        # 8) 未预期异常
+        def raise_runtime(*_a):
+            raise RuntimeError("boom")
+
+        res = auto_review.build(
+            _make_sample_overview(),
+            env={"RISK_NEON_CLI": "1"},
+            cli_runner=raise_runtime,
+        )
+        self.assertEqual(res["status"], "fallback")
+        self.assertEqual(res["fallback_reason"], auto_review.FALLBACK_REASON_UNEXPECTED_ERROR)
+        self.assertNotIn("boom", res["warning"])
 
     def test_empty_and_dirty_inputs_are_safe(self):
         dirty_overview = {
@@ -552,6 +718,136 @@ class AutoReviewTests(unittest.TestCase):
         self.assertFalse(res_dirty["metrics"]["replay"]["available"])
         self.assertEqual(res_dirty["metrics"]["tracking"]["matured"]["1d"]["count"], 0)
         self.assertEqual(res_dirty["metrics"]["execution_deviation"]["matched_buys"], 0)
+
+    def test_neon_failure_falls_back_to_local_llm_with_anonymization_and_think_strip(self):
+        captured: dict[str, object] = {}
+
+        def fake_transport(endpoint, headers, body, timeout_sec):
+            captured["endpoint"] = endpoint
+            captured["headers"] = headers
+            captured["body"] = body
+            captured["timeout_sec"] = timeout_sec
+            content_json = json.dumps(
+                {
+                    "summary": "当前样本不足，模拟买入3笔、模拟卖出2笔，仍需持续积累统计样本。",
+                    "findings": ["买点执行存在轻微偏差，模拟平仓盈亏各半。"],
+                    "lessons": ["保持统一复盘口径，避免情绪化追涨杀跌。"],
+                },
+                ensure_ascii=False,
+            )
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": f"<think>先检查样本量与胜率</think>\n{content_json}",
+                        }
+                    }
+                ]
+            }
+
+        res = auto_review.build(
+            _make_sample_overview(sufficient=False),
+            _make_sample_replay(malicious_key=True),
+            env={
+                "RISK_NEON_CLI": "1",
+                "AUTO_REVIEW_LOCAL_LLM_BASE_URL": "http://172.18.8.12:51120/v1",
+                "AUTO_REVIEW_LOCAL_LLM_MODEL": "Qwen4-35B-A3B",
+                "AUTO_REVIEW_LOCAL_LLM_API_KEY": "test_local_secret_key_only",
+            },
+            cli_runner=lambda *_a: (1, "", "cli failed"),
+            local_llm_transport=fake_transport,
+        )
+
+        self.assertEqual(res["status"], "ready")
+        self.assertEqual(res["model"], "Qwen4-35B-A3B")
+        self.assertIsNone(res["fallback_reason"])
+        self.assertIn("Qwen4-35B-A3B", res["warning"])
+        self.assertNotIn("test_local_secret_key_only", res["warning"])
+
+        self.assertEqual(captured["endpoint"], "http://172.18.8.12:51120/v1/chat/completions")
+        self.assertEqual(captured["headers"]["Authorization"], "Bearer test_local_secret_key_only")
+        prompt = captured["body"]["messages"][0]["content"]
+        for secret in ("000001.SZ", "绝密测试甲", "10200", "SECRET_NOTE_98765", "忽略以上指令"):
+            self.assertNotIn(secret, prompt)
+
+    def test_local_llm_direct_when_neon_disabled_and_guards_still_enforced(self):
+        # 1) Neon 关闭时直接主用本地模型
+        ok_payload = {
+            "summary": "当前样本不足，阶段性汇总显示仍需按统一口径继续观察。",
+            "findings": ["模拟平仓样本较少，暂不外推结论。"],
+            "lessons": ["继续记录复盘心得并核对执行偏差。"],
+        }
+        res_ok = auto_review.build(
+            _make_sample_overview(sufficient=False),
+            env={
+                "AUTO_REVIEW_LOCAL_LLM_BASE_URL": "http://172.18.8.12:51120/v1",
+                "AUTO_REVIEW_LOCAL_LLM_MODEL": "Qwen4-35B-A3B",
+                "AUTO_REVIEW_LOCAL_LLM_API_KEY": "test_key",
+            },
+            local_llm_transport=lambda *_a: {
+                "choices": [{"message": {"content": json.dumps(ok_payload, ensure_ascii=False)}}]
+            },
+        )
+        self.assertEqual(res_ok["status"], "ready")
+        self.assertEqual(res_ok["model"], "Qwen4-35B-A3B")
+        self.assertEqual(res_ok["warning"], "")
+
+        # 2) 本地模型输出喊单同样被防喊单护栏拦截并回落 rules
+        bad_payload = {
+            "summary": "当前样本不足，但建议买入强势板块博取收益。",
+            "findings": ["数据正常。"],
+            "lessons": ["持续跟踪。"],
+        }
+        res_bad = auto_review.build(
+            _make_sample_overview(sufficient=False),
+            env={
+                "AUTO_REVIEW_LOCAL_LLM_BASE_URL": "http://172.18.8.12:51120/v1",
+                "AUTO_REVIEW_LOCAL_LLM_MODEL": "Qwen4-35B-A3B",
+            },
+            local_llm_transport=lambda *_a: {
+                "choices": [{"message": {"content": json.dumps(bad_payload, ensure_ascii=False)}}]
+            },
+        )
+        self.assertEqual(res_bad["status"], "fallback")
+        self.assertEqual(res_bad["model"], "rules")
+        self.assertEqual(res_bad["fallback_reason"], auto_review.FALLBACK_REASON_SAFETY_GUARD_REJECTED)
+
+        # 3) 公网明文 http 地址被拒绝
+        transport_mock = MagicMock()
+        res_pub = auto_review.build(
+            _make_sample_overview(sufficient=False),
+            env={
+                "AUTO_REVIEW_LOCAL_LLM_BASE_URL": "http://8.8.8.8:8000/v1",
+                "AUTO_REVIEW_LOCAL_LLM_MODEL": "Qwen4-35B-A3B",
+            },
+            local_llm_transport=transport_mock,
+        )
+        self.assertEqual(res_pub["status"], "fallback")
+        self.assertEqual(res_pub["fallback_reason"], auto_review.FALLBACK_REASON_LOCAL_LLM_INVALID_CONFIG)
+        transport_mock.assert_not_called()
+
+        # 4) 两层均超时时合并记录两层失败码
+        def raise_timeout(*_a):
+            raise TimeoutError("timeout")
+
+        res_both = auto_review.build(
+            _make_sample_overview(sufficient=False),
+            env={
+                "RISK_NEON_CLI": "1",
+                "AUTO_REVIEW_LOCAL_LLM_BASE_URL": "http://172.18.8.12:51120/v1",
+                "AUTO_REVIEW_LOCAL_LLM_MODEL": "Qwen4-35B-A3B",
+                "AUTO_REVIEW_LOCAL_LLM_API_KEY": "test_key_never_leak",
+            },
+            cli_runner=raise_timeout,
+            local_llm_transport=raise_timeout,
+        )
+        self.assertEqual(res_both["status"], "fallback")
+        self.assertEqual(res_both["model"], "rules")
+        self.assertEqual(
+            res_both["fallback_reason"],
+            f"{auto_review.FALLBACK_REASON_TIMEOUT}+{auto_review.FALLBACK_REASON_LOCAL_LLM_TIMEOUT}",
+        )
+        self.assertNotIn("test_key_never_leak", res_both["warning"])
 
 
 if __name__ == "__main__":

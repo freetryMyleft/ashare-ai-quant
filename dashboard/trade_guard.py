@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 
@@ -140,6 +140,8 @@ def evaluate_pre_trade_risk(
     sector: str = "",
     held_sectors: Sequence[str] = (),
     limits: RiskLimits = RiskLimits(),
+    circuit_open: bool = False,
+    scale_cap: float | None = None,
 ) -> dict[str, Any]:
     """vn.py 风格事前风控闸门：开仓前校验回撤熔断、单日开仓上限、单票集中度与板块上限。"""
     reasons: list[str] = []
@@ -150,11 +152,19 @@ def evaluate_pre_trade_risk(
     safe_peak = max(safe_equity, float(peak_equity or 0.0))
     dd_pct = ((safe_peak - safe_equity) / safe_peak * 100.0) if safe_peak > 0 else 0.0
 
-    if limits.drawdown_circuit_pct > 0 and dd_pct >= limits.drawdown_circuit_pct:
+    if circuit_open:
+        reasons.append(
+            f"账户处于回撤熔断冷静期（当前风控回撤 {dd_pct:.2f}%，熔断线 {limits.drawdown_circuit_pct:.1f}%），暂停新开仓"
+        )
+    elif limits.drawdown_circuit_pct > 0 and dd_pct >= limits.drawdown_circuit_pct:
         reasons.append(f"账户回撤 {dd_pct:.2f}% 触及 {limits.drawdown_circuit_pct:.1f}% 熔断线，暂停新开仓")
     elif limits.drawdown_scale_pct > 0 and dd_pct >= limits.drawdown_scale_pct:
         scale_factor = limits.scale_factor_on_drawdown
         warnings.append(f"账户回撤 {dd_pct:.2f}% 超过 {limits.drawdown_scale_pct:.1f}%，新开仓预算自动缩容为 {int(scale_factor * 100)}%")
+
+    if not circuit_open and scale_cap is not None and 0.0 < scale_cap < scale_factor:
+        scale_factor = float(scale_cap)
+        warnings.append(f"熔断冷静期后半仓试探恢复，新开仓预算自动缩容为 {int(round(scale_factor * 100))}%")
 
     if limits.max_daily_buys > 0 and daily_buy_count >= limits.max_daily_buys:
         reasons.append(f"当日新买入已达 {limits.max_daily_buys} 笔上限，防止集中追仓")
@@ -183,3 +193,155 @@ def evaluate_pre_trade_risk(
         "reasons": reasons,
         "warnings": warnings,
     }
+
+
+@dataclass
+class DrawdownCircuitGuard:
+    """回撤熔断与空仓冷静期试探恢复状态机。
+
+    独立维护风控峰值 `risk_peak_equity`（与全局最大回撤峰值解耦）：
+    - 触发回撤熔断后进入 `circuit_open`，暂停新开仓并记录熔断次数；
+    - 启用恢复（`enable_recovery=True`）时，在空仓（无持仓）连续经过 `cooldown_steps` 个周期后，
+      重置独立风控峰值为当前净值并进入 `probe` 半仓试探恢复；
+    - 试探期允许半仓开仓，若再次触及熔断线可再次熔断并累加次数；
+    - 试探期持仓运行满 `probe_steps` 个周期且回撤健康后恢复 `normal`。
+    - 禁用恢复（`enable_recovery=False`）时保持原永久锁死基线行为，便于长测对照。
+    """
+
+    initial_equity: float
+    drawdown_circuit_pct: float = 20.0
+    drawdown_scale_pct: float = 12.0
+    enable_recovery: bool = True
+    cooldown_steps: int = 3
+    probe_scale_factor: float = 0.5
+    probe_steps: int = 3
+
+    risk_peak_equity: float = field(init=False)
+    state: str = field(default="normal", init=False)
+    flat_cooldown_elapsed: int = field(default=0, init=False)
+    probe_steps_elapsed: int = field(default=0, init=False)
+    probe_base_equity: float = field(default=0.0, init=False)
+    circuit_trigger_count: int = field(default=0, init=False)
+    circuit_recovery_count: int = field(default=0, init=False)
+    probe_buy_count: int = field(default=0, init=False)
+
+    def __post_init__(self) -> None:
+        self.initial_equity = max(0.0, float(self.initial_equity or 0.0))
+        self.risk_peak_equity = self.initial_equity
+        self.cooldown_steps = max(1, int(self.cooldown_steps))
+        self.probe_steps = max(1, int(self.probe_steps))
+        self.probe_scale_factor = min(1.0, max(0.1, float(self.probe_scale_factor)))
+
+    @property
+    def is_circuit_open(self) -> bool:
+        return self.state == "circuit_open"
+
+    @property
+    def is_probe(self) -> bool:
+        return self.state == "probe"
+
+    @property
+    def position_scale_cap(self) -> float | None:
+        return self.probe_scale_factor if self.state == "probe" else None
+
+    def current_drawdown_pct(self, equity: float) -> float:
+        safe_eq = max(0.0, float(equity or 0.0))
+        safe_peak = max(safe_eq, self.risk_peak_equity)
+        return ((safe_peak - safe_eq) / safe_peak * 100.0) if safe_peak > 0 else 0.0
+
+    def _enter_circuit_open(self) -> None:
+        self.state = "circuit_open"
+        self.flat_cooldown_elapsed = 0
+        self.probe_steps_elapsed = 0
+        self.circuit_trigger_count += 1
+
+    def check_pre_buy(self, equity: float) -> None:
+        """开仓前根据当前估算净值刷新风控状态，避免盘中跳空击穿熔断线时仍新开仓。"""
+        if self.drawdown_circuit_pct <= 0:
+            return
+        safe_eq = max(0.0, float(equity or 0.0))
+        if self.state in ("normal", "probe"):
+            if safe_eq > self.risk_peak_equity:
+                self.risk_peak_equity = safe_eq
+            if self.current_drawdown_pct(safe_eq) >= self.drawdown_circuit_pct:
+                self._enter_circuit_open()
+        elif self.state == "circuit_open" and not self.enable_recovery:
+            if safe_eq > self.risk_peak_equity:
+                self.risk_peak_equity = safe_eq
+            if self.current_drawdown_pct(safe_eq) < self.drawdown_circuit_pct:
+                self.state = "normal"
+
+    def record_buy(self) -> None:
+        if self.state == "probe":
+            self.probe_buy_count += 1
+
+    def on_period_end(self, equity: float, *, has_holdings: bool) -> dict[str, Any]:
+        """每个交易日/调仓周期收盘盯市后推进风控状态机。"""
+        safe_eq = max(0.0, float(equity or 0.0))
+        event = "none"
+
+        if self.drawdown_circuit_pct <= 0:
+            if safe_eq > self.risk_peak_equity:
+                self.risk_peak_equity = safe_eq
+            return {"state": self.state, "event": event, "risk_peak_equity": round(self.risk_peak_equity, 2)}
+
+        if self.state == "normal":
+            if safe_eq > self.risk_peak_equity:
+                self.risk_peak_equity = safe_eq
+            if self.current_drawdown_pct(safe_eq) >= self.drawdown_circuit_pct:
+                self._enter_circuit_open()
+                event = "circuit_triggered"
+        elif self.state == "probe":
+            if safe_eq > self.risk_peak_equity:
+                self.risk_peak_equity = safe_eq
+            dd = self.current_drawdown_pct(safe_eq)
+            if dd >= self.drawdown_circuit_pct:
+                self._enter_circuit_open()
+                event = "circuit_retriggered"
+            else:
+                if has_holdings:
+                    self.probe_steps_elapsed += 1
+                if self.probe_steps_elapsed >= self.probe_steps and (
+                    self.drawdown_scale_pct <= 0 or dd < self.drawdown_scale_pct
+                ):
+                    self.state = "normal"
+                    self.probe_steps_elapsed = 0
+                    event = "probe_graduated"
+        elif self.state == "circuit_open":
+            if not self.enable_recovery:
+                if safe_eq > self.risk_peak_equity:
+                    self.risk_peak_equity = safe_eq
+                if self.current_drawdown_pct(safe_eq) < self.drawdown_circuit_pct:
+                    self.state = "normal"
+                    event = "rebound_cleared"
+            elif not has_holdings:
+                self.flat_cooldown_elapsed += 1
+                if self.flat_cooldown_elapsed >= self.cooldown_steps:
+                    self.state = "probe"
+                    self.risk_peak_equity = safe_eq
+                    self.probe_base_equity = safe_eq
+                    self.flat_cooldown_elapsed = 0
+                    self.probe_steps_elapsed = 0
+                    self.circuit_recovery_count += 1
+                    event = "probe_recovered"
+            else:
+                self.flat_cooldown_elapsed = 0
+                if safe_eq >= self.risk_peak_equity:
+                    self.risk_peak_equity = safe_eq
+                    self.state = "normal"
+                    event = "rebound_cleared"
+
+        return {
+            "state": self.state,
+            "event": event,
+            "risk_peak_equity": round(self.risk_peak_equity, 2),
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "circuit_triggers": self.circuit_trigger_count,
+            "circuit_recoveries": self.circuit_recovery_count,
+            "probe_buys": self.probe_buy_count,
+            "final_risk_state": self.state,
+            "final_risk_peak_equity": round(self.risk_peak_equity, 2),
+        }

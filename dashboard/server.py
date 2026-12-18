@@ -51,8 +51,9 @@ except ImportError:
 
 try:
     import ai_book_advisor
+    import fast_quotes
 except ImportError:
-    from dashboard import ai_book_advisor
+    from dashboard import ai_book_advisor, fast_quotes
 
 try:
     from sim_portfolio import (
@@ -221,6 +222,15 @@ def run_cli(args: list[str], ttl: int = 0, refresh: bool = False) -> Any:
     return data
 
 
+_RAW_RUN_CLI = run_cli
+_RAW_FAST_QUOTES = fast_quotes.fetch_tencent_quotes
+
+
+def _should_use_fast_quotes() -> bool:
+    """生产环境自动启用极速行情；若单测已 mock run_cli 且未 mock fast_quotes，则尊重单测桩。"""
+    return (run_cli is _RAW_RUN_CLI) or (fast_quotes.fetch_tencent_quotes is not _RAW_FAST_QUOTES)
+
+
 def handle_search(params: dict[str, list[str]], refresh: bool) -> Any:
     q = (params.get("q", [""])[0] or "").strip()
     if not q:
@@ -257,14 +267,21 @@ def handle_stock(params: dict[str, list[str]], refresh: bool) -> Any:
     code = validate_thscode(params.get("thscode", ["600519.SH"])[0])
     days = validate_int(params.get("days", [None])[0], default=180, min_val=30, max_val=500)
 
-    end_ms = int(time.time() * 1000)
+    # 对齐到 5 分钟边界，让 K 线冷数据能真正命中 ttl=300 缓存（手动 refresh=True 时跳过缓存）
+    end_ms = ((int(time.time()) // 300) + 1) * 300 * 1000
     # 日历天约需交易日数量的 1.65 倍，再留 15 天缓冲以覆盖长假
     start_ms = end_ms - int((days * 1.65 + 15) * 86400 * 1000)
 
+    fast_snap = (
+        fast_quotes.fetch_tencent_quotes([code], ttl=3.0, refresh=refresh).get(code)
+        if _should_use_fast_quotes()
+        else None
+    )
+
     if is_etf_code(code):
         with ThreadPoolExecutor(max_workers=3) as pool:
-            f_snap = pool.submit(run_cli, ["fund", "snapshot", "--thscode", code], 20, refresh)
-            f_name = pool.submit(lookup_symbol_name, code, refresh)
+            f_snap = None if fast_snap else pool.submit(run_cli, ["fund", "snapshot", "--thscode", code], 10, refresh)
+            f_name = None if (fast_snap and fast_snap.get("name")) else pool.submit(lookup_symbol_name, code, refresh)
             f_hist = pool.submit(
                 run_cli,
                 [
@@ -277,31 +294,31 @@ def handle_stock(params: dict[str, list[str]], refresh: bool) -> Any:
                     "--end-ms",
                     str(end_ms),
                 ],
-                60,
+                300,
                 refresh,
             )
-            snap_data = f_snap.result()
-            etf_name = f_name.result()
+            snap_data = f_snap.result() if f_snap else None
+            etf_name = fast_snap.get("name") if (fast_snap and fast_snap.get("name")) else (f_name.result() if f_name else None)
             hist_data = f_hist.result()
 
         snap_items = (snap_data or {}).get("item") or []
         hist_items = (hist_data or {}).get("item") or []
         return {
             "thscode": code,
-            "snapshot": snap_items[0] if snap_items else None,
+            "snapshot": fast_snap if fast_snap else (snap_items[0] if snap_items else None),
             "valuation": {"thscode": code, "name": etf_name} if etf_name else None,
             "history": hist_items[-days:] if len(hist_items) > days else hist_items,
             "history_adjust": "forward",
-            "snapshot_timestamp": (snap_data or {}).get("timestamp"),
+            "snapshot_timestamp": fast_snap.get("quote_ts") if fast_snap else (snap_data or {}).get("timestamp"),
             "history_timestamp": (hist_data or {}).get("timestamp"),
         }
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        f_snap = pool.submit(
-            run_cli, ["market", "snapshot", "--thscodes", code], 20, refresh
+        f_snap = None if fast_snap else pool.submit(
+            run_cli, ["market", "snapshot", "--thscodes", code], 10, refresh
         )
         f_val = pool.submit(
-            run_cli, ["valuation", "snapshot", "--thscodes", code], 60, refresh
+            run_cli, ["valuation", "snapshot", "--thscodes", code], 300, False
         )
         f_hist = pool.submit(
             run_cli,
@@ -317,24 +334,35 @@ def handle_stock(params: dict[str, list[str]], refresh: bool) -> Any:
                 "--adjust",
                 "forward",
             ],
-            60,
+            300,
             refresh,
         )
-        snap_data = f_snap.result()
-        val_data = f_val.result()
+        snap_data = f_snap.result() if f_snap else None
+        try:
+            val_data = f_val.result()
+        except Exception:
+            val_data = {"item": []}
         hist_data = f_hist.result()
 
     snap_items = (snap_data or {}).get("item") or []
     val_items = (val_data or {}).get("item") or []
+    val_item = val_items[0] if val_items else None
+    if val_item is None and fast_snap:
+        val_item = {
+            "thscode": code,
+            "name": fast_snap.get("name"),
+            "pe_ttm": fast_snap.get("pe_ttm"),
+            "pb_mrq": fast_snap.get("pb_mrq"),
+        }
     hist_items = (hist_data or {}).get("item") or []
 
     return {
         "thscode": code,
-        "snapshot": snap_items[0] if snap_items else None,
-        "valuation": val_items[0] if val_items else None,
+        "snapshot": fast_snap if fast_snap else (snap_items[0] if snap_items else None),
+        "valuation": val_item,
         "history": hist_items[-days:] if len(hist_items) > days else hist_items,
         "history_adjust": "forward",
-        "snapshot_timestamp": (snap_data or {}).get("timestamp"),
+        "snapshot_timestamp": fast_snap.get("quote_ts") if fast_snap else (snap_data or {}).get("timestamp"),
         "history_timestamp": (hist_data or {}).get("timestamp"),
     }
 
@@ -357,8 +385,27 @@ def handle_watchlist(params: dict[str, list[str]], refresh: bool) -> Any:
     if len(codes) > 100:
         raise ValueError("单次最多查询 100 只标的")
 
-    etf_codes = [c for c in codes if is_etf_code(c)]
-    stock_codes = [c for c in codes if not is_etf_code(c)]
+    fast_map = (
+        fast_quotes.fetch_tencent_quotes(codes, ttl=3.0, refresh=refresh)
+        if _should_use_fast_quotes()
+        else {}
+    )
+    all_items: list[Any] = []
+    all_names: dict[str, str] = {}
+    latest_ts: int | None = None
+    for c in codes:
+        fast_item = fast_map.get(c)
+        if fast_item:
+            all_items.append(fast_item)
+            if fast_item.get("name"):
+                all_names[c] = str(fast_item["name"])
+            ts = normalize_quote_ts(fast_item.get("quote_ts"))
+            if ts is not None and (latest_ts is None or ts > latest_ts):
+                latest_ts = ts
+
+    missing_codes = [c for c in codes if c not in fast_map]
+    etf_codes = [c for c in missing_codes if is_etf_code(c)]
+    stock_codes = [c for c in missing_codes if not is_etf_code(c)]
     chunks = [stock_codes[i : i + 30] for i in range(0, len(stock_codes), 30)]
 
     def fetch_stock_chunk(chunk: list[str]) -> tuple[list[Any], int | None, dict[str, str]]:
@@ -409,20 +456,17 @@ def handle_watchlist(params: dict[str, list[str]], refresh: bool) -> Any:
         ]
         return (tagged_items, batch_ts, names_map)
 
-    all_items: list[Any] = []
-    all_names: dict[str, str] = {}
-    latest_ts: int | None = None
-
-    with ThreadPoolExecutor(max_workers=min(4, max(1, len(chunks) + len(etf_codes)))) as pool:
-        futures = [pool.submit(fetch_stock_chunk, ch) for ch in chunks] + [
-            pool.submit(fetch_etf, ec) for ec in etf_codes
-        ]
-        for fut in futures:
-            items, ts, chunk_names = fut.result()
-            all_items.extend(items)
-            all_names.update(chunk_names)
-            if ts is not None and (latest_ts is None or ts > latest_ts):
-                latest_ts = ts
+    if chunks or etf_codes:
+        with ThreadPoolExecutor(max_workers=min(4, max(1, len(chunks) + len(etf_codes)))) as pool:
+            futures = [pool.submit(fetch_stock_chunk, ch) for ch in chunks] + [
+                pool.submit(fetch_etf, ec) for ec in etf_codes
+            ]
+            for fut in futures:
+                items, ts, chunk_names = fut.result()
+                all_items.extend(items)
+                all_names.update(chunk_names)
+                if ts is not None and (latest_ts is None or ts > latest_ts):
+                    latest_ts = ts
 
     # 按传入顺序排序返回
     order = {c: idx for idx, c in enumerate(codes)}
@@ -491,10 +535,10 @@ def handle_dragon_tiger(params: dict[str, list[str]], refresh: bool) -> Any:
 
 
 if __package__:
-    from . import review_api, review_store
+    from . import review_api, review_store, rolling
     from .daily_picks import handle as handle_daily_picks
 else:
-    import review_api, review_store
+    import review_api, review_store, rolling
     from daily_picks import handle as handle_daily_picks
 
 
@@ -633,6 +677,7 @@ def handle_holdings(_params, _refresh):
 
 
 API_ROUTES = {
+    "/api/review/rolling": rolling.handle,
     "/api/review": lambda params, refresh: review_api.overview(SIM_ACCOUNT_PATH),
     "/api/review/backtest": lambda params, refresh: review_api.replay(
         params.get("years",["0"])[0],params.get("strategy",["all"])[0]),

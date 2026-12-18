@@ -180,6 +180,100 @@ class TestTradeGuardCore(unittest.TestCase):
             self.assertFalse(res_dd["allowed"])
             self.assertFalse(res_dd["limit_blocked"])
 
+    def test_evaluate_pre_trade_risk_circuit_open_and_scale_cap(self) -> None:
+        # 即使当前风控回撤为 0%，处于 circuit_open 冷静期也必须拦截开仓
+        g_open = tg.evaluate_pre_trade_risk(
+            code="600519.SH",
+            planned_amount=10_000.0,
+            total_equity=100_000.0,
+            peak_equity=100_000.0,
+            circuit_open=True,
+        )
+        self.assertFalse(g_open["allowed"])
+        self.assertEqual(g_open["risk_level"], "blocked")
+
+        # 半仓试探恢复期间 scale_cap=0.5 自动缩容为 50%
+        g_probe = tg.evaluate_pre_trade_risk(
+            code="600519.SH",
+            planned_amount=20_000.0,
+            total_equity=100_000.0,
+            peak_equity=100_000.0,
+            scale_cap=0.5,
+        )
+        self.assertTrue(g_probe["allowed"])
+        self.assertEqual(g_probe["risk_level"], "caution")
+        self.assertEqual(g_probe["scale_factor"], 0.5)
+
+    def test_drawdown_circuit_guard_recovery_retrigger_and_baseline(self) -> None:
+        guard = tg.DrawdownCircuitGuard(
+            initial_equity=100_000.0,
+            drawdown_circuit_pct=20.0,
+            drawdown_scale_pct=12.0,
+            enable_recovery=True,
+            cooldown_steps=2,
+            probe_scale_factor=0.5,
+            probe_steps=2,
+        )
+        # 1. 首次触发熔断
+        ev1 = guard.on_period_end(78_000.0, has_holdings=True)
+        self.assertEqual(ev1["event"], "circuit_triggered")
+        self.assertTrue(guard.is_circuit_open)
+        self.assertEqual(guard.circuit_trigger_count, 1)
+
+        # 2. 仍有持仓时不计入空仓冷静期
+        guard.on_period_end(78_000.0, has_holdings=True)
+        self.assertTrue(guard.is_circuit_open)
+        self.assertEqual(guard.flat_cooldown_elapsed, 0)
+
+        # 3. 空仓第 1 天仍在冷静期，第 2 天进入半仓试探并重置独立风控峰值
+        guard.on_period_end(78_000.0, has_holdings=False)
+        self.assertTrue(guard.is_circuit_open)
+        self.assertEqual(guard.flat_cooldown_elapsed, 1)
+
+        ev_rec = guard.on_period_end(78_000.0, has_holdings=False)
+        self.assertEqual(ev_rec["event"], "probe_recovered")
+        self.assertTrue(guard.is_probe)
+        self.assertEqual(guard.position_scale_cap, 0.5)
+        self.assertEqual(guard.risk_peak_equity, 78_000.0)
+        self.assertEqual(guard.circuit_recovery_count, 1)
+        guard.record_buy()
+        self.assertEqual(guard.probe_buy_count, 1)
+
+        # 4. 试探期相对独立风控峰值再跌 >= 20% -> 可再次熔断并累加次数
+        ev2 = guard.on_period_end(62_000.0, has_holdings=True)
+        self.assertEqual(ev2["event"], "circuit_retriggered")
+        self.assertTrue(guard.is_circuit_open)
+        self.assertEqual(guard.circuit_trigger_count, 2)
+
+        # 5. 再次空仓冷静 2 周期恢复，随后健康持仓满 2 周期毕业回 normal
+        guard.on_period_end(62_000.0, has_holdings=False)
+        guard.on_period_end(62_000.0, has_holdings=False)
+        self.assertTrue(guard.is_probe)
+        self.assertEqual(guard.circuit_recovery_count, 2)
+        self.assertEqual(guard.risk_peak_equity, 62_000.0)
+
+        guard.on_period_end(64_000.0, has_holdings=True)
+        self.assertTrue(guard.is_probe)
+        ev_grad = guard.on_period_end(65_000.0, has_holdings=True)
+        self.assertEqual(ev_grad["event"], "probe_graduated")
+        self.assertEqual(guard.state, "normal")
+        self.assertIsNone(guard.position_scale_cap)
+
+        # 6. 禁用恢复作基线：空仓后保持永久锁死，不重置独立风控峰值
+        baseline = tg.DrawdownCircuitGuard(
+            initial_equity=100_000.0,
+            drawdown_circuit_pct=20.0,
+            enable_recovery=False,
+            cooldown_steps=2,
+        )
+        baseline.on_period_end(75_000.0, has_holdings=False)
+        for _ in range(5):
+            baseline.on_period_end(75_000.0, has_holdings=False)
+        self.assertTrue(baseline.is_circuit_open)
+        self.assertEqual(baseline.circuit_trigger_count, 1)
+        self.assertEqual(baseline.circuit_recovery_count, 0)
+        self.assertEqual(baseline.risk_peak_equity, 100_000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

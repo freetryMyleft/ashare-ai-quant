@@ -102,6 +102,8 @@ class _Portfolio:
     pending_signals: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
     closed_trades: list[dict[str, Any]] = field(default_factory=list)
     total_signals: int = 0
+    circuit: trade_guard.DrawdownCircuitGuard = field(default_factory=lambda:
+        trade_guard.DrawdownCircuitGuard(INITIAL_CASH,drawdown_circuit_pct=25,drawdown_scale_pct=15))
     peak_equity: float = INITIAL_CASH
     max_drawdown_pct: float = 0.0
     current_year: int | None = None
@@ -158,7 +160,10 @@ class _Portfolio:
                 drawdown_scale_pct=15.0,
                 drawdown_circuit_pct=25.0,
             )
+            self.circuit.check_pre_buy(current_equity)
             for sig_idx, sig in self.pending_signals:
+                if self.circuit.is_circuit_open:
+                    break
                 code = sig["code"]
                 if code in self.positions:
                     continue
@@ -198,18 +203,19 @@ class _Portfolio:
                     code=code,
                     planned_amount=budget,
                     total_equity=current_equity,
-                    peak_equity=self.peak_equity,
+                    peak_equity=self.circuit.risk_peak_equity,
                     daily_buy_count=day_buys,
                     limits=risk_limits,
                 )
                 if not gate["allowed"]:
                     continue
-                budget *= gate["scale_factor"]
+                budget *= min(gate["scale_factor"],self.circuit.position_scale_cap or 1.0)
                 shares, buy_cost = _calc_buy_shares(budget, self.cash, entry)
                 if shares <= 0:
                     continue
 
                 day_buys += 1
+                self.circuit.record_buy()
                 self.cash = _round2(self.cash - buy_cost)
                 self.positions[code] = _Position(
                     code=code,
@@ -307,6 +313,7 @@ class _Portfolio:
             dd_pct = (self.peak_equity - equity) / self.peak_equity * 100.0
             if dd_pct > self.max_drawdown_pct:
                 self.max_drawdown_pct = dd_pct
+        self.circuit.on_period_end(equity,has_holdings=bool(self.positions))
         self.year_last_equity = equity
 
     def queue_signals(self, day_idx: int, candidates: list[dict[str, Any]]) -> None:
@@ -775,6 +782,7 @@ def _build_assumptions(*, strategy: str = "all", start_ms: int | None = None) ->
     return [
         f"信号生成严格按交易日滚动截断历史日线，每次仅传入当日及之前最多 {EVAL_WINDOW_BARS} 根已完成日线（覆盖策略最大回看窗口 MA60）调用 pick_strategy.evaluate，严格杜绝未来信息。",
         window_desc,
+        "回撤达25%暂停新开仓，连续空仓3个交易日后按半额预算试探，保留全期最大回撤。",
         "仅在信号次日检查入场条件：次日开盘价 <= 触发价且盘中最高价 >= 触发价时按触发价成交；若次日向上跳空、停牌无量或开盘一字涨停封板则放弃；卖出遇一字跌停顺延至下一可成交交易日。",
         "严格执行 A 股 T+1 制度（买入当日不可卖出），单票不重复建仓；各策略独立核算初始资金 10 万元，单笔目标仓位不超过当前组合总权益的 20% 且不超过可用现金，按 100 股整数倍买入，并在组合回撤 >= 15% 时自动减半仓、>= 25% 触发事前风控暂停新开仓。",
         "退出判定按优先级执行：跳空低开至止损位及以下按开盘价止损（gap_stop）；盘中同时触及止损与止盈时优先按止损价止损（stop_loss）；未触止损且触及止盈位按止盈价卖出（跳空高开越过止盈位按开盘价，take_profit）；持有至信号后第 10 个交易日收盘仍未触发则按当日收盘价退出（time_exit）。",

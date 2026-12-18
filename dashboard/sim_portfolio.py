@@ -983,8 +983,18 @@ def generate_ai_proposals(
             sell_qty = avail if avail > 0 else 0
             est_gross = _q2(Decimal(str(last_price)) * Decimal(sell_qty)) if sell_qty > 0 else Decimal("0.00")
             _, _, est_fee = calc_fees("sell", est_gross) if sell_qty > 0 else (Decimal("0.00"), Decimal("0.00"), Decimal("0.00"))
+            pos_pct = round(float(Decimal(str(pos["market_value"])) / total_equity * Decimal("100")), 1) if total_equity > 0 else 0.0
+            half_sell_shares = (avail // 2 // LOT_SIZE) * LOT_SIZE if avail >= LOT_SIZE * 2 else avail
+            sell_ratio_pct = 50 if (trigger == "take_profit" and half_sell_shares >= LOT_SIZE and half_sell_shares < avail) else 100
             if t1_locked:
                 reason += f"（受 T+1 限制，今日买入的 {locked} 股需次日方可卖出）"
+                sell_sizing_note = f"当前持有 {pos['shares']} 股（占总资产 {pos_pct:.1f}%），今日买入受 T+1 限制明日可卖"
+            elif trigger == "stop_loss":
+                sell_sizing_note = f"建议清仓卖出 {avail} 股（占该票 100%，占总资产 {pos_pct:.1f}%）严格止损"
+            elif half_sell_shares >= LOT_SIZE and half_sell_shares < avail:
+                sell_sizing_note = f"建议先止盈减半 {half_sell_shares} 股（50%）锁定利润，或清仓 {avail} 股（占总资产 {pos_pct:.1f}%）"
+            else:
+                sell_sizing_note = f"建议清仓兑现 {avail} 股（100%，占总资产 {pos_pct:.1f}%）"
             sell_proposals.append(
                 {
                     "thscode": code,
@@ -998,6 +1008,10 @@ def generate_ai_proposals(
                     "available_shares": avail,
                     "locked_shares": locked,
                     "suggested_shares": sell_qty,
+                    "half_sell_shares": half_sell_shares,
+                    "sell_ratio_pct": sell_ratio_pct,
+                    "position_pct": pos_pct,
+                    "sizing_note": sell_sizing_note,
                     "estimated_gross": _d2f(est_gross),
                     "estimated_fee": _d2f(est_fee),
                     "t1_locked": t1_locked,
@@ -1070,6 +1084,7 @@ def generate_ai_proposals(
         est_gross = _q2(use_price * Decimal(suggested_shares)) if affordable else Decimal("0.00")
         est_comm, _, _ = calc_fees("buy", est_gross) if affordable else (Decimal("0.00"), Decimal("0.00"), Decimal("0.00"))
         est_total = _q2(est_gross + est_comm)
+        buy_pos_pct = round(float(est_gross / total_equity * Decimal("100")), 1) if affordable and total_equity > 0 else 0.0
 
         strategy_code = str(item.get("strategy") or "")
         strategy_label = "放量突破" if strategy_code == "breakout" else "缩量回踩"
@@ -1088,6 +1103,7 @@ def generate_ai_proposals(
                 "stop_price": _d2f(_q3(stop_val)),
                 "target_price": _d2f(target_val),
                 "suggested_shares": suggested_shares,
+                "position_pct": buy_pos_pct,
                 "affordable": affordable,
                 "estimated_gross": _d2f(est_gross),
                 "estimated_fee": _d2f(est_comm),
