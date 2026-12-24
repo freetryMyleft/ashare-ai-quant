@@ -3,7 +3,8 @@
 统一服务于：
 1. Qlib TopK-Dropout 回测 (`qlib_factors.py`)
 2. 形态策略滚动回放 (`replay_engine.py`)
-3. AI 模拟仓提案与风控核验 (`sim_portfolio.py` / `server.py`)
+3. 滚动调仓仿真引擎 (`rolling_sim.py`)
+4. AI 模拟仓提案与风控核验 (`sim_portfolio.py` / `server.py`)
 """
 
 from __future__ import annotations
@@ -73,6 +74,59 @@ def is_one_word_limit_down(
     locked_at_open = high_price <= limit_down + tol and open_price <= limit_down + tol
     tiny_range = (high_price - low_price) <= max(0.01, open_price * 0.001)
     return locked_at_open and tiny_range
+
+
+def is_open_limit_up(
+    open_price: float,
+    prev_close: float | None,
+    code: str,
+    name: str = "",
+) -> bool:
+    """判断开盘价是否处于涨停封板（仅使用开盘已知信息，禁止用日内高低点预判开板）。"""
+    if prev_close is None or prev_close <= 0 or open_price <= 0:
+        return False
+    ratio = limit_ratio_for_code(code, name)
+    limit_up = prev_close * (1.0 + ratio)
+    tol = max(0.015, prev_close * 0.002)
+    return open_price >= limit_up - tol
+
+
+def is_open_limit_down(
+    open_price: float,
+    prev_close: float | None,
+    code: str,
+    name: str = "",
+) -> bool:
+    """判断开盘价是否处于跌停封板（仅使用开盘已知信息，禁止用日内高低点预判开板）。"""
+    if prev_close is None or prev_close <= 0 or open_price <= 0:
+        return False
+    ratio = limit_ratio_for_code(code, name)
+    limit_down = prev_close * (1.0 - ratio)
+    tol = max(0.015, prev_close * 0.002)
+    return open_price <= limit_down + tol
+
+
+def check_open_execution(
+    *,
+    side: str,
+    open_price: Any,
+    volume: Any,
+    prev_close: Any,
+    code: str,
+    name: str = "",
+) -> tuple[bool, str]:
+    """开盘撮合边界检查：仅用开盘已知信息检查停牌无量、开盘涨停买与开盘跌停卖。"""
+    vol = _to_float(volume)
+    op = _to_float(open_price)
+    pc = _to_float(prev_close)
+
+    if vol is None or vol <= 0 or op is None or op <= 0:
+        return False, "停牌或无有效成交量"
+    if side == "buy" and is_open_limit_up(op, pc, code, name):
+        return False, "开盘涨停封板，无法买入成交"
+    if side == "sell" and is_open_limit_down(op, pc, code, name):
+        return False, "开盘跌停封板，无法卖出成交"
+    return True, ""
 
 
 def check_bar_execution(

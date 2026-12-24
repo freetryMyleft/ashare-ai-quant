@@ -1080,6 +1080,9 @@ def generate_ai_proposals(
                 else:
                     sizing_note = f"{sizing_note}（{risk_check['warnings'][0]}）"
 
+        if picks_status != "ready" and suggested_shares >= LOT_SIZE:
+            suggested_shares = 0
+            sizing_note = "选股数据不完整，等待完整报告后再测算"
         affordable = suggested_shares >= LOT_SIZE
         est_gross = _q2(use_price * Decimal(suggested_shares)) if affordable else Decimal("0.00")
         est_comm, _, _ = calc_fees("buy", est_gross) if affordable else (Decimal("0.00"), Decimal("0.00"), Decimal("0.00"))
@@ -1118,43 +1121,6 @@ def generate_ai_proposals(
             }
         )
 
-    rotate_proposals: list[dict[str, Any]] = []
-    sellable_positions = [
-        p for p in view["positions"]
-        if p["available_shares"] > 0 and p["last_price"] is not None
-    ]
-    strong_candidates = [
-        b for b in buy_proposals
-        if float(b.get("score") or 0.0) >= 80.0
-    ]
-    if sellable_positions and strong_candidates and (len(view["positions"]) >= 3 or not strong_candidates[0]["affordable"]):
-        weakest = min(
-            sellable_positions,
-            key=lambda p: (
-                float(p["unrealized_pct"]) if p.get("unrealized_pct") is not None else 0.0,
-                float(p["pct_change"]) if p.get("pct_change") is not None else 0.0,
-            ),
-        )
-        best_new = max(strong_candidates, key=lambda b: float(b.get("score") or 0.0))
-        rotate_proposals.append(
-            {
-                "sell_code": weakest["thscode"],
-                "sell_name": weakest["name"],
-                "sell_shares": weakest["available_shares"],
-                "sell_price": weakest["last_price"],
-                "sell_unrealized_pct": weakest.get("unrealized_pct"),
-                "buy_code": best_new["thscode"],
-                "buy_name": best_new["name"],
-                "buy_price": best_new["price"],
-                "buy_score": best_new["score"],
-                "reason": (
-                    f"TopK-Dropout 换弱留强参考：当前持仓 {weakest['name']} 相对最弱"
-                    f"（浮盈 {weakest.get('unrealized_pct') or 0:.2f}%），"
-                    f"而新候选 {best_new['name']} 综合分 {best_new['score']} 更高，可考虑先卖出弱势仓位腾出资金。"
-                ),
-            }
-        )
-
     account_gate = trade_guard.evaluate_pre_trade_risk(
         code="ACCOUNT",
         planned_amount=0.0,
@@ -1177,6 +1143,6 @@ def generate_ai_proposals(
         },
         "sell_proposals": sell_proposals,
         "buy_proposals": buy_proposals,
-        "rotate_proposals": rotate_proposals,
+        "rotate_proposals": [],  # 保留旧接口字段。候选排名不触发卖出。
         "disclaimer": "AI 模拟仓建议基于历史量价策略与 23 册读书笔记策略图生成，仅用于模拟演练，不构成真实投资建议，不连接实盘账户。",
     }

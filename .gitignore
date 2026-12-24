@@ -3,6 +3,7 @@ dashboard/.daily-picks/
 
 # 个人模拟仓账本与实盘持仓隐私
 dashboard/.sim-portfolio/
+dashboard/.real-trades.jsonl
 .agents/skills/a-share-portfolio-advisor/resources/holdings.json
 
 # 电子书与大体积 PDF
@@ -19,3 +20,5 @@ __pycache__/
 .DS_Store
 .env
 .env.*
+
+dashboard/.vt-env/

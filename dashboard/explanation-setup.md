@@ -55,7 +55,7 @@ RISK_NEON_CLI=1 python3 dashboard/server.py
 ### 安全与隔离约束
 
 1. **固定可执行路径与锁定参数**：仅调用固定绝对路径 `~/.local/bin/agy`（不做 `PATH` 搜索、不可通过环境变量覆盖路径），参数锁定为：
-   `--model "Gemini 4 Neon (Medium)" --mode plan --sandbox --disable-slash-commands --print-timeout 35s --print <受控提示词>`。
+   `--model "gemini-4-neon-medium" --mode plan --sandbox --disable-slash-commands --print-timeout 35s --print <受控提示词>`。
    严禁添加任何自动批准权限参数，不调用其他工具，绝不为浏览器提供任意命令或任意提示词接口。
 2. **进程隔离与防并发**：每次在独立临时空目录（`tempfile.TemporaryDirectory`）中以 `shell=False`、`stdin=DEVNULL` 执行，退出后清理目录；进程级互斥锁保证同一时刻最多运行 1 个 CLI 子进程，并发请求不排队阻塞，立即安全回落 `mode: "rules"`；超时立即强杀子进程并回落。
 3. **严格受限传参**：只按白名单 `event`/`period`、23 册固定书名与规范化末尾行号（如从 `17 日本蜡烛图技术新解（精读笔记） / 一、标题（L11-L13）` 提取并规范化为 `L11-L13`，丢弃所有标题与自由文本）传参，并按命中关键词（假突破、支撑窗口、风险预算、止损）映射不同固定简短释义，无匹配则标明「通用规则」。**绝不转发上游原文、标题、用户输入、本地文件内容或账户信息**；若无合格证据定位则直接回落 `mode: "rules"`，不把未命中的书冒充检索引用。

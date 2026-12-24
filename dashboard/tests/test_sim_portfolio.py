@@ -187,6 +187,20 @@ class TestSimPortfolioCore(unittest.TestCase):
         self.assertEqual(reset["positions"], {})
         self.assertEqual(reset["trades"], [])
 
+    def test_high_score_does_not_force_rotation(self):
+        sim.execute_trade(side="buy", thscode="600754.SH", name="锦江酒店", shares=300,
+                          price=20, stop_price=18, target_price=24,
+                          account_path=self.account_path, now=self.day1)
+        acc = sim.load_account(self.account_path, now=self.day2)
+        quotes = {"600754.SH": {"price": 19.85}, "600499.SH": {"price": 13.17}}
+        item = dict(code="600499.SH", name="科达制造", strategy="pullback",
+                    price=13.17, entry=13.47, stop=12.89, score=100)
+        for status in ("ready", "partial"):
+            data = sim.generate_ai_proposals(acc, dict(status=status, items=[item]), quotes, "2026-12-17")
+            self.assertEqual(data["buy_proposals"][0]["suggested_shares"], 0)
+            self.assertEqual(data["sell_proposals"], [])
+            self.assertEqual(data["rotate_proposals"], [])
+
     def test_generate_ai_proposals_sell_triggers_and_position_sizing(self) -> None:
         # 持有两只：A 触及止损（昨日买入可卖），B 达到止盈（今日买入 T+1 锁定）
         sim.execute_trade(
@@ -252,6 +266,12 @@ class TestSimPortfolioCore(unittest.TestCase):
         self.assertFalse(qydl["affordable"])
         self.assertEqual(qydl["suggested_shares"], 0)
         self.assertEqual(qydl["target_price"], 22.3)
+        self.assertEqual(props["rotate_proposals"], [])
+        quotes["002039.SZ"]["price"] = 20.1
+        partial = sim.generate_ai_proposals(acc, picks_report, quotes, "2026-12-17")
+        self.assertEqual(partial["buy_proposals"][0]["suggested_shares"], 0)
+        self.assertFalse(partial["buy_proposals"][0]["affordable"])
+        picks_report["status"] = "ready"
         for price, allowed in [(18,False),(19,False),(20.1,True),(23,False),(None,False)]:
             quotes["002039.SZ"]["price"] = price
             proposal = sim.generate_ai_proposals(acc,picks_report,quotes,"2026-12-17")["buy_proposals"][0]

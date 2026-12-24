@@ -51,9 +51,10 @@ except ImportError:
 
 try:
     import ai_book_advisor
+    import alerts
     import fast_quotes
 except ImportError:
-    from dashboard import ai_book_advisor, fast_quotes
+    from dashboard import ai_book_advisor, alerts, fast_quotes
 
 try:
     from sim_portfolio import (
@@ -157,6 +158,36 @@ def validate_int(raw: str | None, default: int, min_val: int, max_val: int) -> i
     return val
 
 
+AUTH_STATUS_TIMEOUT = 5
+_AUTH_METHOD_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+_AUTH_LOGIN_GUIDANCE = {
+    "AUTH_REFRESH_UNCERTAIN": (
+        "登录状态刷新结果未确认，为避免重复使用旧凭据，"
+        "请在终端运行 hithink-finance auth login --method oauth 重新登录后刷新重试"
+    ),
+    "AUTH_LOGIN_REQUIRED": (
+        "同花顺 CLI 登录已失效或尚未登录，"
+        "请在终端运行 hithink-finance auth login --method oauth 重新登录后刷新重试"
+    ),
+}
+
+
+def _parse_json_object(raw: str) -> dict[str, Any] | None:
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _format_cli_error(payload: dict[str, Any]) -> str:
+    err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+    code = str(err.get("code") or "").strip().upper()
+    if code in _AUTH_LOGIN_GUIDANCE:
+        return _AUTH_LOGIN_GUIDANCE[code]
+    return str(err.get("message") or payload.get("message") or "CLI 调用失败")
+
+
 def run_cli(args: list[str], ttl: int = 0, refresh: bool = False) -> Any:
     """安全执行 hithink-finance CLI 并解析 JSON 输出。"""
     cache_key = json.dumps(args, ensure_ascii=False)
@@ -180,17 +211,10 @@ def run_cli(args: list[str], ttl: int = 0, refresh: bool = False) -> Any:
             env={**os.environ, "HITHINK_FINANCE_NO_WORKER": "1"} if bypass_worker else None,
         )
 
-    def parse_object(raw: str) -> dict[str, Any] | None:
-        try:
-            obj = json.loads(raw)
-        except json.JSONDecodeError:
-            return None
-        return obj if isinstance(obj, dict) else None
-
     def parse_result(proc: subprocess.CompletedProcess[str]) -> dict[str, Any]:
         stdout = (proc.stdout or "").strip()
         stderr = (proc.stderr or "").strip()
-        payload = parse_object(stdout) or (parse_object(stderr) if not stdout else None)
+        payload = _parse_json_object(stdout) or _parse_json_object(stderr)
         if payload is not None:
             return payload
         if "node::PlatformInit" in stderr and "Assertion failed" in stderr:
@@ -212,10 +236,14 @@ def run_cli(args: list[str], ttl: int = 0, refresh: bool = False) -> Any:
         raise RuntimeError(f"CLI 调用超时: {' '.join(args[:3])}") from exc
 
     if proc.returncode != 0 or not payload.get("ok"):
-        err = payload.get("error") or {}
-        raise RuntimeError(err.get("message") or payload.get("message") or "CLI 调用失败")
+        raise RuntimeError(_format_cli_error(payload))
 
     data = payload.get("data")
+    if args[:2] in (["special", "limit-up-pool"], ["market", "snapshot"]) and isinstance(data, dict):
+        meta = payload.get("meta") or {}
+        data = {**data, "truncated": bool(data.get("truncated") or meta.get("truncated"))}
+        if "total" not in data and meta.get("total") is not None:
+            data["total"] = meta["total"]
     if ttl > 0:
         with _CACHE_LOCK:
             _CACHE[cache_key] = (time.monotonic() + ttl, data)
@@ -229,6 +257,14 @@ _RAW_FAST_QUOTES = fast_quotes.fetch_tencent_quotes
 def _should_use_fast_quotes() -> bool:
     """生产环境自动启用极速行情；若单测已 mock run_cli 且未 mock fast_quotes，则尊重单测桩。"""
     return (run_cli is _RAW_RUN_CLI) or (fast_quotes.fetch_tencent_quotes is not _RAW_FAST_QUOTES)
+
+
+def _fetch_fast_quotes(codes: list[str], *, ttl: float = 3.0, refresh: bool = False) -> dict[str, Any]:
+    if fast_quotes.fetch_tencent_quotes is not _RAW_FAST_QUOTES:
+        return fast_quotes.fetch_tencent_quotes(codes, ttl=ttl, refresh=refresh)
+    if _should_use_fast_quotes():
+        return fast_quotes.fetch_fast_quotes(codes, ttl=ttl, refresh=refresh)
+    return {}
 
 
 def handle_search(params: dict[str, list[str]], refresh: bool) -> Any:
@@ -272,11 +308,7 @@ def handle_stock(params: dict[str, list[str]], refresh: bool) -> Any:
     # 日历天约需交易日数量的 1.65 倍，再留 15 天缓冲以覆盖长假
     start_ms = end_ms - int((days * 1.65 + 15) * 86400 * 1000)
 
-    fast_snap = (
-        fast_quotes.fetch_tencent_quotes([code], ttl=3.0, refresh=refresh).get(code)
-        if _should_use_fast_quotes()
-        else None
-    )
+    fast_snap = _fetch_fast_quotes([code], ttl=3.0, refresh=refresh).get(code)
 
     if is_etf_code(code):
         with ThreadPoolExecutor(max_workers=3) as pool:
@@ -385,11 +417,7 @@ def handle_watchlist(params: dict[str, list[str]], refresh: bool) -> Any:
     if len(codes) > 100:
         raise ValueError("单次最多查询 100 只标的")
 
-    fast_map = (
-        fast_quotes.fetch_tencent_quotes(codes, ttl=3.0, refresh=refresh)
-        if _should_use_fast_quotes()
-        else {}
-    )
+    fast_map = _fetch_fast_quotes(codes, ttl=3.0, refresh=refresh)
     all_items: list[Any] = []
     all_names: dict[str, str] = {}
     latest_ts: int | None = None
@@ -479,9 +507,21 @@ def handle_watchlist(params: dict[str, list[str]], refresh: bool) -> Any:
     }
 
 
+def current_session(now):
+    return market_session.session(now, lambda: run_cli(["market","calendar"], ttl=1800))
+
+
 def handle_limit_up(params: dict[str, list[str]], refresh: bool) -> Any:
     size = validate_int(params.get("size", [None])[0], default=100, min_val=1, max_val=200)
-    return run_cli(["special", "limit-up-pool", "--size", str(size)], ttl=20, refresh=refresh)
+    now = datetime.now(SH_TZ)
+    state = current_session(now)
+    try:
+        data = run_cli(["special", "limit-up-pool", "--size", str(size)], ttl=20, refresh=refresh)
+    except RuntimeError:
+        if state not in ("closed", "preopen"):
+            raise
+        data = {"item": [], "timestamp": None}
+    return market_session.pool(data, size, now, state)
 
 
 def handle_ladder(_params: dict[str, list[str]], refresh: bool) -> Any:
@@ -535,10 +575,10 @@ def handle_dragon_tiger(params: dict[str, list[str]], refresh: bool) -> Any:
 
 
 if __package__:
-    from . import review_api, review_store, rolling
+    from . import market_overview, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
     from .daily_picks import handle as handle_daily_picks
 else:
-    import review_api, review_store, rolling
+    import market_overview, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
     from daily_picks import handle as handle_daily_picks
 
 
@@ -676,7 +716,168 @@ def handle_holdings(_params, _refresh):
         raise ValueError("本机持仓档案不可用") from None
 
 
+def handle_quotes_source(_params: dict[str, list[str]], _refresh: bool) -> Any:
+    return fast_quotes.get_quote_source_config()
+
+
+def monitor_quotes(codes):
+    data = handle_watchlist({"thscodes":[",".join(codes)]}, False)
+    return [dict(q, last_price=_extract_quote_price(q)) for q in data["item"]]
+
+
+monitor = alert_monitor.Monitor(
+    current_session, monitor_quotes,
+    lambda: load_sim_account(SIM_ACCOUNT_PATH)["positions"] if SIM_ACCOUNT_PATH.exists() else {},
+    alerts.dispatch_alert_events,
+)
+
+
+def handle_alerts_config(_params: dict[str, list[str]], _refresh: bool) -> Any:
+    result = alerts.public_alert_config(alerts.load_alert_config())
+    status = alerts.delivery_status()
+    result["delivery"] = {k:status[k] for k in ("worker_running","pending_count","stats")}
+    result["monitor"] = monitor.status()
+    return result
+
+
+def handle_auth_status(_params: dict[str, list[str]], _refresh: bool) -> dict[str, Any]:
+    """只读检查本机 CLI 登录状态：短超时、不传 token、不自动登录、不记录凭据。"""
+    cmd = ["hithink-finance", "auth", "status", "--format", "json"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=AUTH_STATUS_TIMEOUT,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("未找到 hithink-finance 命令，请确认 CLI 已全局安装") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("检查登录状态超时，请稍后重试") from exc
+
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    payload = _parse_json_object(stdout) or _parse_json_object(stderr)
+    if payload is None:
+        raise RuntimeError("无法解析 CLI 登录状态")
+
+    if proc.returncode not in (0, 3) or not payload.get("ok"):
+        err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+        code = str(err.get("code") or "").strip().upper()
+        if code in _AUTH_LOGIN_GUIDANCE:
+            raise RuntimeError(_AUTH_LOGIN_GUIDANCE[code])
+        raise RuntimeError("无法读取 CLI 登录状态")
+
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise RuntimeError("无法解析 CLI 登录状态")
+
+    raw_method = data.get("active_method")
+    method = raw_method.strip().lower() if isinstance(raw_method, str) else ""
+    active_method = method if _AUTH_METHOD_RE.match(method) else None
+    return {
+        "connected": bool(data.get("connected")),
+        "pending": bool(data.get("pending")),
+        "active_method": active_method,
+    }
+
+
+def handle_strong_picks(params, refresh=False):
+    if __package__:
+        from . import strategy_lab, strong_gate
+    else:
+        import strategy_lab, strong_gate
+    empty = dict(as_of="", strategies=[], items=[], watch=[])
+    try:
+        lab = json.loads(strategy_lab.OUTPUT.read_text())
+        rows = lab["strategies"]
+        if (lab["version"] != strategy_lab.version() or len(rows) != 2
+                or {r["strategy"] for r in rows} != set(strategy_lab.STRATEGIES)):
+            raise ValueError("策略版本或结果不完整")
+        for row in rows:
+            row["passed"], row["reason"] = strategy_lab.verdict(row["oos"], row["stress"])
+        cutoff = datetime.strptime(lab["as_of"], "%Y-%m-%d").date()
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return dict(empty, message="缺少当前版本的验证结果，请重跑策略实验")
+    now = datetime.now(SH_TZ)
+    base = dict(empty, as_of=lab["as_of"], strategies=rows)
+    if not any(row["passed"] for row in rows):
+        return dict(base, message="突破和回踩均未通过样本外与成本压力检查，展开量化实验室查看成绩。")
+    if not 0 < (now.date() - cutoff).days <= 31:
+        return dict(base, message="验证日期过期或尚未生效，暂停强推荐")
+    report = handle_daily_picks({}, False)
+    quotes = {}
+    try:
+        calendar = run_cli(["market", "calendar"], ttl=300)["item"]
+        today = now.strftime("%Y%m%d")
+        prior = max(r["date"] for r in calendar if r["date"] < today)
+        expected = datetime.strptime(prior, "%Y%m%d").strftime("%Y-%m-%d 收盘")
+        active = current_session(now) == "open" and report.get("as_of") == expected
+        if active and report.get("status") == "ready":
+            codes = [item["code"] for item in report["items"]]
+            for q in handle_watchlist({"thscodes": [",".join(codes)]}, False)["item"]:
+                ts = normalize_quote_ts(q.get("quote_ts"))
+                if ts and 0 <= time.time() * 1000 - ts <= 90000:
+                    quotes[q["thscode"]] = dict(open=q.get("open_price"), high=q.get("high_price"),
+                                                low=q.get("low_price"), last=_extract_quote_price(q))
+    except (KeyError, TypeError, ValueError, RuntimeError, OSError, subprocess.TimeoutExpired):
+        return dict(base, message="无法核实交易日历或最新行情，暂停强推荐")
+    return {**base, **strong_gate.decide(report, rows, quotes, active)}
+
+
+def handle_vibe(params, refresh):
+    part = params.get("part", [""])[0]
+    if part == "books":
+        if __package__:
+            from .vibe_books import load_books
+        else:
+            from vibe_books import load_books
+        return load_books(BASE_DIR / ".daily-picks" / "book-lab")
+    if part == "shadow":
+        if __package__:
+            from .vibe_shadow import replay
+        else:
+            from vibe_shadow import replay
+        raw_bps = params.get("bps", [""])[0]
+        if not re.fullmatch(r"[0-9]{1,3}", raw_bps) or int(raw_bps)>100:
+            raise ValueError("附加费用必须为 0 至 100 个基点")
+        if not SIM_ACCOUNT_PATH.exists():
+            return replay([], int(raw_bps))
+        try:
+            trades = json.loads(SIM_ACCOUNT_PATH.read_text(encoding="utf-8"))["trades"]
+        except (KeyError, TypeError, ValueError, OSError):
+            raise ValueError("模拟仓账本读取失败") from None
+        return replay(trades, int(raw_bps))
+    if "seq" in params:
+        seq = params["seq"][0]
+        if not re.fullmatch(r"[0-9]{1,24}",seq):
+            raise ValueError("公告序号无效")
+        data = run_cli(["news","notice-detail","--seq",seq],3600,refresh)
+        rows = (data.get("summary") or {}).get("items") or []
+        return {"lines":[str(row.get("content"))[:1500] for row in rows[:8] if row.get("content")]}
+    raw = params.get("thscode", [""])[0]
+    if not raw:
+        return vibe_bridge.catalog()
+    code = _infer_ashare_code(raw)
+    if not code:
+        raise ValueError("请填写六位代码")
+    return vibe_bridge.research(code, is_etf_code(code), run_cli, handle_stock, refresh)
+
+
+def handle_market_overview(_params, refresh):
+    return market_overview.load(run_cli, current_session, handle_limit_up, refresh)
+
+
 API_ROUTES = {
+    "/api/market-overview": handle_market_overview,
+    "/api/review/vibe": handle_vibe,
+    "/api/strong-picks": handle_strong_picks,
+    "/api/quotes/source": handle_quotes_source,
+    "/api/alerts/config": handle_alerts_config,
+    "/api/review/auth-status": handle_auth_status,
     "/api/review/rolling": rolling.handle,
     "/api/review": lambda params, refresh: review_api.overview(SIM_ACCOUNT_PATH),
     "/api/review/backtest": lambda params, refresh: review_api.replay(
@@ -746,7 +947,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if (path == "/api/local-holdings" or path.startswith("/api/review")) and not self._private_view():
             self.send_json(403, {"ok": False, "error": "仅限本机私人看盘页"})
             return
-        if (path in ("/api/daily-picks", "/api/pick-score", "/api/pick-ai-analysis") or path.startswith("/api/sim/")) and self._is_cross_site_request():
+        if (path in ("/api/daily-picks", "/api/strong-picks", "/api/pick-score", "/api/pick-ai-analysis") or path.startswith("/api/sim/") or path.startswith("/api/alerts/") or path == "/api/quotes/source") and self._is_cross_site_request():
             self.send_json(403, {"ok": False, "error": "仅限本机看盘页"})
             return
         params = parse_qs(parsed.query)
@@ -1139,8 +1340,110 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 {"ok": False, "data": None, "error": "重置模拟仓失败", "fetched_at": now_sh_iso()},
             )
 
+    def _parse_local_post_json(self, max_bytes: int) -> Any | None:
+        if self._is_cross_site_request():
+            self.send_json(403, {"ok": False, "data": None, "error": "仅限本机看盘页", "fetched_at": now_sh_iso()})
+            return None
+        raw = self._read_json_body(max_bytes=max_bytes, require_content_type=True, oversize_status=413)
+        if raw is None:
+            return None
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {"ok": False, "data": None, "error": f"JSON 解析失败: {exc}", "fetched_at": now_sh_iso()})
+            return None
+
+    def _handle_post_quote_source(self) -> None:
+        payload = self._parse_local_post_json(2048)
+        if payload is None:
+            return
+        try:
+            data = fast_quotes.set_quote_source_config((payload or {}).get("mode", "") if isinstance(payload, dict) else "")
+            self.send_json(200, {"ok": True, "data": data, "error": None, "fetched_at": now_sh_iso()})
+        except ValueError as exc:
+            self.send_json(400, {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()})
+
+    def _handle_post_alerts_config(self) -> None:
+        payload = self._parse_local_post_json(4096)
+        if payload is None:
+            return
+        try:
+            saved = alerts.save_alert_config(payload)
+            self.send_json(200, {"ok": True, "data": alerts.public_alert_config(saved), "error": None, "fetched_at": now_sh_iso()})
+        except ValueError as exc:
+            self.send_json(400, {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()})
+
+    def _handle_post_alerts_notify(self) -> None:
+        payload = self._parse_local_post_json(16384)
+        if payload is None:
+            return
+        try:
+            events = payload.get("events") if isinstance(payload, dict) else []
+            res = alerts.dispatch_alert_events(events or [])
+            self.send_json(200, {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
+        except ValueError as exc:
+            self.send_json(400, {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()})
+
+    def _handle_post_alerts_test(self) -> None:
+        if self._is_cross_site_request():
+            self.send_json(403, {"ok": False, "data": None, "error": "仅限本机看盘页", "fetched_at": now_sh_iso()})
+            return
+        test_event = [{
+            "scope": "positions",
+            "code": "TEST",
+            "name": "测试标的",
+            "kind": "profit",
+            "message": "这是一条测试预警（确认弹窗、提示音与飞书通道畅通）",
+        }]
+        res = alerts.dispatch_alert_events(test_event, force=True)
+        self.send_json(200, {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
+
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path == "/api/review/vibe":
+            if not self._private_view():
+                self.send_json(403, {"ok":False,"error":"仅限本机私人看盘页"})
+                return
+            payload = self._parse_local_post_json(4096)
+            if payload is None:
+                return
+            try:
+                value = vibe_bridge.action(payload, handle_stock, ai_book_advisor, _infer_ashare_code, is_etf_code,
+                                           market_overview.recent_context)
+                self.send_json(200, {"ok": True,"data":value})
+            except ValueError as exc:
+                self.send_json(400, {"ok":False,"error":str(exc)[:120]})
+            except vibe_bridge.ReviewUnavailable as exc:
+                self.send_json(502, {"ok":False,"error":str(exc)})
+            except Exception:
+                self.send_json(502, {"ok":False,"error":"研究服务暂不可用，保留原始行情"})
+            return
+        if parsed.path == "/api/alerts/monitor":
+            if not self._private_view():
+                self.send_json(403, {"ok":False,"error":"仅限本机私人看盘页"})
+                return
+            payload = self._parse_local_post_json(16384)
+            if payload is None:
+                return
+            try:
+                result = monitor.configure(payload)
+            except (ValueError, OSError) as exc:
+                self.send_json(400, {"ok":False,"error":str(exc) if isinstance(exc,ValueError) else "监控设置写入失败"})
+                return
+            self.send_json(200, {"ok":True,"data":result,"fetched_at":now_sh_iso()})
+            return
+        if parsed.path == "/api/quotes/source":
+            self._handle_post_quote_source()
+            return
+        if parsed.path == "/api/alerts/config":
+            self._handle_post_alerts_config()
+            return
+        if parsed.path == "/api/alerts/notify":
+            self._handle_post_alerts_notify()
+            return
+        if parsed.path == "/api/alerts/test":
+            self._handle_post_alerts_test()
+            return
         if parsed.path == "/api/review/note":
             if not self._private_view():
                 self.send_json(403, {"ok": False, "error": "仅限本机私人看盘页"})
@@ -1179,6 +1482,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), DashboardHandler)
+    alerts.start_retry_worker()
+    threading.Thread(target=monitor.run, name="position-monitor", daemon=True).start()
     print(f"看盘网页已启动: http://{HOST}:{PORT}", flush=True)
     try:
         server.serve_forever()

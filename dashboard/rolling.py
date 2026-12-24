@@ -9,9 +9,9 @@ from pathlib import Path
 import numpy as np
 
 if __package__:
-    from . import long_history, pick_feed as feed, rolling_data
+    from . import long_history, pick_feed as feed, rolling_data, historical_pool
 else:
-    import long_history, pick_feed as feed, rolling_data
+    import long_history, pick_feed as feed, rolling_data, historical_pool
 
 
 def iso(ms):
@@ -53,7 +53,7 @@ def compute(folder,progress):
         from . import regime, rolling_sim
     else:
         import regime, rolling_sim
-    paths,names,cal = long_history.prepare(folder,progress)
+    paths,names,cal = long_history.prepare(folder,progress,historical=True)
     windows = periods(cal,folder.name)
     prices,scores,vol,breadth,count = rolling_data.prepare(paths,names,cal,progress)
     regimes = regime.classify(cal,breadth)
@@ -84,14 +84,34 @@ def compute(folder,progress):
             rows.append(row)
         results.append(dict(label=label,start=iso(dates[0]),end=iso(dates[-1]),rows=rows,
                             baseline=summary(rows,"baseline"),dynamic=summary(rows,"dynamic")))
-    report = dict(status="ready",as_of=iso(cal[-1]),regime=regimes[cal[-1]],windows=results,
-                  message=f"五年 · {count}/{len(names)} 只有行情 · 15 个换仓起点 · 9 个滚动年窗 · 360 个模拟账户",
+    days = windows[0][1]
+    covered = names.coverage(days)
+    reconstructed = len(days) if names.compiled else 0
+    source = (f"按上市区间重建 {reconstructed} 天 · 原始目录 {covered} 天 · 补入 {len(names.extra)} 只退出证券"
+              if names.compiled else f"当日目录 {covered}/{len(days)} 天")
+    report = dict(reconstructed_days=reconstructed, universe_days=covered, total_days=len(days), historical_extra=len(names.extra), status="ready",as_of=iso(cal[-1]),regime=regimes[cal[-1]],windows=results,
+                  message=f"五年 · 行情覆盖 {count}/{len(names)} 只 · {source} · 15 个换仓起点 · 9 个滚动年窗 · 360 个模拟账户",
                   assumptions=[
                   "按每日收盘信号、次日开盘模拟。每组初始10万元，低乖离反转 Top8，每15个交易日调仓，常规替换最多2只。收益为累计值，最大回撤按每日净值计算。",
                   "市场宽度为有成交且有60根日线的股票中站上60日均线的比例。连续3日不低于60%为牛市，不高于40%为熊市，其余为震荡。",
                   "固定组等额预算。动态组每15个交易日调仓，新仓按20日波动率反比配置，已有持仓超目标总仓位2%（相对值）时减持，牛市、震荡、熊市目标仓位上限分别为100%、65%、30%。停牌、跌停或价格波动可能导致实际仓位偏离。",
                   "前三年与后两年分别从现金开始，留出期只借用此前行情预热，不继承仓位。参数固定，历史整体结果此前已知，不能替代未来实测。",
-                  "开盘涨停不买、跌停不卖，计佣金和印花税，未计滑点。使用截止日股票目录、ST/退市标记和前复权价格，有幸存者偏差。各起点高度重叠，盈利组数不代表独立胜率。"])
+                  "开盘涨停不买、跌停不卖，计佣金和印花税，未计滑点。按当日目录筛选并补取历史证券，缺目录的日期回退至截止日名单及 ST 标记。前复权价格和缺失的退市记录仍可能导致偏差。各起点高度重叠，盈利组数不代表独立胜率。"])
+    if names.compiled:
+        report["assumptions"][-1] = (
+            "本重建池仅用于滚动验证。按上市日（含）至摘牌日（不含）纳入沪深京证券，含并购退出。买入前复核当日 ST 和整理状态。三只北交所转板股在转板前已停牌，不生成交易。"
+            "沪深退出股使用 BaoStock 前复权日线和逐日 ST，深市存续股用简称变更记录。北交所回填已核实的五只风险警示，仍可能漏掉其他历史标记。沪市44只整理股按末次 ST 后的14至15个有成交日估算整理期。"
+            "持有至摘牌仍无法卖出按零回收压力情景核销，不代表实际清算金额。计佣金和印花税，未计滑点。")
+        report["exit_audit"] = {}
+        for mode in ("baseline","dynamic"):
+            runs=[entry[mode] for entry in ledgers[windows[0][0]]]
+            affected=[t for run in runs for t in run["trades"] if t["side"]=="buy" and t["code"] in names.exits]
+            report["exit_audit"][mode] = dict(buys=len(affected), securities=len({t["code"] for t in affected}),
+                writeoffs=sum(len(run["writeoffs"]) for run in runs))
+        fixed, dynamic = report["exit_audit"]["baseline"], report["exit_audit"]["dynamic"]
+        report["assumptions"].append(
+            f"五年全期 15 个起点合计，固定组买入后来退出的证券 {fixed['securities']} 只，核销 {fixed['writeoffs']} 次。"
+            f"动态组买入 {dynamic['securities']} 只，核销 {dynamic['writeoffs']} 次。")
     return report,ledgers
 
 
@@ -101,17 +121,19 @@ _job = {}
 
 def output(folder):
     key = hashlib.sha256()
-    for name in ("rolling","rolling_data","rolling_sim","regime","trade_guard","qlib_factors","long_history"):
+    for name in ("rolling","historical_pool","rolling_data","rolling_sim","regime","trade_guard","qlib_factors","long_history"):
         key.update(Path(__file__).with_name(name+".py").read_bytes())
     root = feed.CACHE/"history"/folder.name
-    for p in [folder/"symbols.json",root/"calendar.json",*sorted(root.glob("*.gz"))]:
+    for p in [historical_pool.archive(folder),*historical_pool.sources(folder),root/"calendar.json",*sorted(root.glob("*.gz"))]:
         if p.exists():
-            key.update(f"{p.name}:{p.stat().st_mtime_ns}:{p.stat().st_size}".encode())
+            key.update(f"{p.parent.name}/{p.name}:{p.stat().st_mtime_ns}:{p.stat().st_size}".encode())
     return folder/("rolling-"+key.hexdigest()[:16]+".json")
 
 
 def handle(params,refresh=False):
-    folder = max((p.parent for p in feed.CACHE.glob("[0-9]"*8+"/report.json")),default=None)
+    candidates = sorted(p.parent for p in feed.CACHE.glob("[0-9]"*8+"/report.json"))
+    latest = candidates[-1] if candidates else None
+    folder = next((f for f in reversed(candidates) if historical_pool.archive(f).exists()),latest)
     if folder is None:
         return dict(status="error",message="缺少每日行情")
     def progress(message):
@@ -119,7 +141,7 @@ def handle(params,refresh=False):
             _job.update(status="running",message=message)
     def run():
         try:
-            long_history.prepare(folder,progress)
+            long_history.prepare(folder,progress,historical=True)
             path = output(folder)
             report,ledgers = compute(folder,progress)
             if output(folder)!=path:
@@ -141,7 +163,10 @@ def handle(params,refresh=False):
             return data
         path = output(folder)
         if path.exists():
-            return json.loads(path.read_text())
+            result = json.loads(path.read_text())
+            if latest != folder:
+                result["message"] += f" · {latest.name} 日报尚无重建池，沿用 {folder.name} 验证结果"
+            return result
         _job.update(status="running",message="准备五年行情与指标预热")
         threading.Thread(target=run,daemon=True).start()
         return dict(_job)

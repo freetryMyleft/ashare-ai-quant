@@ -24,7 +24,7 @@ def window(day, years):
         return end.replace(year=end.year-years,day=28)
 
 
-def prepare(folder, progress):
+def prepare(folder, progress, *, historical=False):
     root = feed.CACHE/"history"/folder.name
     root.mkdir(parents=True,exist_ok=True)
     calendar = root/"calendar.json"
@@ -45,6 +45,15 @@ def prepare(folder, progress):
     names = json.loads((folder/"symbols.json").read_text())
     codes = sorted(names)
     groups = [codes[i:i+10] for i in range(0,len(codes),10)]
+    if historical:
+        if __package__:
+            from .historical_pool import Pool
+        else:
+            from historical_pool import Pool
+        names = Pool(folder,dates)
+        # 原先的股票分组保持不变，只补取旧目录中消失的证券。
+        if not names.compiled:
+            groups.extend(names.extra[i:i+10] for i in range(0,len(names.extra),10))
     valid_dates = set(dates)
     def batch(group):
         key = ",".join(group)
@@ -79,6 +88,8 @@ def prepare(folder, progress):
             progress(f"同花顺五年日线下载 {len(paths)}/{len(groups)} 批，三年和五年共用")
     finally:
         pool.shutdown(cancel_futures=True)
+    if historical and names.compiled:
+        paths.append(names.compiled)
     return paths,names,dates
 
 

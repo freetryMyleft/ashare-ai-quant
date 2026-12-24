@@ -83,6 +83,21 @@ def _parse_regime(raw_regime: Mapping[str, Any] | None) -> tuple[str, float]:
     return state, exp
 
 
+def _extract_exits(names: Any) -> dict[str, int]:
+    """安全提取可选的 names.exits 映射 {股票代码: 最后可交易日ms}。"""
+    raw_exits = getattr(names, "exits", None)
+    if not isinstance(raw_exits, Mapping):
+        return {}
+    exits: dict[str, int] = {}
+    for raw_code, raw_day in raw_exits.items():
+        code = str(raw_code).strip()
+        day_val = _to_finite(raw_day)
+        if not code or day_val is None:
+            continue
+        exits[code] = int(day_val)
+    return exits
+
+
 def _bar_open_price(bar: Sequence[Any] | None) -> float | None:
     if not bar or len(bar) < 1:
         return None
@@ -200,6 +215,7 @@ def simulate(
             "avg_exposure_pct": 0.0,
             "nav": [],
             "trades": [],
+            "writeoffs": [],
             "final_equity": round(float(initial_cash), 2),
             "total_fees": 0.0,
             "execution_stats": {
@@ -212,6 +228,8 @@ def simulate(
                 "circuit_triggers": 0,
                 "circuit_recoveries": 0,
                 "probe_buys": 0,
+                "writeoff_count": 0,
+                "writeoff_amount": 0.0,
                 "final_risk_state": "normal",
                 "final_risk_peak_equity": round(float(initial_cash), 2),
             },
@@ -226,9 +244,11 @@ def simulate(
         if next_idx < len(sorted_dates):
             exec_to_signal[sorted_dates[next_idx]] = sig_ms
 
+    exits = _extract_exits(names)
     cash = float(initial_cash)
     holdings: dict[str, dict[str, Any]] = {}  # code -> {shares, cost, last_price, buy_date_ms}
     trades: list[dict[str, Any]] = []
+    writeoffs: list[dict[str, Any]] = []
     nav: list[float] = []
     daily_exposures: list[float] = []
     peak_equity = cash
@@ -263,11 +283,64 @@ def simulate(
         "circuit_triggers": 0,
         "circuit_recoveries": 0,
         "probe_buys": 0,
+        "writeoff_count": 0,
+        "writeoff_amount": 0.0,
         "final_risk_state": "normal",
         "final_risk_peak_equity": round(cash, 2),
     }
 
     lot_size = qlib_factors.LOT_SIZE
+
+    def security_name(day, code):
+        return (names.at(day,code) if hasattr(names,"at") else names.get(code)) or code
+
+    def _writeoff_delisted(
+        d_ms: int,
+        d_ymd: str,
+        day_bars: Mapping[str, Sequence[Any]],
+    ) -> None:
+        """对超过最后可交易日且无行情的退市持仓做零回收压力测试核销（不伪造成交）。"""
+        if not exits or not holdings:
+            return
+        for code in sorted(holdings.keys()):
+            last_day_ms = exits.get(code)
+            if last_day_ms is None or d_ms <= last_day_ms:
+                continue
+            bar = day_bars.get(code)
+            if _bar_open_price(bar) is not None or _bar_close_price(bar) is not None:
+                continue
+            pos = holdings.pop(code)
+            held_shares = int(pos["shares"])
+            last_price = float(pos["last_price"])
+            writeoff_amount = round(held_shares * last_price, 2)
+            cost_amount = round(float(pos["cost"]) * held_shares, 2)
+            last_quote_ms = pos.get("last_quote_ms", pos["buy_date_ms"])
+            last_ymd = qlib_factors._ms_to_ymd(last_quote_ms)
+            stock_name = (
+                (names.at(d_ms, code) if hasattr(names, "at") else names.get(code))
+                or (names.at(last_day_ms, code) if hasattr(names, "at") else None)
+                or names.get(code)
+                or code
+            )
+            writeoffs.append(
+                {
+                    "date": d_ymd,
+                    "date_ms": d_ms,
+                    "code": code,
+                    "name": stock_name,
+                    "shares": held_shares,
+                    "last_price": round(last_price, 2),
+                    "amount": writeoff_amount,
+                    "cost_amount": cost_amount,
+                    "pnl": round(-cost_amount, 2),
+                    "recovery": 0.0,
+                    "last_tradable_date": last_ymd,
+                    "last_tradable_date_ms": last_quote_ms,
+                    "reason": f"超过最后可交易日({last_ymd})且无行情，按退市零回收压力测试核销",
+                }
+            )
+            exec_stats["writeoff_count"] += 1
+            exec_stats["writeoff_amount"] = round(exec_stats["writeoff_amount"] + writeoff_amount, 2)
 
     def _execute_sell(
         code: str,
@@ -285,15 +358,13 @@ def simulate(
         if not bar or len(bar) < 6:
             exec_stats["blocked_suspension"] += 1
             return False
-        can_sell, block_reason = trade_guard.check_bar_execution(
+        can_sell, block_reason = trade_guard.check_open_execution(
             side="sell",
             open_price=bar[0],
-            high_price=bar[0],  # 开盘撮合不能预知盘中是否开板
-            low_price=bar[0],
             volume=bar[4],
             prev_close=bar[5],
             code=code,
-            name=names.get(code, code),
+            name=security_name(exec_ms, code),
         )
         if not can_sell:
             if "跌停" in block_reason:
@@ -328,7 +399,7 @@ def simulate(
                 "date_ms": exec_ms,
                 "side": "sell",
                 "code": code,
-                "name": names.get(code, code),
+                "name": security_name(exec_ms, code),
                 "price": round(open_p, 2),
                 "shares": qty,
                 "fee": fee,
@@ -341,6 +412,9 @@ def simulate(
     for d_ms in sorted_dates:
         d_ymd = qlib_factors._ms_to_ymd(d_ms)
         day_bars = bars.get(d_ms) or {}
+
+        # 0. 退市零回收核销：仅在严格超过最后可交易日且当日无价时触发，绝不预先使用未来退市信息
+        _writeoff_delisted(d_ms, d_ymd, day_bars)
 
         # 若当日是调仓执行日，仅读取前一日收盘信号（rankings[sig_ms] 与 regimes[sig_ms]）并在开盘执行
         sig_ms = exec_to_signal.get(d_ms)
@@ -450,15 +524,15 @@ def simulate(
                     bar = day_bars.get(code)
                     if not bar or len(bar) < 6:
                         continue
-                    can_buy, block_reason = trade_guard.check_bar_execution(
+                    if hasattr(names, "can_enter") and not names.can_enter(d_ms, code):
+                        continue
+                    can_buy, block_reason = trade_guard.check_open_execution(
                         side="buy",
                         open_price=bar[0],
-                        high_price=bar[0],  # 开盘撮合不能预知盘中是否开板
-                        low_price=bar[0],
                         volume=bar[4],
                         prev_close=bar[5],
                         code=code,
-                        name=names.get(code, code),
+                        name=security_name(d_ms, code),
                     )
                     if not can_buy:
                         if "涨停" in block_reason:
@@ -559,7 +633,7 @@ def simulate(
                             "date_ms": d_ms,
                             "side": "buy",
                             "code": code,
-                            "name": names.get(code, code),
+                            "name": security_name(d_ms, code),
                             "price": round(open_p, 2),
                             "shares": shares,
                             "fee": fee,
@@ -574,6 +648,7 @@ def simulate(
             cp = _bar_close_price(day_bars.get(code))
             if cp is not None:
                 pos["last_price"] = cp
+                pos["last_quote_ms"] = d_ms
             mv += int(pos["shares"]) * float(pos["last_price"])
 
         equity = round(cash + mv, 2)
@@ -602,6 +677,7 @@ def simulate(
         "avg_exposure_pct": avg_exposure_pct,
         "nav": nav,
         "trades": trades,
+        "writeoffs": writeoffs,
         "final_equity": final_equity,
         "total_fees": round(total_fees, 2),
         "execution_stats": exec_stats,

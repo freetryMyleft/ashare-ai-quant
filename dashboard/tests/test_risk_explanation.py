@@ -536,7 +536,7 @@ class TestRiskNeonCliChannel(unittest.TestCase):
             cmd[1:10],
             [
                 "--model",
-                "Gemini 4 Neon (Medium)",
+                "gemini-4-neon-medium",
                 "--mode",
                 "plan",
                 "--sandbox",

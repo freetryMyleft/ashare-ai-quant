@@ -151,6 +151,11 @@ def generate(days, report, force=False, morning=False):
                         closing[code] = rows
                 yield codes,groups
         candidates = _scan_all_candidates(names,days,batches(),update)
+        ranks = {}
+        for item in candidates:
+            strategy = item["strategy"]
+            ranks[strategy] = ranks.get(strategy, 0) + 1
+            item["strategy_rank"] = ranks[strategy]
         if result["checked"] < .95*len(names):
             return dict(result,status="error",message="最新日线覆盖不足 95%，暂停发布，请稍后重试")
         feed.write_json(result_path.parent/"close.json",dict(dates=[ms for _,ms in days],tracked=closing))
@@ -192,7 +197,7 @@ def generate(days, report, force=False, morning=False):
                         seen_books.append(book)
             except Exception:
                 item["graph"] = dict(mode="策略图暂不可用",books=0,evidence=[])
-        update(message="正在结合 23 册读书笔记由 AI 复审精选 Top 5")
+        update(message="正在用书本策略核对候选，最多保留 5 只")
         items, ai_selection = ai_book_advisor.review_and_select_picks(pool_items, max_items=5)
         if not ai_selection.get("used_model"):
             update(message="正在生成条件解读")

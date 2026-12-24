@@ -174,7 +174,58 @@ def compute_alpha_factors(
         lows[i] = l
         vols[i] = v
 
-    if vols[-1] <= 0:
+    return _compute_factors_from_arrays(opens, highs, lows, closes, vols, mode_norm=mode_norm)
+
+def _extract_ohlcv_arrays(
+    bars: Sequence[Mapping[str, Any]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """将单只股票的 K 线列表一次性抽成连续 NumPy OHLCV 向量，避免截面循环重复解析字典。"""
+    n = len(bars)
+    opens = np.full(n, np.nan, dtype=np.float64)
+    highs = np.full(n, np.nan, dtype=np.float64)
+    lows = np.full(n, np.nan, dtype=np.float64)
+    closes = np.full(n, np.nan, dtype=np.float64)
+    vols = np.full(n, np.nan, dtype=np.float64)
+    for i, b in enumerate(bars):
+        if not isinstance(b, Mapping):
+            continue
+        o = _to_finite(b.get("open_price"))
+        c = _to_finite(b.get("close_price"))
+        h = _to_finite(b.get("high_price"))
+        l = _to_finite(b.get("low_price"))
+        v = _to_finite(b.get("volume"))
+        if (
+            o is not None and c is not None and h is not None and l is not None and v is not None
+            and o > 0 and c > 0 and h > 0 and l > 0 and v >= 0
+        ):
+            opens[i] = o
+            highs[i] = h
+            lows[i] = l
+            closes[i] = c
+            vols[i] = v
+    return opens, highs, lows, closes, vols
+
+
+def _compute_factors_from_arrays(
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    vols: np.ndarray,
+    *,
+    mode_norm: str,
+) -> dict[str, float] | None:
+    """基于连续 NumPy 窗口数组计算 8 个精选 Alpha158 因子与合成评分。"""
+    n = len(closes)
+    if n < MIN_BARS or not (vols[-1] > 0):
+        return None
+    if not (
+        np.all(np.isfinite(closes))
+        and np.all(np.isfinite(opens))
+        and np.all(np.isfinite(highs))
+        and np.all(np.isfinite(lows))
+        and np.all(np.isfinite(vols))
+    ):
         return None
 
     c_now = closes[-1]
@@ -276,7 +327,16 @@ def _prepare_histories(
             prev_ms = ms_int
             date_to_idx[ms_int] = idx
         if ok:
-            prepared[str(code)] = {"bars": raw_bars, "date_to_idx": date_to_idx}
+            opens, highs, lows, closes, vols = _extract_ohlcv_arrays(raw_bars)
+            prepared[str(code)] = {
+                "bars": raw_bars,
+                "date_to_idx": date_to_idx,
+                "opens": opens,
+                "highs": highs,
+                "lows": lows,
+                "closes": closes,
+                "vols": vols,
+            }
     return prepared
 
 
@@ -338,7 +398,15 @@ def evaluate_factors(
             if not valid_fut:
                 continue
 
-            fac = compute_alpha_factors(bars[max(0, idx + 1 - 30) : idx + 1], mode=mode_norm)
+            w_start = max(0, idx + 1 - 30)
+            fac = _compute_factors_from_arrays(
+                stk["opens"][w_start : idx + 1],
+                stk["highs"][w_start : idx + 1],
+                stk["lows"][w_start : idx + 1],
+                stk["closes"][w_start : idx + 1],
+                stk["vols"][w_start : idx + 1],
+                mode_norm=mode_norm,
+            )
             if fac is None:
                 continue
 
@@ -522,7 +590,15 @@ def backtest_topk_dropout(
                 continue
             if clean_filter and not _passes_universe_filter(names.get(code, ""), stk["bars"], idx):
                 continue
-            fac = compute_alpha_factors(stk["bars"][max(0, idx + 1 - 30) : idx + 1], mode=mode_norm)
+            w_start = max(0, idx + 1 - 30)
+            fac = _compute_factors_from_arrays(
+                stk["opens"][w_start : idx + 1],
+                stk["highs"][w_start : idx + 1],
+                stk["lows"][w_start : idx + 1],
+                stk["closes"][w_start : idx + 1],
+                stk["vols"][w_start : idx + 1],
+                mode_norm=mode_norm,
+            )
             if fac is not None:
                 ranked.append((fac["alpha_score"], code))
 
@@ -549,11 +625,9 @@ def backtest_topk_dropout(
                 continue
             bar = stk["bars"][e_idx]
             prev_c = _to_finite(stk["bars"][e_idx - 1].get("close_price")) if e_idx > 0 else None
-            can_sell, block_reason = trade_guard.check_bar_execution(
+            can_sell, block_reason = trade_guard.check_open_execution(
                 side="sell",
                 open_price=bar.get("open_price"),
-                high_price=bar.get("high_price"),
-                low_price=bar.get("low_price"),
                 volume=bar.get("volume"),
                 prev_close=prev_c,
                 code=code,
@@ -614,11 +688,9 @@ def backtest_topk_dropout(
                     continue
                 bar = stk["bars"][e_idx]
                 prev_c = _to_finite(stk["bars"][e_idx - 1].get("close_price")) if e_idx > 0 else None
-                can_buy, block_reason = trade_guard.check_bar_execution(
+                can_buy, block_reason = trade_guard.check_open_execution(
                     side="buy",
                     open_price=bar.get("open_price"),
-                    high_price=bar.get("high_price"),
-                    low_price=bar.get("low_price"),
                     volume=bar.get("volume"),
                     prev_close=prev_c,
                     code=code,
@@ -840,14 +912,23 @@ def evaluate_long_history(
                 if op and cp and vol and op > 0 and cp > 0 and vol > 0:
                     exec_bars[e_ms][code] = (op, cp, float(hp or op), float(lp or op), float(vol), prev_cp)
 
+            opens, highs, lows, closes, vols = _extract_ohlcv_arrays(bars)
             for t_ms in sample_dates:
                 ti = d2i.get(t_ms)
                 if ti is None or ti + 1 < MIN_BARS:
                     continue
-                c_t = _to_finite(bars[ti].get("close_price"))
-                if not c_t or c_t <= 0:
+                c_t = float(closes[ti])
+                if not (math.isfinite(c_t) and c_t > 0):
                     continue
-                fac = compute_alpha_factors(bars[max(0, ti + 1 - 30) : ti + 1], mode=mode_norm)
+                w_start = max(0, ti + 1 - 30)
+                fac = _compute_factors_from_arrays(
+                    opens[w_start : ti + 1],
+                    highs[w_start : ti + 1],
+                    lows[w_start : ti + 1],
+                    closes[w_start : ti + 1],
+                    vols[w_start : ti + 1],
+                    mode_norm=mode_norm,
+                )
                 if fac is None:
                     continue
                 if (not clean_filter) or _passes_universe_filter(names.get(code, ""), bars, ti):
@@ -1077,11 +1158,9 @@ def evaluate_long_history(
             if not bar:
                 exec_stats["blocked_suspension"] += 1
                 continue
-            can_sell, block_reason = trade_guard.check_bar_execution(
+            can_sell, block_reason = trade_guard.check_open_execution(
                 side="sell",
                 open_price=bar[0],
-                high_price=bar[2],
-                low_price=bar[3],
                 volume=bar[4],
                 prev_close=bar[5],
                 code=code,
@@ -1129,11 +1208,9 @@ def evaluate_long_history(
                 bar = day_bars.get(code)
                 if not bar:
                     continue
-                can_buy, block_reason = trade_guard.check_bar_execution(
+                can_buy, block_reason = trade_guard.check_open_execution(
                     side="buy",
                     open_price=bar[0],
-                    high_price=bar[2],
-                    low_price=bar[3],
                     volume=bar[4],
                     prev_close=bar[5],
                     code=code,

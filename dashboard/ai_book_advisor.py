@@ -169,6 +169,7 @@ def review_and_select_picks(
         "《以交易为生II》《专业投机原理》等 23 册股票交易笔记的量化复审助手。\n"
         f"下面共有 {len(profiles)} 只脱敏候选股（含策略类型、所属板块及强度、量价与综合分、止损空间、盈亏比、估值区间及各自匹配的书本要点）。\n"
         f"请对照书中的趋势强度、量价配合、风险控制与假突破/缩量陷阱反例，从中复审挑选最稳健的最多 {max_items} 只并按优劣排序。\n"
+        "只保留能给出个股具体依据和明确确认条件的候选，允许少选。若全部不合格，返回 selected 为空数组并说明原因。\n"
         "严格约束：1) 不得编造任何新价格或胜率；2) 严禁输出买入、卖出、加减仓、下单指令或收益承诺；"
         "3) books 只能从候选附带的书名中选择；4) 只输出合法 JSON 对象，格式如下：\n"
         '{"selected":[{"idx":0,"ai_score":88,"thesis":"结合书本战法说明入选理由(25-80字)",'
@@ -180,7 +181,7 @@ def review_and_select_picks(
     try:
         payload = _run_neon_prompt(prompt, timeout_sec=100.0, runner=runner)
         raw_selected = payload.get("selected")
-        if not isinstance(raw_selected, list) or not raw_selected:
+        if not isinstance(raw_selected, list):
             raise ValueError("AI 未返回有效的 selected 数组")
 
         chosen_indices: list[int] = []
@@ -230,18 +231,8 @@ def review_and_select_picks(
             if len(selected_items) >= max_items:
                 break
 
-        if not selected_items:
+        if raw_selected and not selected_items:
             raise ValueError("AI 返回候选未通过护栏校验")
-
-        # 不足 max_items 时从剩余量化高分候选中补齐
-        if len(selected_items) < min(max_items, len(pool)):
-            for idx, item in enumerate(pool):
-                if idx in chosen_indices:
-                    continue
-                selected_items.append(dict(item))
-                chosen_indices.append(idx)
-                if len(selected_items) >= max_items:
-                    break
 
         elim_note = _sanitize_text(payload.get("eliminated_note"), max_len=180) or (
             f"已结合 23 册书战法从 {len(pool)} 只跨板块候选中复审精选 {len(selected_items)} 只。"

@@ -111,6 +111,7 @@ class _Portfolio:
     year_last_equity: float = INITIAL_CASH
     year_trades: int = 0
     annual: list[dict[str, Any]] = field(default_factory=list)
+    extra_cost_rate: float = 0.0
 
     def _flush_year(self) -> None:
         if self.current_year is None:
@@ -174,28 +175,39 @@ class _Portfolio:
                 if bar is None:
                     continue
                 o, c, h, l, v = bar
-                prev_c = _extract_prev_close(stock, day_ms)
-                can_buy, _ = trade_guard.check_bar_execution(
-                    side="buy",
-                    open_price=o,
-                    high_price=h,
-                    low_price=l,
-                    volume=v,
-                    prev_close=prev_c,
-                    code=code,
-                    name=str(sig.get("name") or ""),
-                )
-                if not can_buy:
-                    continue
-
                 entry = float(sig["entry"])
                 stop = float(sig["stop"])
                 target = float(sig["target"])
                 if not (entry > stop > 0 and target > entry):
                     continue
 
-                # 次日向上跳空越过触发价直接放弃；仅盘中触及触发价才成交
+                # 次日向上跳空越过触发价直接放弃；仅开盘即触及或盘中触及触发价才成交
                 if o > entry or h < entry:
+                    continue
+
+                prev_c = _extract_prev_close(stock, day_ms)
+                sig_name = str(sig.get("name") or "")
+                if o >= entry - _EPS:
+                    can_buy, _ = trade_guard.check_open_execution(
+                        side="buy",
+                        open_price=o,
+                        volume=v,
+                        prev_close=prev_c,
+                        code=code,
+                        name=sig_name,
+                    )
+                else:
+                    can_buy, _ = trade_guard.check_bar_execution(
+                        side="buy",
+                        open_price=o,
+                        high_price=h,
+                        low_price=l,
+                        volume=v,
+                        prev_close=prev_c,
+                        code=code,
+                        name=sig_name,
+                    )
+                if not can_buy:
                     continue
 
                 budget = min(self.cash, current_equity * MAX_POSITION_WEIGHT)
@@ -210,7 +222,7 @@ class _Portfolio:
                 if not gate["allowed"]:
                     continue
                 budget *= min(gate["scale_factor"],self.circuit.position_scale_cap or 1.0)
-                shares, buy_cost = _calc_buy_shares(budget, self.cash, entry)
+                shares, buy_cost = _calc_buy_shares(budget, self.cash, entry, self.extra_cost_rate)
                 if shares <= 0:
                     continue
 
@@ -246,38 +258,79 @@ class _Portfolio:
             else:
                 continue
 
-            # T+1 限制与 RQAlpha 跌停/停牌限制：买入当日不可卖出，停牌或一字跌停封板顺延
-            prev_c = _extract_prev_close(stock, day_ms) if stock is not None else None
-            can_sell, _ = trade_guard.check_bar_execution(
-                side="sell",
-                open_price=o,
-                high_price=h,
-                low_price=l,
-                volume=v,
-                prev_close=prev_c,
-                code=code,
-                name=pos.name,
-            )
-            if pos.entry_idx >= day_idx or not can_sell:
+            # T+1 限制与涨跌停/停牌限制：开盘退出仅按开盘已知信息检查，非开盘退出保留全天一字跌停检查
+            if pos.entry_idx >= day_idx:
                 continue
+            prev_c = _extract_prev_close(stock, day_ms) if stock is not None else None
 
             if o <= pos.stop:
-                to_close.append((code, o, "gap_stop"))
-            elif l <= pos.stop:
-                # 同日双触止损与止盈时优先止损
-                to_close.append((code, pos.stop, "stop_loss"))
+                can_sell_open, _ = trade_guard.check_open_execution(
+                    side="sell",
+                    open_price=o,
+                    volume=v,
+                    prev_close=prev_c,
+                    code=code,
+                    name=pos.name,
+                )
+                if can_sell_open:
+                    to_close.append((code, o, "gap_stop"))
             elif o >= pos.target:
-                to_close.append((code, o, "take_profit"))
+                can_sell_open, _ = trade_guard.check_open_execution(
+                    side="sell",
+                    open_price=o,
+                    volume=v,
+                    prev_close=prev_c,
+                    code=code,
+                    name=pos.name,
+                )
+                if can_sell_open:
+                    to_close.append((code, o, "take_profit"))
+            elif l <= pos.stop:
+                # 同日双触止损与止盈时优先止损（非开盘成交，保留盘中/全天检查）
+                can_sell_bar, _ = trade_guard.check_bar_execution(
+                    side="sell",
+                    open_price=o,
+                    high_price=h,
+                    low_price=l,
+                    volume=v,
+                    prev_close=prev_c,
+                    code=code,
+                    name=pos.name,
+                )
+                if can_sell_bar:
+                    to_close.append((code, pos.stop, "stop_loss"))
             elif h >= pos.target:
-                to_close.append((code, pos.target, "take_profit"))
+                can_sell_bar, _ = trade_guard.check_bar_execution(
+                    side="sell",
+                    open_price=o,
+                    high_price=h,
+                    low_price=l,
+                    volume=v,
+                    prev_close=prev_c,
+                    code=code,
+                    name=pos.name,
+                )
+                if can_sell_bar:
+                    to_close.append((code, pos.target, "take_profit"))
             elif day_idx >= pos.max_exit_idx:
-                to_close.append((code, c, "time_exit"))
+                can_sell_bar, _ = trade_guard.check_bar_execution(
+                    side="sell",
+                    open_price=o,
+                    high_price=h,
+                    low_price=l,
+                    volume=v,
+                    prev_close=prev_c,
+                    code=code,
+                    name=pos.name,
+                )
+                if can_sell_bar:
+                    to_close.append((code, c, "time_exit"))
 
         for code, exit_price, exit_reason in to_close:
             pos = self.positions.pop(code)
             exit_px = _round2(exit_price)
             sell_notional = pos.shares * exit_px
-            sell_fee = _sell_fee(sell_notional)
+            sell_fee = _sell_fee(sell_notional) + _round2(sell_notional * self.extra_cost_rate)
             sell_net = _round2(sell_notional - sell_fee)
             self.cash = _round2(self.cash + sell_net)
             self.year_trades += 1
@@ -749,7 +802,7 @@ def _extract_prev_close(stock: _PreparedStock, date_ms: int) -> float | None:
     return float(pc) if pc > 0 else None
 
 
-def _calc_buy_shares(budget: float, cash: float, entry: float) -> tuple[int, float]:
+def _calc_buy_shares(budget: float, cash: float, entry: float, extra_cost_rate: float = 0.0) -> tuple[int, float]:
     """按 100 股整数倍计算可买股数与含佣金总成本，严格不超过预算与可用现金。"""
     cap = min(budget, cash)
     if cap <= MIN_COMMISSION or entry <= 0:
@@ -759,7 +812,7 @@ def _calc_buy_shares(budget: float, cash: float, entry: float) -> tuple[int, flo
     while lots > 0:
         shares = lots * LOT_SIZE
         notional = shares * entry
-        total_cost = _round2(notional + _buy_fee(notional))
+        total_cost = _round2(notional + _buy_fee(notional) + _round2(notional * extra_cost_rate))
         if total_cost <= cap + 1e-9:
             return shares, total_cost
         lots -= 1
@@ -783,7 +836,7 @@ def _build_assumptions(*, strategy: str = "all", start_ms: int | None = None) ->
         f"信号生成严格按交易日滚动截断历史日线，每次仅传入当日及之前最多 {EVAL_WINDOW_BARS} 根已完成日线（覆盖策略最大回看窗口 MA60）调用 pick_strategy.evaluate，严格杜绝未来信息。",
         window_desc,
         "回撤达25%暂停新开仓，连续空仓3个交易日后按半额预算试探，保留全期最大回撤。",
-        "仅在信号次日检查入场条件：次日开盘价 <= 触发价且盘中最高价 >= 触发价时按触发价成交；若次日向上跳空、停牌无量或开盘一字涨停封板则放弃；卖出遇一字跌停顺延至下一可成交交易日。",
+        "仅在信号次日检查入场条件：次日开盘价 <= 触发价且盘中最高价 >= 触发价时按触发价成交；若次日向上跳空、停牌无量或开盘涨停封板则放弃；开盘止损/止盈遇开盘跌停或停牌顺延，非开盘卖出遇一字跌停顺延至下一可成交交易日。",
         "严格执行 A 股 T+1 制度（买入当日不可卖出），单票不重复建仓；各策略独立核算初始资金 10 万元，单笔目标仓位不超过当前组合总权益的 20% 且不超过可用现金，按 100 股整数倍买入，并在组合回撤 >= 15% 时自动减半仓、>= 25% 触发事前风控暂停新开仓。",
         "退出判定按优先级执行：跳空低开至止损位及以下按开盘价止损（gap_stop）；盘中同时触及止损与止盈时优先按止损价止损（stop_loss）；未触止损且触及止盈位按止盈价卖出（跳空高开越过止盈位按开盘价，take_profit）；持有至信号后第 10 个交易日收盘仍未触发则按当日收盘价退出（time_exit）。",
         "交易成本按双边佣金万分之 2.5（单笔最低 5 元）与卖出印花税万分之 5 计提；组合净值、最大回撤及分年度 annual 收益均按日收盘持仓盯市计算（按东八区日历年，以上年末总权益为次年基数，trades 按平仓年份统计），无有效数据或无成交时统计指标返回 null 不伪造。",

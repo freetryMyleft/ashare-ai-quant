@@ -63,12 +63,22 @@ def prepare(paths,names,calendar,progress):
     breadth = np.zeros(len(calendar))
     counts = np.zeros(len(calendar))
     seen = set()
+    snapshots = getattr(names,"snapshots",{})
+    compiled = getattr(names,"compiled",None)
+    def eligible(name):
+        return bool(name) and "ST" not in name.upper() and "退" not in name
     for num,path in enumerate(paths,1):
         with gzip.open(path,"rt") as f:
             batch = json.load(f)
         for code,rows in batch.items():
             if not rows or code not in idx:
                 continue
+            if compiled:
+                start,end = names.members[code][1:]
+                rows = [r for r in rows if start <= names.day_keys[r["date_ms"]]
+                        and (not end or names.day_keys[r["date_ms"]] < end)]
+                if not rows:
+                    continue
             seen.add(code)
             i = idx[code]
             days = [dates[r["date_ms"]] for r in rows]
@@ -76,13 +86,29 @@ def prepare(paths,names,calendar,progress):
             prices[days,i,:5] = a
             prices[days[1:],i,5] = a[:-1,1]
             s,v,b = features(a)
-            if "ST" not in names[code].upper() and "退" not in names[code]:
-                score[days,i] = s
-                sigma[days,i] = v
+            default = getattr(names,"current",names).get(code)
+            if snapshots or compiled:
+                allowed = np.full(len(days), eligible(default))
+                for j, row in enumerate(rows):
+                    day = row["date_ms"]
+                    if compiled or day in snapshots:
+                        name = names.at(day,code)
+                        allowed[j] = eligible(name)
+                        if not name:
+                            b[j] = np.nan
+                    elif not default:
+                        b[j] = np.nan
+                s[~allowed] = np.nan
+            elif not eligible(default):
+                s[:] = np.nan
+            score[days,i] = s
+            sigma[days,i] = v
             breadth[days] += np.nan_to_num(b)
             counts[days] += np.isfinite(b)
         if num%20==0:
             progress(f"计算逐日量价信号与市场宽度 {num}/{len(paths)}")
+    if compiled and set(names)-seen:
+        raise ValueError(f"股票池内有 {len(set(names)-seen)} 只完全缺失日线，请先核查")
     if len(seen)<.95*len(names):
         raise ValueError("日线覆盖不足95%")
     return prices,score,sigma,{d:float(breadth[i]/counts[i]) if counts[i]>=100 else None for d,i in dates.items()},len(seen)

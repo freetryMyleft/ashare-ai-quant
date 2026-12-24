@@ -98,7 +98,8 @@ class TestAiBookAdvisor(unittest.TestCase):
         selected, meta = advisor.review_and_select_picks(pool, max_items=5, runner=ok_runner)
         self.assertTrue(meta["used_model"])
         self.assertEqual(meta["mode"], "neon")
-        self.assertEqual(len(selected), 5)
+        self.assertEqual(len(selected), 2)
+        self.assertEqual(meta["selected_count"], 2)
         # AI 把 idx=4 排到了首位
         self.assertEqual(selected[0]["code"], "688825.SH")
         # 价格、买点、止损、止盈绝对保持原样
@@ -106,6 +107,15 @@ class TestAiBookAdvisor(unittest.TestCase):
         # 伪造书名被过滤
         self.assertEqual(selected[0]["ai_review"]["books"], ["《专业投机原理（珍藏版）》"])
         self.assertIn("半导体板块趋势强度高", selected[0]["model_note"])
+
+    def test_review_and_select_supports_empty_shortlist(self) -> None:
+        def abstain_runner(cmd, cwd, timeout):
+            return 0, '{"selected":[]}', ""
+
+        selected, meta = advisor.review_and_select_picks(_sample_pool(), runner=abstain_runner)
+        self.assertEqual(selected, [])
+        self.assertTrue(meta["used_model"])
+        self.assertEqual(meta["selected_count"], 0)
 
     def test_review_and_select_rejects_trade_commands_and_falls_back(self) -> None:
         pool = _sample_pool()

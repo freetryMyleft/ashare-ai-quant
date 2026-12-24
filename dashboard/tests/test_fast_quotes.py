@@ -112,6 +112,46 @@ class TestFastQuotes(unittest.TestCase):
             self.assertEqual(cli_mock2.call_count, 2)
             self.assertEqual([it["thscode"] for it in res2["item"]], ["002685.SZ", "600519.SH"])
 
+    def test_parse_sina_payload_and_auto_fallback_router(self) -> None:
+        sina_fields = [
+            "铁科轨道", "20.800", "20.830", "21.480", "21.650", "20.750",
+            "21.47", "21.48", "3250000", "69500000.00",
+        ] + ["0"] * 20 + ["2026-12-18", "14:55:00", "00"]
+        raw = f'var hq_str_sh688569="{",".join(sina_fields)}";\n'
+        parsed = fq.parse_sina_payload(raw, ["688569.SH"])
+        self.assertIn("688569.SH", parsed)
+        item = parsed["688569.SH"]
+        self.assertEqual(item["name"], "铁科轨道")
+        self.assertEqual(item["last_price"], 21.48)
+        self.assertEqual(item["prev_price"], 20.83)
+        self.assertEqual(item["source"], "sina")
+        self.assertGreater(item["quote_ts"], 0)
+
+        with (
+            mock.patch.object(fq, "fetch_tencent_quotes", return_value={"002685.SZ": {"thscode": "002685.SZ", "last_price": 7.05, "source": "tencent"}}) as mq_tx,
+            mock.patch.object(fq, "fetch_sina_quotes", return_value={"688569.SH": item}) as mq_sn,
+        ):
+            out = fq.fetch_fast_quotes(["002685.SZ", "688569.SH"], mode="auto")
+            self.assertEqual(set(out.keys()), {"002685.SZ", "688569.SH"})
+            self.assertEqual(out["002685.SZ"]["source"], "tencent")
+            self.assertEqual(out["688569.SH"]["source"], "sina")
+            mq_tx.assert_called_once()
+            mq_sn.assert_called_once_with(["688569.SH"], timeout=4.0, ttl=3.0, refresh=False)
+
+            cli_out = fq.fetch_fast_quotes(["002685.SZ"], mode="cli")
+            self.assertEqual(cli_out, {})
+
+    def test_quote_source_config_persistence_and_validation(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "quote_source.json"
+            self.assertEqual(fq.get_quote_source_config(cfg)["mode"], "auto")
+            updated = fq.set_quote_source_config("sina", cfg)
+            self.assertEqual(updated["mode"], "sina")
+            self.assertEqual(fq.get_quote_source_config(cfg)["mode"], "sina")
+            with self.assertRaises(ValueError):
+                fq.set_quote_source_config("unknown_source", cfg)
+
 
 if __name__ == "__main__":
     unittest.main()
