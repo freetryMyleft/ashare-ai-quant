@@ -575,10 +575,10 @@ def handle_dragon_tiger(params: dict[str, list[str]], refresh: bool) -> Any:
 
 
 if __package__:
-    from . import market_overview, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
+    from . import analytics, brief_scheduler, daily_brief, local_warehouse, market_intel, market_overview, perf_metrics, portfolio_opt, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
     from .daily_picks import handle as handle_daily_picks
 else:
-    import market_overview, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
+    import analytics, brief_scheduler, daily_brief, local_warehouse, market_intel, market_overview, perf_metrics, portfolio_opt, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
     from daily_picks import handle as handle_daily_picks
 
 
@@ -871,8 +871,145 @@ def handle_market_overview(_params, refresh):
     return market_overview.load(run_cli, current_session, handle_limit_up, refresh)
 
 
+def _collect_owned_codes() -> set[str]:
+    codes: set[str] = set()
+    try:
+        acc = load_sim_account(SIM_ACCOUNT_PATH)
+        for pos in (acc.get("positions") or {}).values() if isinstance(acc.get("positions"), dict) else (acc.get("positions") or []):
+            if isinstance(pos, dict) and pos.get("thscode"):
+                codes.add(str(pos["thscode"]).strip().upper())
+    except Exception:
+        pass
+    try:
+        lh = handle_holdings({}, False)
+        for pos in (lh or {}).get("holdings") or []:
+            if isinstance(pos, dict) and pos.get("thscode"):
+                codes.add(str(pos["thscode"]).strip().upper())
+    except Exception:
+        pass
+    return codes
+
+
+def handle_market_radar(_params, refresh):
+    return daily_brief.fetch_market_radar(run_cli, owned_codes=_collect_owned_codes(), refresh=refresh)
+
+
+def _build_current_brief(refresh: bool = False) -> dict[str, Any]:
+    overview = handle_market_overview({}, refresh)
+    radar = daily_brief.fetch_market_radar(run_cli, owned_codes=_collect_owned_codes(), refresh=refresh)
+    sim_view = None
+    try:
+        sim_view = handle_sim_account({}, False)
+    except Exception:
+        sim_view = None
+    local_list = None
+    try:
+        lh = handle_holdings({}, False)
+        local_list = (lh or {}).get("holdings") if isinstance(lh, dict) else None
+    except Exception:
+        local_list = None
+    return daily_brief.build_daily_brief(overview, radar, sim_portfolio=sim_view, local_holdings=local_list)
+
+
+def handle_daily_brief(_params, refresh):
+    return _build_current_brief(refresh)
+
+
+def handle_intel_news(_params, refresh):
+    return market_intel.fetch_news_hub(run_cli, refresh=refresh)
+
+
+def handle_intel_signals(_params, refresh):
+    return market_intel.fetch_tactical_signals(run_cli, owned_codes=_collect_owned_codes(), refresh=refresh)
+
+
+def handle_intel_sectors(params, refresh):
+    tag = (params.get("tag", ["industry"])[0] or "industry").strip()
+    return market_intel.fetch_sector_board(run_cli, tag=tag, refresh=refresh)
+
+
+def handle_intel_sector_stocks(params, refresh):
+    code = validate_thscode(params.get("thscode", [""])[0])
+    return market_intel.fetch_sector_constituents(run_cli, code, refresh=refresh)
+
+
+def handle_intel_stock(params, refresh):
+    code = validate_thscode(params.get("thscode", [""])[0])
+    return market_intel.fetch_stock_intel(run_cli, code, refresh=refresh)
+
+
+def handle_analytics_summary(params, _refresh):
+    raw_days = (params.get("days", ["7"])[0] or "7").strip()
+    try:
+        days = int(raw_days)
+    except ValueError:
+        days = 7
+    return analytics.summarize_usage(days=days)
+
+
+def handle_sim_performance(_params, refresh):
+    sim_view = handle_sim_account({}, refresh)
+    return perf_metrics.build_sim_performance(sim_view, cli=run_cli)
+
+
+def _push_auction_brief() -> dict[str, Any]:
+    sig = market_intel.fetch_tactical_signals(run_cli, owned_codes=_collect_owned_codes(), refresh=True)
+    cfg = alerts.load_alert_config()
+    hook = str(cfg.get("feishu_webhook") or "").strip()
+    if not hook:
+        return {"feishu_ok": None, "error": "未配置飞书 Webhook"}
+    lines = [f"[A股早盘竞价异动] {sig.get('trade_date', _sim_today_str())}"]
+    auc = sig.get("auction") or []
+    if auc:
+        for r in auc[:10]:
+            tag = "[持仓]" if r.get("is_mine") else ""
+            pct = f"{r['bid_change_pct']:+.2f}%" if r.get("bid_change_pct") is not None else "--"
+            amt = f"{r['bid_amount_wan']:.0f}万" if r.get("bid_amount_wan") is not None else "--"
+            lines.append(f"- {tag}{r.get('name')}({r.get('thscode')}) {r.get('warn_name')} {pct} / {amt}")
+    else:
+        lines.append("今日暂无竞价异动命中。")
+    ok, err = alerts.send_feishu_text(hook, "\n".join(lines))
+    return {"feishu_ok": ok, "error": err, "count": len(auc)}
+
+
+def _push_close_brief() -> dict[str, Any]:
+    brief = _build_current_brief(refresh=True)
+    cfg = alerts.load_alert_config()
+    hook = str(cfg.get("feishu_webhook") or "").strip()
+    if not hook:
+        return {"feishu_ok": None, "error": "未配置飞书 Webhook", "title": brief["title"]}
+    ok, err = alerts.send_feishu_text(hook, brief["feishu_text"])
+    return {"feishu_ok": ok, "error": err, "title": brief["title"]}
+
+
+_BRIEF_SCHEDULER = brief_scheduler.BriefScheduler(
+    session_fn=current_session,
+    on_auction=_push_auction_brief,
+    on_close_brief=_push_close_brief,
+)
+
+
+def handle_scheduler_config(_params, _refresh):
+    return {"config": brief_scheduler.load_config(), "status": _BRIEF_SCHEDULER.status()}
+
+
+def handle_warehouse_status(_params, _refresh):
+    return local_warehouse.get_warehouse_status()
+
+
 API_ROUTES = {
     "/api/market-overview": handle_market_overview,
+    "/api/market-radar": handle_market_radar,
+    "/api/daily-brief": handle_daily_brief,
+    "/api/analytics/summary": handle_analytics_summary,
+    "/api/sim/performance": handle_sim_performance,
+    "/api/scheduler/config": handle_scheduler_config,
+    "/api/warehouse/status": handle_warehouse_status,
+    "/api/intel/news": handle_intel_news,
+    "/api/intel/signals": handle_intel_signals,
+    "/api/intel/sectors": handle_intel_sectors,
+    "/api/intel/sector-stocks": handle_intel_sector_stocks,
+    "/api/intel/stock": handle_intel_stock,
     "/api/review/vibe": handle_vibe,
     "/api/strong-picks": handle_strong_picks,
     "/api/quotes/source": handle_quotes_source,
@@ -944,10 +1081,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if (path == "/api/local-holdings" or path.startswith("/api/review")) and not self._private_view():
+        if (path in ("/api/local-holdings", "/api/daily-brief", "/api/analytics/summary", "/api/scheduler/config", "/api/warehouse/status") or path.startswith("/api/review")) and not self._private_view():
             self.send_json(403, {"ok": False, "error": "仅限本机私人看盘页"})
             return
-        if (path in ("/api/daily-picks", "/api/strong-picks", "/api/pick-score", "/api/pick-ai-analysis") or path.startswith("/api/sim/") or path.startswith("/api/alerts/") or path == "/api/quotes/source") and self._is_cross_site_request():
+        if (path in ("/api/daily-picks", "/api/strong-picks", "/api/pick-score", "/api/pick-ai-analysis", "/api/market-radar") or path.startswith("/api/sim/") or path.startswith("/api/alerts/") or path.startswith("/api/intel/") or path == "/api/quotes/source") and self._is_cross_site_request():
             self.send_json(403, {"ok": False, "error": "仅限本机看盘页"})
             return
         params = parse_qs(parsed.query)
@@ -1418,6 +1555,140 @@ class DashboardHandler(BaseHTTPRequestHandler):
             except Exception:
                 self.send_json(502, {"ok":False,"error":"研究服务暂不可用，保留原始行情"})
             return
+        if parsed.path == "/api/analytics/track":
+            if self._is_cross_site_request():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机看盘页", "fetched_at": now_sh_iso()})
+                return
+            payload = self._parse_local_post_json(8192)
+            if payload is None:
+                return
+            try:
+                events = payload.get("events") if isinstance(payload, dict) else []
+                res = analytics.record_events(events or [])
+                self.send_json(200, {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
+            except ValueError as exc:
+                self.send_json(400, {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()})
+            return
+        if parsed.path == "/api/analytics/clear":
+            if not self._private_view():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
+                return
+            res = analytics.clear_usage()
+            self.send_json(200, {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
+            return
+        if parsed.path == "/api/warehouse/sync":
+            if not self._private_view():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
+                return
+            try:
+                res = local_warehouse.sync_warehouse()
+                self.send_json(200, {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
+            except Exception as exc:
+                self.send_json(500, {"ok": False, "data": None, "error": f"同步数仓失败: {exc}", "fetched_at": now_sh_iso()})
+            return
+        if parsed.path == "/api/warehouse/query":
+            if not self._private_view():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
+                return
+            payload = self._parse_local_post_json(8192)
+            if payload is None:
+                return
+            sql = str((payload or {}).get("sql") or "") if isinstance(payload, dict) else ""
+            raw_lim = (payload or {}).get("limit", 100) if isinstance(payload, dict) else 100
+            try:
+                limit = int(raw_lim)
+            except (TypeError, ValueError):
+                limit = 100
+            try:
+                res = local_warehouse.run_readonly_query(sql, limit=limit)
+                self.send_json(200, {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
+            except ValueError as exc:
+                self.send_json(400, {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()})
+            except Exception as exc:
+                self.send_json(500, {"ok": False, "data": None, "error": f"查询失败: {exc}", "fetched_at": now_sh_iso()})
+            return
+        if parsed.path == "/api/portfolio/optimize":
+            if not self._private_view():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
+                return
+            payload = self._parse_local_post_json(16384)
+            if payload is None:
+                return
+            if not isinstance(payload, dict):
+                self.send_json(400, {"ok": False, "data": None, "error": "请求体必须为 JSON 对象", "fetched_at": now_sh_iso()})
+                return
+            codes = [str(c).strip().upper() for c in (payload.get("codes") or []) if str(c).strip()]
+            names = payload.get("names") if isinstance(payload.get("names"), dict) else None
+            prices = payload.get("prices") if isinstance(payload.get("prices"), dict) else None
+            try:
+                budget = float(payload.get("total_budget", 20000.0))
+                max_w = float(payload.get("max_weight", 0.25))
+            except (TypeError, ValueError):
+                self.send_json(400, {"ok": False, "data": None, "error": "预算或权重上限格式非法", "fetched_at": now_sh_iso()})
+                return
+            try:
+                res = portfolio_opt.optimize_codes_with_cli(
+                    codes,
+                    cli=run_cli,
+                    names=names,
+                    prices=prices,
+                    total_budget=budget,
+                    max_weight=max_w,
+                )
+                self.send_json(200, {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
+            except ValueError as exc:
+                self.send_json(400, {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()})
+            except Exception as exc:
+                self.send_json(502, {"ok": False, "data": None, "error": f"HRP 配权计算失败: {exc}", "fetched_at": now_sh_iso()})
+            return
+        if parsed.path == "/api/scheduler/config":
+            if not self._private_view():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
+                return
+            payload = self._parse_local_post_json(4096)
+            if payload is None:
+                return
+            try:
+                cfg = brief_scheduler.save_config(payload)
+                self.send_json(200, {"ok": True, "data": {"config": cfg, "status": _BRIEF_SCHEDULER.status()}, "error": None, "fetched_at": now_sh_iso()})
+            except ValueError as exc:
+                self.send_json(400, {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()})
+            return
+        if parsed.path == "/api/scheduler/trigger":
+            if not self._private_view():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
+                return
+            payload = self._parse_local_post_json(1024)
+            if payload is None:
+                return
+            job = str((payload or {}).get("job") or "").strip() if isinstance(payload, dict) else ""
+            try:
+                res = _BRIEF_SCHEDULER.trigger_job(job)
+                self.send_json(200, {"ok": True, "data": {"result": res, "status": _BRIEF_SCHEDULER.status()}, "error": None, "fetched_at": now_sh_iso()})
+            except ValueError as exc:
+                self.send_json(400, {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()})
+            return
+        if parsed.path == "/api/daily-brief/push":
+            if not self._private_view():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
+                return
+            brief = _build_current_brief(False)
+            cfg = alerts.load_alert_config()
+            hook = str(cfg.get("feishu_webhook") or "").strip()
+            if not hook:
+                self.send_json(200, {
+                    "ok": True,
+                    "data": {"feishu_ok": None, "error": "未配置飞书 Webhook，请先在右上角「🔔 预警/源」中填写", "title": brief["title"]},
+                    "fetched_at": now_sh_iso(),
+                })
+                return
+            ok, err = alerts.send_feishu_text(hook, brief["feishu_text"])
+            self.send_json(200, {
+                "ok": True,
+                "data": {"feishu_ok": ok, "error": err, "title": brief["title"]},
+                "fetched_at": now_sh_iso(),
+            })
+            return
         if parsed.path == "/api/alerts/monitor":
             if not self._private_view():
                 self.send_json(403, {"ok":False,"error":"仅限本机私人看盘页"})
@@ -1483,6 +1754,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), DashboardHandler)
     alerts.start_retry_worker()
+    _BRIEF_SCHEDULER.start()
     threading.Thread(target=monitor.run, name="position-monitor", daemon=True).start()
     print(f"看盘网页已启动: http://{HOST}:{PORT}", flush=True)
     try:
@@ -1490,6 +1762,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        _BRIEF_SCHEDULER.stop()
         server.server_close()
 
 
