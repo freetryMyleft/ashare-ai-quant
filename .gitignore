@@ -24,3 +24,4 @@ __pycache__/
 dashboard/.vt-env/
 dashboard/.kronos-env/
 dashboard/.kronos-repo/
+dashboard/frontend/node_modules/

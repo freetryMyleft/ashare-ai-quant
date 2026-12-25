@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 try:
     from position_risk import (
@@ -85,6 +85,19 @@ except ImportError:
 
 BASE_DIR = Path(__file__).resolve().parent
 INDEX_PATH = BASE_DIR / "index.html"
+DIST_DIR = BASE_DIR / "dist"
+DIST_INDEX_PATH = DIST_DIR / "index.html"
+
+_ASSET_CONTENT_TYPES = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".json": "application/json; charset=utf-8",
+    ".woff2": "font/woff2",
+    ".map": "application/json; charset=utf-8",
+}
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("DASHBOARD_PORT", "8787"))
@@ -1472,13 +1485,41 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def send_html(self) -> None:
-        if not INDEX_PATH.exists():
+        target = DIST_INDEX_PATH if DIST_INDEX_PATH.is_file() else INDEX_PATH
+        if not target.is_file():
             self.send_json(404, {"ok": False, "error": "index.html 不存在"})
             return
-        raw = INDEX_PATH.read_bytes()
+        raw = target.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def send_asset(self, path: str) -> None:
+        decoded_path = unquote(path)
+        if "\x00" in decoded_path or not decoded_path.startswith("/assets/"):
+            self.send_json(403, {"ok": False, "error": "非法的静态资源路径"})
+            return
+        rel = decoded_path[len("/assets/"):]
+        assets_root = (DIST_DIR / "assets").resolve()
+        try:
+            resolved = (assets_root / rel).resolve()
+        except (ValueError, OSError):
+            self.send_json(403, {"ok": False, "error": "非法的静态资源路径"})
+            return
+        if not resolved.is_relative_to(assets_root):
+            self.send_json(403, {"ok": False, "error": "禁止访问目录外资源"})
+            return
+        if not resolved.is_file():
+            self.send_json(404, {"ok": False, "error": "静态资源不存在"})
+            return
+        raw = resolved.read_bytes()
+        content_type = _ASSET_CONTENT_TYPES.get(resolved.suffix.lower(), "application/octet-stream")
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "public, max-age=31536000, immutable")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -1488,6 +1529,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         path = parsed.path
         if path in ("/", "/index.html"):
             self.send_html()
+            return
+        if path.startswith("/assets/"):
+            self.send_asset(path)
             return
 
         handler = API_ROUTES.get(path)
