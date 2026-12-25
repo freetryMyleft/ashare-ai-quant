@@ -22,3 +22,5 @@ __pycache__/
 .env.*
 
 dashboard/.vt-env/
+dashboard/.kronos-env/
+dashboard/.kronos-repo/

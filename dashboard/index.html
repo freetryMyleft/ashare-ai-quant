@@ -19,11 +19,21 @@
       location.replace(dashboard.href);
     }
     try {
-      const savedTheme = localStorage.getItem("ashare_dashboard_theme");
       const validThemes = ["lacquer", "obsidian", "cyberpunk"];
-      document.documentElement.setAttribute("data-theme", validThemes.includes(savedTheme) ? savedTheme : "lacquer");
+      const autoMigrationKey = "ashare_dashboard_theme_auto_20261225";
+      if (!localStorage.getItem(autoMigrationKey)) {
+        localStorage.setItem("ashare_dashboard_theme", "auto");
+        localStorage.setItem(autoMigrationKey, "1");
+      }
+      const savedMode = localStorage.getItem("ashare_dashboard_theme") || "auto";
+      if (savedMode === "auto") {
+        const cached = localStorage.getItem("ashare_dashboard_theme_resolved");
+        document.documentElement.setAttribute("data-theme", validThemes.includes(cached) ? cached : "obsidian");
+      } else {
+        document.documentElement.setAttribute("data-theme", validThemes.includes(savedMode) ? savedMode : "obsidian");
+      }
     } catch {
-      document.documentElement.setAttribute("data-theme", "lacquer");
+      document.documentElement.setAttribute("data-theme", "obsidian");
     }
   </script>
   <style>
@@ -958,6 +968,212 @@
     }
 
     .crosshair-bar strong { color: var(--text); font-weight: 600; }
+
+    .kronos-controls {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .kronos-select {
+      background: var(--bg-elev);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 6px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .kronos-summary-bar {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 7px;
+      padding: 8px 12px;
+      font-size: 12px;
+      color: var(--text-dim);
+      margin-bottom: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px 14px;
+    }
+
+    .kronos-summary-bar strong { color: var(--text); font-weight: 600; }
+    .kronos-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--accent);
+    }
+    .kronos-badge.fallback { color: var(--warn); }
+    .kronos-disclaimer {
+      font-size: 11px;
+      color: var(--text-dim);
+      opacity: 0.85;
+      width: 100%;
+    }
+    .kronos-cell-btn {
+      width: 100%;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      line-height: 1.35;
+      color: var(--text);
+      cursor: pointer;
+      text-align: left;
+      white-space: nowrap;
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .kronos-cell-btn:hover { border-color: var(--accent); }
+    .kronos-cell-meta { font-size: 11px; color: var(--text-dim); }
+    .kronos-cell-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding: 4px 2px;
+      align-items: stretch;
+      min-width: 220px;
+    }
+    .kronos-cell-plan {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+      font-size: 11.5px;
+      color: var(--text-dim);
+      line-height: 1.45;
+      white-space: normal;
+    }
+    .kronos-cell-footer {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .kronos-action-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 8px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      white-space: nowrap;
+    }
+    .kronos-action-pill.bull { color: var(--up); border-color: rgba(255, 90, 78, 0.45); }
+    .kronos-action-pill.bear { color: var(--down); border-color: rgba(54, 179, 126, 0.45); }
+    .kronos-action-pill.neutral { color: var(--warn); border-color: rgba(242, 201, 107, 0.45); }
+    .kronos-apply-btn {
+      font-size: 11px;
+      padding: 3px 9px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--accent);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .kronos-apply-btn:hover { border-color: var(--accent); }
+    .kronos-plan-row {
+      width: 100%;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 14px;
+      padding-top: 6px;
+      border-top: 1px dashed var(--border);
+    }
+    .kronos-plan-hint {
+      font-size: 12px;
+      color: var(--text);
+      width: 100%;
+    }
+    .kronos-pick-box {
+      margin: 8px 0;
+      padding: 8px 10px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 6px;
+      font-size: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      cursor: pointer;
+    }
+    .kronos-pick-box:hover { border-color: var(--accent); }
+    .kronos-pick-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 10px;
+    }
+    .market-kronos-panel {
+      margin-top: 10px;
+      padding: 12px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .market-kronos-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      font-size: 12.5px;
+    }
+    .market-kronos-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+      gap: 10px;
+    }
+    .market-kronos-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12px;
+    }
+    .market-kronos-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .market-kronos-pts {
+      font-size: 12.5px;
+      color: var(--text);
+    }
+    .market-kronos-meta {
+      font-size: 11px;
+      color: var(--text-dim);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+    }
 
     .canvas-wrap {
       position: relative;
@@ -2753,6 +2969,7 @@
         <button id="marketMoodPill" class="status-pill" type="button" title="点击查看涨停池与市场情绪" style="cursor:pointer;">情绪: --</button>
         <span id="statusPill" class="status-pill">就绪</span>
         <select id="themeSelect" class="review-select" title="切换界面配色主题" style="height:32px;font-size:12px;">
+          <option value="auto">主题: 随大盘自动</option>
           <option value="lacquer">主题: 东方漆金</option>
           <option value="obsidian">主题: 曜石黑金</option>
           <option value="cyberpunk">主题: 赛博朋克</option>
@@ -2814,12 +3031,19 @@
     <section id="marketOverview" class="card" aria-label="今日大盘">
       <header><b>今日大盘</b><span id="marketDirection" aria-live="polite">正在核对指数与市场情绪…</span>
         <div class="market-header-actions">
+          <select id="marketKronosModelSelect" class="kronos-select" title="大盘预测模型版本">
+            <option value="Kronos-small" selected>Small</option>
+            <option value="Kronos-mini">Mini</option>
+            <option value="Kronos-base">Base</option>
+          </select>
+          <button type="button" class="btn sm primary" id="marketKronosBtn">大盘预测</button>
           <button type="button" class="btn sm" id="marketBriefBtn">📋 今日日报</button>
           <button type="button" class="btn sm" id="marketDetailToggle">展开大盘详情</button>
           <button type="button" class="btn sm" id="marketReload">刷新大盘</button>
         </div>
       </header>
       <div id="marketNumbers"></div>
+      <div id="marketKronosPanel" class="market-kronos-panel" hidden></div>
       <div id="marketDetailPanel" class="market-detail-panel" hidden></div>
     </section>
     <!-- 1. 个股与 K 线 -->
@@ -2835,6 +3059,7 @@
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
             <span id="stockSnapTime" class="status-pill num">数据时间: --</span>
+            <button id="randomHoldingStockBtn" class="btn" type="button" title="从本地持仓中随机切换一只看 K 线">随机看持仓</button>
             <button id="toggleWatchBtn" class="btn" type="button">+ 加入自选</button>
             <button id="addToPosBtn" class="btn" type="button">记入持仓</button>
             <button id="simBuyFromStockBtn" class="btn" type="button">模拟买入</button>
@@ -2854,15 +3079,31 @@
               <span class="ma-tag"><i class="ma-dot" style="background:var(--ma60)"></i>MA60</span>
             </div>
           </div>
-          <div style="display:flex;gap:6px;">
-            <button class="btn sm range-btn" data-days="60" type="button">近 60 日</button>
-            <button class="btn sm range-btn active" data-days="120" type="button">近 120 日</button>
-            <button class="btn sm range-btn" data-days="250" type="button">近 250 日</button>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <div class="kronos-controls">
+              <select id="kronosModelSelect" class="kronos-select" title="Kronos 模型版本">
+                <option value="Kronos-small" selected>Small</option>
+                <option value="Kronos-mini">Mini</option>
+                <option value="Kronos-base">Base</option>
+              </select>
+              <select id="kronosDaysSelect" class="kronos-select" title="预测未来交易日数量">
+                <option value="5" selected>5日</option>
+                <option value="10">10日</option>
+              </select>
+              <button id="kronosPredictBtn" class="btn sm" type="button">Kronos AI 预测</button>
+              <button id="kronosClearBtn" class="btn sm" type="button" hidden>清除预测</button>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button class="btn sm range-btn" data-days="60" type="button">近 60 日</button>
+              <button class="btn sm range-btn active" data-days="120" type="button">近 120 日</button>
+              <button class="btn sm range-btn" data-days="250" type="button">近 250 日</button>
+            </div>
           </div>
         </div>
         <div id="crosshairBar" class="crosshair-bar num">
           <span>移动鼠标到图上可查看每日开高低收、均线和成交量</span>
         </div>
+        <div id="kronosSummaryBar" class="kronos-summary-bar num" hidden></div>
         <div class="canvas-wrap">
           <div id="klineLwWrap"></div>
           <canvas id="klineCanvas"></canvas>
@@ -3084,6 +3325,12 @@
             <span class="brand-sub" style="margin-left:8px;">保存在当前浏览器本地，点击行即可打开 K 线</span>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <select id="watchKronosModelSelect" class="kronos-select" title="Kronos 模型版本">
+              <option value="Kronos-small" selected>Small</option>
+              <option value="Kronos-mini">Mini</option>
+              <option value="Kronos-base">Base</option>
+            </select>
+            <button id="watchKronosBtn" class="btn sm primary" type="button">Kronos 自选预测</button>
             <button id="toggleImportBtn" class="btn sm primary" type="button">批量导入</button>
             <button id="copyWatchBtn" class="btn sm" type="button">复制代码</button>
             <span id="watchTime" class="status-pill num">时间: --</span>
@@ -3107,6 +3354,7 @@
         </div>
 
         <div id="watchActionMsg" class="toast-msg" style="margin-bottom:8px;display:none;"></div>
+        <div id="watchKronosBar" class="kronos-summary-bar num" hidden></div>
 
         <div class="table-wrap">
           <table>
@@ -3120,6 +3368,7 @@
                 <th>最高</th>
                 <th>最低</th>
                 <th>成交额</th>
+                <th>Kronos 5日预测</th>
                 <th>操作</th>
               </tr>
             </thead>
@@ -3200,10 +3449,17 @@
           </label>
           <span id="pickSmartHint" class="brand-sub"></span>
           <div class="pick-smart-actions">
+            <select id="pickKronosModelSelect" class="kronos-select" title="Kronos 模型版本">
+              <option value="Kronos-small" selected>Small</option>
+              <option value="Kronos-mini">Mini</option>
+              <option value="Kronos-base">Base</option>
+            </select>
+            <button id="pickKronosBtn" class="btn sm primary" type="button">Kronos 批量预演</button>
             <button id="pickHrpBtn" class="btn sm primary" type="button">HRP 风险平价智能配权</button>
           </div>
         </div>
         <div id="pickHrpResult" class="hrp-panel" hidden></div>
+        <div id="pickKronosBar" class="kronos-summary-bar num" hidden></div>
         <div id="pickList" class="pick-cards"></div>
       </div>
     </section>
@@ -3220,6 +3476,12 @@
             <span class="brand-sub" style="margin-left:8px;">仅保存在当前浏览器本地，结合实时行情自动算浮盈（不连接任何券商账户）</span>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <select id="posKronosModelSelect" class="kronos-select" title="Kronos 模型版本">
+              <option value="Kronos-small" selected>Small</option>
+              <option value="Kronos-mini">Mini</option>
+              <option value="Kronos-base">Base</option>
+            </select>
+            <button id="posKronosBtn" class="btn sm primary" type="button">Kronos 持仓预测</button>
             <button id="syncArchivePosBtn" class="btn sm primary" type="button">同步本机档案</button>
             <button id="exportPosBtn" class="btn sm" type="button">导出 JSON 备份</button>
             <button id="importPosBtn" class="btn sm" type="button">导入 JSON 恢复</button>
@@ -3257,6 +3519,7 @@
         <div id="posFormMsg" class="toast-msg" style="margin-bottom:10px;display:none;"></div>
         <div id="posRiskError"></div>
         <div id="posRiskAlerts"></div>
+        <div id="posKronosBar" class="kronos-summary-bar num" hidden></div>
 
         <div class="table-wrap">
           <table>
@@ -3264,6 +3527,7 @@
               <tr>
                 <th>股票</th>
                 <th>持仓建议 · 本地规则</th>
+                <th>Kronos 5日预测</th>
                 <th>持仓股数</th>
                 <th>成本价</th>
                 <th>现价</th>
@@ -3328,10 +3592,17 @@
             <span class="brand-sub" style="margin-left:8px;">区分今日买入锁定（T+1）与可卖股数，支持随时修改止损/止盈计划</span>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <select id="simKronosModelSelect" class="kronos-select" title="Kronos 模型版本">
+              <option value="Kronos-small" selected>Small</option>
+              <option value="Kronos-mini">Mini</option>
+              <option value="Kronos-base">Base</option>
+            </select>
+            <button id="simKronosBtn" class="btn sm primary" type="button">Kronos 持仓预测</button>
             <button id="simHrpBtn" class="btn sm primary" type="button">HRP 仓位体检</button>
           </div>
         </div>
         <div id="simHrpResult" class="hrp-panel sim-hrp-wrap" hidden></div>
+        <div id="simKronosBar" class="kronos-summary-bar num" hidden></div>
         <div class="table-wrap">
           <table>
             <thead>
@@ -3345,6 +3616,7 @@
                 <th>浮动盈亏</th>
                 <th>止损 / 止盈计划</th>
                 <th>建议卖出仓位</th>
+                <th>Kronos 5日预测</th>
                 <th>操作</th>
               </tr>
             </thead>
@@ -3974,6 +4246,13 @@
               <input id="schedCloseBriefChk" type="checkbox" checked />
               <span><span id="schedCloseBriefTimeText" class="num">15:05</span> 收盘日报推飞书</span>
             </label>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <label id="schedKronosLabel" style="margin:0;">
+                <input id="schedKronosChk" type="checkbox" checked />
+                <span><span id="schedKronosTimeText" class="num">15:10</span> 定时 Kronos 预演（大盘 + 本地持仓 + AI模拟仓）</span>
+              </label>
+              <button id="schedKronosRunBtn" class="btn sm" type="button">立即执行一次</button>
+            </div>
           </div>
           <div id="schedStatus" class="alert-stats-bar num">正在读取定时任务状态...</div>
         </div>
@@ -4067,9 +4346,14 @@
     const RISK_STATE_KEY = "hithink_dashboard_risk_state_v1";
     // SAG 最多 8 秒，Neon CLI 最多 60 秒，另留进程清理和响应时间。
     const EXPLANATION_TIMEOUT_MS = 75000;
-    const WATCHLIST_SEED_KEY = "hithink_dashboard_watchlist_seed_20261217_v1";
-    const WATCHLIST_SEED_CODES = ["601727.SH", "600930.SH", "002039.SZ"];
-    const DEFAULT_WATCHLIST = ["518850.SH", "002195.SZ", "002685.SZ", "000981.SZ", "600519.SH", "300033.SZ", ...WATCHLIST_SEED_CODES];
+    const WATCHLIST_SEEDS = [
+      ["hithink_dashboard_watchlist_seed_20261217_v1", ["601727.SH", "600930.SH", "002039.SZ"]],
+      ["hithink_dashboard_watchlist_seed_20261225_v1", ["000888.SZ", "159327.SZ", "603228.SH", "600693.SH"]],
+    ];
+    const DEFAULT_WATCHLIST = Array.from(new Set([
+      "518850.SH", "002195.SZ", "002685.SZ", "000981.SZ", "600519.SH", "300033.SZ",
+      ...WATCHLIST_SEEDS.flatMap(([, codes]) => codes),
+    ]));
     let archive = null;
     if (!REVIEW_MODE) {
       try {
@@ -4107,6 +4391,12 @@
       currentName: "贵州茅台",
       currentDays: 120,
       stockData: null,
+      kronosForecast: null,
+      kronosLoading: false,
+      kronosBatchMap: {},
+      kronosBatchMeta: null,
+      kronosBatchErrors: {},
+      kronosBatchLoading: false,
       hoverIdx: -1,
       limitupItems: [],
       limitupMeta: null,
@@ -4115,6 +4405,7 @@
       loadedTabs: new Set(),
       lastPrices: {},
       watchlist: REVIEW_MODE ? [] : loadWatchlistFromStorage(),
+      lastWatchlistData: null,
       positions: REVIEW_MODE ? [] : loadPositionsFromStorage(),
       riskPlans: REVIEW_MODE ? {} : loadRiskPlansFromStorage(),
       riskStates: REVIEW_MODE ? {} : loadRiskStatesFromStorage(),
@@ -4165,6 +4456,38 @@
       reviewRollingFetchedAt: null,
     };
 
+    function pickRandomHolding(excludeCode = "") {
+      const held = (Array.isArray(state.positions) ? state.positions : [])
+        .filter((p) => p && String(p.thscode || "").trim() && Number(p.shares) > 0);
+      if (!held.length) return null;
+      const ex = String(excludeCode || "").trim().toUpperCase();
+      const pool = ex && held.length > 1
+        ? held.filter((p) => String(p.thscode || "").trim().toUpperCase() !== ex)
+        : held;
+      const pick = pool[Math.floor(Math.random() * pool.length)];
+      return pick ? { thscode: String(pick.thscode).trim().toUpperCase(), name: String(pick.name || pick.thscode).trim() } : null;
+    }
+
+    if (!REVIEW_MODE) {
+      const initHolding = pickRandomHolding();
+      if (initHolding) {
+        state.currentCode = initHolding.thscode;
+        state.currentName = initHolding.name;
+      }
+    }
+
+    const randomHoldingBtn = document.getElementById("randomHoldingStockBtn");
+    if (randomHoldingBtn) {
+      if (REVIEW_MODE) {
+        randomHoldingBtn.hidden = true;
+      } else {
+        randomHoldingBtn.addEventListener("click", () => {
+          const next = pickRandomHolding(state.currentCode);
+          if (next) openStock(next.thscode, next.name);
+        });
+      }
+    }
+
     function loadWatchlistFromStorage() {
       let list = [...DEFAULT_WATCHLIST];
       try {
@@ -4175,18 +4498,21 @@
             list = parsed;
           }
         }
-        if (!REVIEW_MODE && !localStorage.getItem(WATCHLIST_SEED_KEY)) {
-          let changed = false;
-          for (const code of WATCHLIST_SEED_CODES) {
-            if (!list.includes(code)) {
-              list.push(code);
-              changed = true;
+        if (!REVIEW_MODE) {
+          for (const [seedKey, seedCodes] of WATCHLIST_SEEDS) {
+            if (localStorage.getItem(seedKey)) continue;
+            let changed = false;
+            for (const code of seedCodes) {
+              if (!list.includes(code)) {
+                list.push(code);
+                changed = true;
+              }
             }
+            if (changed || !raw) {
+              localStorage.setItem(WATCHLIST_KEY, JSON.stringify(list));
+            }
+            localStorage.setItem(seedKey, "1");
           }
-          if (changed || !raw) {
-            localStorage.setItem(WATCHLIST_KEY, JSON.stringify(list));
-          }
-          localStorage.setItem(WATCHLIST_SEED_KEY, "1");
         }
       } catch {}
       return list;
@@ -4619,6 +4945,10 @@
         )
         .join("");
 
+      if (state.kronosForecast && state.kronosForecast.thscode !== String(data.thscode || "").toUpperCase()) {
+        state.kronosForecast = null;
+      }
+      renderKronosSummary();
       state.hoverIdx = -1;
       drawKline();
       loadStockIntel(data.thscode, false);
@@ -4734,6 +5064,9 @@
     let lwCandleSeries = null;
     let lwVolSeries = null;
     let lwMaSeries = [];
+    let lwKronosMidSeries = null;
+    let lwKronosUpperSeries = null;
+    let lwKronosLowerSeries = null;
     let lwPriceLines = [];
     let lwTimeToIdx = new Map();
     let lwLastKey = "";
@@ -4856,6 +5189,33 @@
           })
         );
 
+        const kronosDash = LWC.LineStyle ? LWC.LineStyle.Dashed : 2;
+        const kronosDot = LWC.LineStyle ? LWC.LineStyle.Dotted : 1;
+        lwKronosMidSeries = lwChart.addLineSeries({
+          color: accentCol,
+          lineWidth: 2,
+          lineStyle: kronosDash,
+          priceLineVisible: false,
+          lastValueVisible: true,
+          title: "Kronos",
+        });
+        lwKronosUpperSeries = lwChart.addLineSeries({
+          color: upCol,
+          lineWidth: 1,
+          lineStyle: kronosDot,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+        });
+        lwKronosLowerSeries = lwChart.addLineSeries({
+          color: downCol,
+          lineWidth: 1,
+          lineStyle: kronosDot,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+        });
+
         lwChart.subscribeCrosshairMove((param) => {
           if (!param || !param.time) {
             state.hoverIdx = -1;
@@ -4899,6 +5259,9 @@
         });
         const maCols = [ma5Col, ma10Col, ma20Col, ma60Col];
         lwMaSeries.forEach((s, idx) => s.applyOptions({ color: maCols[idx] }));
+        if (lwKronosMidSeries) lwKronosMidSeries.applyOptions({ color: accentCol });
+        if (lwKronosUpperSeries) lwKronosUpperSeries.applyOptions({ color: upCol });
+        if (lwKronosLowerSeries) lwKronosLowerSeries.applyOptions({ color: downCol });
       }
 
       // 构建按时间升序且去重的数据
@@ -5009,7 +5372,42 @@
       markers.sort((a, b) => a.time.localeCompare(b.time));
       lwCandleSeries.setMarkers(markers);
 
-      const viewKey = `${activeCode}:${bars.length}:${rows[0].time}:${rows[rows.length - 1].time}`;
+      // 叠加 Kronos AI 预测中枢与上下波动区间
+      const kf = state.kronosForecast;
+      let kfKey = "none";
+      if (
+        kf &&
+        String(kf.thscode || "").toUpperCase() === activeCode &&
+        Array.isArray(kf.forecast) &&
+        kf.forecast.length &&
+        candleData.length
+      ) {
+        if (kf.plan) {
+          addLine(kf.plan.take_profit_price, "Kronos止盈", downCol, dotted);
+          addLine(kf.plan.defense_price, "Kronos防守", "#f97316", dotted);
+          addLine(kf.plan.stop_loss_price, "Kronos止损", warnCol, dotted);
+        }
+        const lastC = candleData[candleData.length - 1];
+        const midData = [{ time: lastC.time, value: lastC.close }];
+        const upData = [{ time: lastC.time, value: lastC.close }];
+        const loData = [{ time: lastC.time, value: lastC.close }];
+        for (const p of kf.forecast) {
+          if (!p || !p.date || p.date <= lastC.time) continue;
+          midData.push({ time: p.date, value: Number(p.close) });
+          upData.push({ time: p.date, value: Number(p.upper) });
+          loData.push({ time: p.date, value: Number(p.lower) });
+        }
+        if (lwKronosMidSeries) lwKronosMidSeries.setData(midData);
+        if (lwKronosUpperSeries) lwKronosUpperSeries.setData(upData);
+        if (lwKronosLowerSeries) lwKronosLowerSeries.setData(loData);
+        kfKey = `${kf.engine}:${kf.model}:${kf.pred_len}:${kf.forecast[kf.forecast.length - 1].date}:${kf.elapsed_ms}`;
+      } else {
+        if (lwKronosMidSeries) lwKronosMidSeries.setData([]);
+        if (lwKronosUpperSeries) lwKronosUpperSeries.setData([]);
+        if (lwKronosLowerSeries) lwKronosLowerSeries.setData([]);
+      }
+
+      const viewKey = `${activeCode}:${bars.length}:${rows[0].time}:${rows[rows.length - 1].time}:${kfKey}`;
       if (viewKey !== lwLastKey || bars !== lwLastBarsRef || bars.length !== lwLastBarsLen) {
         lwChart.timeScale().fitContent();
         lwLastKey = viewKey;
@@ -5497,60 +5895,83 @@
     }
 
     // ---------- 6. 自选股 ----------
+    function renderWatchlistTable() {
+      const tbody = document.getElementById("watchBody");
+      if (!tbody) return;
+      if (!state.watchlist.length) {
+        tbody.innerHTML = `<tr><td colspan="10" class="empty-box">自选列表为空，可在上方搜索或个股页点击「+ 加入自选」</td></tr>`;
+        return;
+      }
+      const data = state.lastWatchlistData;
+      if (!data) return;
+      const names = data.names || {};
+      const items = data.item || [];
+      if (!items.length) {
+        tbody.innerHTML = `<tr><td colspan="10" class="empty-box">暂无行情数据</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = items
+        .map((x) => {
+          const name = names[x.thscode] || x.ticker || x.thscode;
+          const cls = colorClass(x.price_change);
+          const tickCls = getTickFlashClass(`watch:${x.thscode}`, x.last_price);
+          return `
+            <tr class="clickable" data-code="${esc(x.thscode)}" data-name="${esc(name)}">
+              <td><strong>${esc(name)}</strong> <span class="stock-code num">${esc(x.thscode)}</span></td>
+              <td class="num ${cls} ${tickCls}">${fmtPrice(x.last_price, x.thscode)}</td>
+              <td class="num ${cls}">${signPrefix(x.price_change)}${fmtPrice(x.price_change, x.thscode)}</td>
+              <td class="num ${cls}">${signPrefix(x.price_change_ratio_pct)}${fmtNum(x.price_change_ratio_pct)}%</td>
+              <td class="num">${fmtPrice(x.open_price, x.thscode)}</td>
+              <td class="num">${fmtPrice(x.high_price, x.thscode)}</td>
+              <td class="num">${fmtPrice(x.low_price, x.thscode)}</td>
+              <td class="num">${fmtMoney(x.turnover)}</td>
+              <td>${renderKronosCellHtml(x.thscode, name, "watchlist")}</td>
+              <td><button class="btn sm remove-watch-btn" data-code="${esc(x.thscode)}" type="button">移出</button></td>
+            </tr>`;
+        })
+        .join("");
+
+      tbody.querySelectorAll("tr.clickable").forEach((tr) => {
+        tr.addEventListener("click", (e) => {
+          if (e.target.closest("button")) return;
+          openStock(tr.dataset.code, tr.dataset.name);
+        });
+      });
+      tbody.querySelectorAll(".remove-watch-btn").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          state.watchlist = state.watchlist.filter((c) => c !== btn.dataset.code);
+          saveWatchlist();
+          loadWatchlist(false);
+        });
+      });
+      bindKronosCellClicks(tbody);
+    }
+
     async function loadWatchlist(refresh = false, opts = {}) {
       const silent = Boolean(opts && opts.silent);
       if (!silent) showError("watchError", null);
       const tbody = document.getElementById("watchBody");
       if (!state.watchlist.length) {
-        tbody.innerHTML = `<tr><td colspan="9" class="empty-box">自选列表为空，可在上方搜索或个股页点击「+ 加入自选」</td></tr>`;
+        state.lastWatchlistData = null;
+        tbody.innerHTML = `<tr><td colspan="10" class="empty-box">自选列表为空，可在上方搜索或个股页点击「+ 加入自选」</td></tr>`;
+        renderKronosBatchBar("watchlist");
         return;
       }
       try {
         const q = `/api/watchlist?thscodes=${encodeURIComponent(state.watchlist.join(","))}${refresh ? "&refresh=1" : ""}`;
         const data = await apiGet(q, { silent });
+        state.lastWatchlistData = data;
         state.loadedTabs.add("watchlist");
         document.getElementById("watchTime").textContent = `时间: ${fmtTs(data.timestamp)}`;
-        const names = data.names || {};
         const items = data.item || [];
         if (!items.length) {
-          if (!silent) tbody.innerHTML = `<tr><td colspan="9" class="empty-box">暂无行情数据</td></tr>`;
+          if (!silent) tbody.innerHTML = `<tr><td colspan="10" class="empty-box">暂无行情数据</td></tr>`;
           return;
         }
         if (silent) showError("watchError", null);
-        tbody.innerHTML = items
-          .map((x) => {
-            const name = names[x.thscode] || x.ticker || x.thscode;
-            const cls = colorClass(x.price_change);
-            const tickCls = getTickFlashClass(`watch:${x.thscode}`, x.last_price);
-            return `
-              <tr class="clickable" data-code="${esc(x.thscode)}" data-name="${esc(name)}">
-                <td><strong>${esc(name)}</strong> <span class="stock-code num">${esc(x.thscode)}</span></td>
-                <td class="num ${cls} ${tickCls}">${fmtPrice(x.last_price, x.thscode)}</td>
-                <td class="num ${cls}">${signPrefix(x.price_change)}${fmtPrice(x.price_change, x.thscode)}</td>
-                <td class="num ${cls}">${signPrefix(x.price_change_ratio_pct)}${fmtNum(x.price_change_ratio_pct)}%</td>
-                <td class="num">${fmtPrice(x.open_price, x.thscode)}</td>
-                <td class="num">${fmtPrice(x.high_price, x.thscode)}</td>
-                <td class="num">${fmtPrice(x.low_price, x.thscode)}</td>
-                <td class="num">${fmtMoney(x.turnover)}</td>
-                <td><button class="btn sm remove-watch-btn" data-code="${esc(x.thscode)}" type="button">移出</button></td>
-              </tr>`;
-          })
-          .join("");
-
-        tbody.querySelectorAll("tr.clickable").forEach((tr) => {
-          tr.addEventListener("click", (e) => {
-            if (e.target.closest(".remove-watch-btn")) return;
-            openStock(tr.dataset.code, tr.dataset.name);
-          });
-        });
-        tbody.querySelectorAll(".remove-watch-btn").forEach((btn) => {
-          btn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            state.watchlist = state.watchlist.filter((c) => c !== btn.dataset.code);
-            saveWatchlist();
-            loadWatchlist(false);
-          });
-        });
+        renderWatchlistTable();
+        renderKronosBatchBar("watchlist");
       } catch (err) {
         showError("watchError", err);
       }
@@ -6263,6 +6684,27 @@
       }
     }
 
+    function isAShareTradingNow() {
+      try {
+        const parts = new Intl.DateTimeFormat("en-US", {
+          timeZone: "Asia/Shanghai",
+          weekday: "short",
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: false,
+        }).formatToParts(new Date());
+        const wd = parts.find((p) => p.type === "weekday")?.value || "";
+        if (wd === "Sat" || wd === "Sun") return false;
+        const hh = Number(parts.find((p) => p.type === "hour")?.value);
+        const mm = Number(parts.find((p) => p.type === "minute")?.value);
+        if (!Number.isFinite(hh) || !Number.isFinite(mm)) return true;
+        const mins = hh * 60 + mm;
+        return (mins >= 570 && mins <= 690) || (mins >= 780 && mins <= 900);
+      } catch {
+        return true;
+      }
+    }
+
     function positionAdvice(pos, risk, defense, price) {
       if (state.posRiskLoading) return "正在核对最新行情";
       if (!(price > 0) || !risk || ["stale","unknown"].includes(risk.status)) return "先刷新行情，暂不判断方向。";
@@ -6275,14 +6717,17 @@
       if (defense === null) {
         const snap = state.posSnapMap[pos.thscode];
         const age = Date.now() - Number(snap?.quote_ts);
-        if (!(age >= -60000 && age <= 300000)) return "行情未更新，请先刷新。";
+        const tradingNow = isAShareTradingNow();
+        const maxAge = tradingNow ? 300000 : 4 * 86400000;
+        if (!(age >= -60000 && age <= maxAge)) return "行情未更新，请先刷新。";
         const prev = Number(snap.prev_price);
         if (!(prev > 0)) return "先在编辑中设置防守位，再评估风险。";
         const weakHint = price < prev * 0.96 && shares > 0
           ? `若继续走弱建议先减仓 ${halfSell} 股（半仓）控回撤；`
           : "";
+        const offTag = tradingNow ? "" : "（已休市，按最新收盘价）";
         return (price < prev ? "弱于昨收，先观察能否收回 " : "暂未跌破昨收，留意能否守住 ") +
-          fmtPrice(prev,pos.thscode) + " 元。" + weakHint + "请另设防守位。";
+          fmtPrice(prev,pos.thscode) + " 元。" + weakHint + "请另设防守位。" + offTag;
       }
       const gap = fmtPrice(Math.abs(price - defense), pos.thscode);
       if (risk.status === "below") {
@@ -6350,7 +6795,7 @@
           <div class="summary-card"><div class="label">当日参考盈亏（按昨收估算）</div><div class="value num flat">0.00</div></div>
         `;
         document.getElementById("posTime").textContent = "时间: --";
-        tbody.innerHTML = `<tr><td colspan="14" class="empty-box">暂无持仓记录，请在上方填写代码、股数和成本价保存</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="15" class="empty-box">暂无持仓记录，请在上方填写代码、股数和成本价保存</td></tr>`;
         return;
       }
 
@@ -6424,6 +6869,7 @@
             <tr class="clickable" data-code="${esc(pos.thscode)}" data-name="${esc(name)}">
               <td><strong>${esc(name)}</strong> <span class="stock-code num">${esc(pos.thscode)}</span></td>
               <td class="wrap-cell">${esc(positionAdvice(pos, riskItem, defense, lastPrice))}</td>
+              <td>${renderKronosCellHtml(pos.thscode, name, "positions")}</td>
               <td class="num">${esc(shares)}</td>
               <td class="num">${fmtNum(cost, 3)}</td>
               <td class="num ${pctCls} ${tickCls}">${fmtPrice(lastPrice, pos.thscode)}</td>
@@ -6476,6 +6922,8 @@
           openEvidencePanel(btn.dataset.code);
         });
       });
+
+      bindKronosCellClicks(tbody);
 
       tbody.querySelectorAll(".edit-pos-btn").forEach((btn) => {
         btn.addEventListener("click", (e) => {
@@ -7382,6 +7830,31 @@
               .join("")}</ul>`
           : `<div class="evidence-note" style="margin-top:4px;">暂无具体书籍段落定位条目。</div>`;
 
+        const kfPick = state.kronosBatchMap && state.kronosBatchMap[code.toUpperCase()];
+        const kfPickHtml = kfPick && kfPick.summary ? (() => {
+          const ksm = kfPick.summary;
+          const kpl = kfPick.plan || null;
+          const kret = Number(ksm.expected_return_pct || 0);
+          const kcls = kret > 0 ? "up" : kret < 0 ? "down" : "";
+          const kprob = Number(ksm.up_prob_pct || 0).toFixed(0);
+          const ktag = kfPick.engine === "kronos" ? kfPick.model : "统计基线";
+          return `<div class="kronos-pick-box" title="点击进入个股 K 线查看 Kronos 预测区间与关键价位">
+            <div class="kronos-pick-head">
+              <span class="kronos-badge ${kfPick.engine === "kronos" ? "" : "fallback"}">${esc(ktag)}</span>
+              <span>5日预期: <strong class="num ${kcls}">${kret >= 0 ? "+" : ""}${kret.toFixed(2)}%</strong> · ${esc(ksm.direction || "震荡")}</span>
+              <span>看涨概率 <strong class="num">${kprob}%</strong></span>
+              ${kpl ? `<span class="kronos-action-pill ${esc(kpl.action_tone || "neutral")}">${esc(kpl.action_label || "区间观望")}</span>` : ""}
+            </div>
+            ${kpl ? `<div class="num" style="color:var(--text-dim);">
+              防守 <strong style="color:#f97316;">${esc(fmtPrice(kpl.defense_price, code))}</strong> (${Number(kpl.defense_pct || 0).toFixed(1)}%)
+              · 止损 <strong class="down">${esc(fmtPrice(kpl.stop_loss_price, code))}</strong> (${Number(kpl.stop_loss_pct || 0).toFixed(1)}%)
+              · 止盈 <strong class="up">${esc(fmtPrice(kpl.take_profit_price, code))}</strong> (+${Number(kpl.take_profit_pct || 0).toFixed(1)}%)
+              · 盈亏比 <strong>${Number(kpl.risk_reward_ratio || 0).toFixed(2)}</strong>
+            </div>
+            <div style="color:var(--text);">${esc(kpl.position_hint || "")}</div>` : ""}
+          </div>`;
+        })() : "";
+
         const card = document.createElement("article");
         card.className = "pick-card";
         card.innerHTML = `
@@ -7398,6 +7871,7 @@
           </div>
 
           ${renderPickPlanSummary(plan, pickReasonSummary(item))}
+          ${kfPickHtml}
           <details>
           <summary>量价、评分与书本依据</summary>
           ${breakdownHtml}
@@ -7419,13 +7893,22 @@
           </div>
         `;
 
+        const openPickWithKronos = () => {
+          const kf = state.kronosBatchMap && state.kronosBatchMap[code.toUpperCase()];
+          if (kf) state.kronosForecast = kf;
+          openStock(code, name);
+        };
         const titleLink = card.querySelector(".pick-open-title");
         if (titleLink) {
-          titleLink.addEventListener("click", () => openStock(code, name));
+          titleLink.addEventListener("click", openPickWithKronos);
         }
         const chartBtn = card.querySelector(".pick-chart-btn");
         if (chartBtn) {
-          chartBtn.addEventListener("click", () => openStock(code, name));
+          chartBtn.addEventListener("click", openPickWithKronos);
+        }
+        const kfBoxEl = card.querySelector(".kronos-pick-box");
+        if (kfBoxEl) {
+          kfBoxEl.addEventListener("click", openPickWithKronos);
         }
         const watchBtn = card.querySelector(".pick-watch-btn");
         if (watchBtn) {
@@ -7980,7 +8463,7 @@
 
       const posBody = document.getElementById("simPosBody");
       if (!positions.length) {
-        posBody.innerHTML = `<tr><td colspan="10"><div class="empty-box">当前模拟仓空仓，可从左侧 AI 选股方案一键建仓，或右侧搜索任意股票模拟买入。</div></td></tr>`;
+        posBody.innerHTML = `<tr><td colspan="11"><div class="empty-box">当前模拟仓空仓，可从左侧 AI 选股方案一键建仓，或右侧搜索任意股票模拟买入。</div></td></tr>`;
       } else {
         posBody.innerHTML = positions
           .map((p) => {
@@ -8028,6 +8511,7 @@
                   <div style="margin-top:3px;">${sigBadge}</div>
                 </td>
                 <td class="num" style="white-space:nowrap;font-size:12px;color:${advice.color};font-weight:${advice.highlight ? "700" : "500"};">${esc(advice.text)}</td>
+                <td>${renderKronosCellHtml(p.thscode, p.name, "sim")}</td>
                 <td>
                   <div style="display:flex;gap:6px;flex-wrap:wrap;">
                     ${halfBtnHtml}
@@ -8043,6 +8527,7 @@
         posBody.querySelectorAll("[data-sim-open]").forEach((el) => {
           el.addEventListener("click", () => openStock(el.dataset.simOpen, el.dataset.simName));
         });
+        bindKronosCellClicks(posBody);
         posBody.querySelectorAll(".sim-row-half").forEach((btn) => {
           btn.addEventListener("click", () => {
             const p = positions.find((x) => x.thscode === btn.dataset.code);
@@ -12388,6 +12873,470 @@
       }
     });
 
+    function renderKronosSummary(errMsg) {
+      const bar = document.getElementById("kronosSummaryBar");
+      const clearBtn = document.getElementById("kronosClearBtn");
+      if (!bar) return;
+      if (errMsg) {
+        bar.hidden = false;
+        bar.innerHTML = `<span class="kronos-badge fallback">Kronos 预测失败</span><span>${esc(errMsg)}</span>`;
+        if (clearBtn) clearBtn.hidden = true;
+        return;
+      }
+      const kf = state.kronosForecast;
+      if (!kf || String(kf.thscode || "").toUpperCase() !== String(state.currentCode || "").toUpperCase()) {
+        bar.hidden = true;
+        bar.innerHTML = "";
+        if (clearBtn) clearBtn.hidden = true;
+        return;
+      }
+      if (clearBtn) clearBtn.hidden = false;
+      bar.hidden = false;
+      const sm = kf.summary || {};
+      const ret = Number(sm.expected_return_pct || 0);
+      const retCls = ret > 0 ? "up" : ret < 0 ? "down" : "";
+      const isFallback = kf.engine !== "kronos";
+      const badgeText = isFallback
+        ? `统计基线回退`
+        : `${kf.model} · ${String(kf.device || "cpu").toUpperCase()}`;
+      const cacheTag = kf.cached ? " · 缓存" : "";
+      const reasonHtml = kf.fallback_reason ? ` · <span>原因: ${esc(kf.fallback_reason)}</span>` : "";
+      const pl = kf.plan || null;
+      const planHtml = pl ? `
+        <div class="kronos-plan-row">
+          <span class="kronos-action-pill ${esc(pl.action_tone || "neutral")}">${esc(pl.action_label || "区间观望")}</span>
+          <span>防守位: <strong style="color:#f97316;">${esc(fmtPrice(pl.defense_price, kf.thscode))}</strong> (${Number(pl.defense_pct || 0).toFixed(2)}%)</span>
+          <span>止损位: <strong class="down">${esc(fmtPrice(pl.stop_loss_price, kf.thscode))}</strong> (${Number(pl.stop_loss_pct || 0).toFixed(2)}%)</span>
+          <span>止盈位: <strong class="up">${esc(fmtPrice(pl.take_profit_price, kf.thscode))}</strong> (+${Number(pl.take_profit_pct || 0).toFixed(2)}%)</span>
+          <span>盈亏比: <strong>${Number(pl.risk_reward_ratio || 0).toFixed(2)}</strong></span>
+          ${pl.clamped ? `<span class="brand-sub" title="模型原始极端波动已按 A 股风控区间夹逼">已风控夹逼</span>` : ""}
+          <div class="kronos-plan-hint">持仓操作建议：${esc(pl.position_hint || "")}</div>
+        </div>` : "";
+      bar.innerHTML = `
+        <span class="kronos-badge ${isFallback ? "fallback" : ""}">${esc(badgeText)}${cacheTag}</span>
+        <span>未来 <strong>${esc(kf.pred_len)}</strong> 日末价: <strong>${esc(fmtPrice(sm.pred_close, kf.thscode))}</strong></span>
+        <span>预期涨跌: <strong class="${retCls}">${ret >= 0 ? "+" : ""}${ret.toFixed(2)}%</strong></span>
+        <span>区间: <strong class="down">${Number(sm.max_downside_pct || 0).toFixed(2)}%</strong> ~ <strong class="up">+${Number(sm.max_upside_pct || 0).toFixed(2)}%</strong></span>
+        <span>看涨概率: <strong>${Number(sm.up_prob_pct || 0).toFixed(1)}%</strong> (${esc(sm.direction || "震荡")})</span>
+        <span>耗时: ${esc(kf.elapsed_ms || 0)}ms${reasonHtml}</span>
+        ${planHtml}
+        <div class="kronos-disclaimer">${esc(sm.disclaimer || "仅基于历史量价推演，不构成投资建议。")}</div>
+      `;
+    }
+
+    function clearKronosForecast() {
+      state.kronosForecast = null;
+      renderKronosSummary();
+      drawKline();
+    }
+
+    async function runKronosForecast(refresh = false) {
+      if (state.kronosLoading) return;
+      const btn = document.getElementById("kronosPredictBtn");
+      const modelEl = document.getElementById("kronosModelSelect");
+      const daysEl = document.getElementById("kronosDaysSelect");
+      const bar = document.getElementById("kronosSummaryBar");
+      const code = String(state.currentCode || "").toUpperCase();
+      const model = modelEl ? modelEl.value : "Kronos-small";
+      const days = daysEl ? Number(daysEl.value) : 5;
+      if (!code) return;
+
+      state.kronosLoading = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "推理中...";
+      }
+      if (bar) {
+        bar.hidden = false;
+        bar.innerHTML = `<span class="kronos-badge">${esc(model)}</span><span>正在推演未来 ${days} 个交易日 K 线路径（首次加载需下载权重，请稍候）...</span>`;
+      }
+      try {
+        if (typeof trackEvent === "function") {
+          trackEvent("kronos_forecast", code, `${model}:${days}d`);
+        }
+        const url = `/api/kronos/forecast?thscode=${encodeURIComponent(code)}&days=${days}&model=${encodeURIComponent(model)}${refresh ? "&refresh=1" : ""}`;
+        const data = await apiGet(url);
+        state.kronosForecast = data;
+        renderKronosSummary();
+        drawKline();
+      } catch (err) {
+        renderKronosSummary(err.message || String(err));
+      } finally {
+        state.kronosLoading = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Kronos AI 预测";
+        }
+      }
+    }
+
+    document.getElementById("kronosPredictBtn")?.addEventListener("click", () => runKronosForecast(false));
+    document.getElementById("kronosClearBtn")?.addEventListener("click", () => clearKronosForecast());
+
+    function renderKronosCellHtml(code, name, scope) {
+      const key = String(code || "").toUpperCase();
+      const kf = state.kronosBatchMap && state.kronosBatchMap[key];
+      if (!kf) {
+        const err = state.kronosBatchErrors && state.kronosBatchErrors[key];
+        if (err) return `<span class="brand-sub" title="${esc(err)}">失败</span>`;
+        return `<span class="brand-sub">--</span>`;
+      }
+      const sm = kf.summary || {};
+      const pl = kf.plan || null;
+      const ret = Number(sm.expected_return_pct || 0);
+      const retCls = ret > 0 ? "up" : ret < 0 ? "down" : "";
+      const prob = Number(sm.up_prob_pct || 0).toFixed(0);
+      const dir = sm.direction || "震荡";
+      const tag = kf.engine === "kronos" ? "" : "基线 · ";
+      const hintTitle = pl
+        ? `${pl.position_hint || ""}\n点击进入个股 K 线查看预测区间与关键价位`
+        : "点击进入个股 K 线查看 Kronos 预测区间";
+      const applyBtnHtml = pl
+        ? (scope === "positions"
+            ? `<button type="button" class="kronos-apply-btn" data-kronos-apply-def="${esc(key)}" data-price="${esc(pl.defense_price)}">套用防守位</button>`
+            : scope === "sim"
+              ? `<button type="button" class="kronos-apply-btn" data-kronos-apply-sim="${esc(key)}" data-stop="${esc(pl.stop_loss_price)}" data-target="${esc(pl.take_profit_price)}">套用止损止盈</button>`
+              : "")
+        : "";
+      const pricesHtml = pl ? `
+        <div class="kronos-cell-plan num">
+          <span>防 ${esc(fmtPrice(pl.defense_price, key))}</span>
+          <span>损 ${esc(fmtPrice(pl.stop_loss_price, key))}</span>
+          <span>盈 ${esc(fmtPrice(pl.take_profit_price, key))}</span>
+        </div>` : "";
+      const footerHtml = pl ? `
+        <div class="kronos-cell-footer">
+          <span class="kronos-action-pill ${esc(pl.action_tone || "neutral")}">${esc(pl.action_label || "观望")}</span>
+          ${applyBtnHtml}
+        </div>` : "";
+      return `<div class="kronos-cell-wrap">
+        <button type="button" class="kronos-cell-btn" data-kronos-open="${esc(key)}" data-kronos-name="${esc(name || key)}" title="${esc(hintTitle)}">
+          <span class="num ${retCls}"><strong>${ret >= 0 ? "+" : ""}${ret.toFixed(2)}%</strong> · ${esc(dir)}</span>
+          <span class="kronos-cell-meta num">${esc(tag)}看涨 ${prob}%</span>
+        </button>
+        ${pricesHtml}
+        ${footerHtml}
+      </div>`;
+    }
+
+    function bindKronosCellClicks(rootEl) {
+      if (!rootEl) return;
+      rootEl.querySelectorAll("[data-kronos-open]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const code = String(btn.dataset.kronosOpen || "").toUpperCase();
+          const name = btn.dataset.kronosName || code;
+          const kf = state.kronosBatchMap && state.kronosBatchMap[code];
+          if (kf) {
+            state.kronosForecast = kf;
+          }
+          openStock(code, name);
+        });
+      });
+      rootEl.querySelectorAll("[data-kronos-apply-def]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const code = String(btn.dataset.kronosApplyDef || "").toUpperCase();
+          const price = Number(btn.dataset.price);
+          if (!code || !Number.isFinite(price) || price <= 0) return;
+          setRiskPlan(code, price);
+          const msgEl = document.getElementById("posFormMsg");
+          if (msgEl) {
+            msgEl.style.display = "block";
+            msgEl.style.color = "";
+            msgEl.textContent = `已将 ${code} 防守位更新为 ${fmtPrice(price, code)}（来自 Kronos AI 预测计划）`;
+          }
+          loadPositionsView(false);
+        });
+      });
+      rootEl.querySelectorAll("[data-kronos-apply-sim]").forEach((btn) => {
+        btn.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          const code = String(btn.dataset.kronosApplySim || "").toUpperCase();
+          const stopPrice = Number(btn.dataset.stop);
+          const targetPrice = Number(btn.dataset.target);
+          if (!code || !Number.isFinite(stopPrice) || !Number.isFinite(targetPrice)) return;
+          btn.disabled = true;
+          btn.textContent = "套用中...";
+          try {
+            const res = await apiPostJson("/api/sim/plan", {
+              thscode: code,
+              stop_price: stopPrice,
+              target_price: targetPrice,
+              note: "Kronos AI 预测计划",
+            });
+            renderSimPortfolio(res.portfolio);
+            renderKronosBatchBar("sim");
+            showSimMsg("simProposalMsg", `已套用 ${code} 止损 ${fmtPrice(stopPrice, code)} / 止盈 ${fmtPrice(targetPrice, code)}`);
+          } catch (err) {
+            btn.disabled = false;
+            btn.textContent = "套用止损止盈";
+            showSimMsg("simProposalMsg", err.message || "套用止损止盈失败", true);
+          }
+        });
+      });
+    }
+
+    function renderKronosBatchBar(scope, errMsg) {
+      const barId = scope === "sim" ? "simKronosBar" : scope === "picks" ? "pickKronosBar" : scope === "watchlist" ? "watchKronosBar" : "posKronosBar";
+      const bar = document.getElementById(barId);
+      if (!bar) return;
+      if (errMsg) {
+        bar.hidden = false;
+        bar.innerHTML = `<span class="kronos-badge fallback">Kronos 预测失败</span><span>${esc(errMsg)}</span>`;
+        return;
+      }
+      const list = scope === "sim"
+        ? ((state.simPortfolio && state.simPortfolio.positions) || []).map((p) => ({
+            code: String(p.thscode || "").toUpperCase(),
+            mv: Number(p.market_value || 0),
+          }))
+        : scope === "picks"
+          ? ((state.lastPicksData && Array.isArray(state.lastPicksData.items)) ? state.lastPicksData.items : []).map((it) => ({
+              code: String((it && (it.code || it.thscode)) || "").toUpperCase(),
+              mv: 1,
+            })).filter((x) => x.code)
+          : scope === "watchlist"
+            ? (state.watchlist || []).map((c) => ({ code: String(c || "").toUpperCase(), mv: 1 })).filter((x) => x.code)
+            : (state.positions || []).map((p) => {
+                const c = String(p.thscode || "").toUpperCase();
+                const px = Number((state.posSnapMap && state.posSnapMap[c]?.last_price) || p.cost || 0);
+                return { code: c, mv: Math.max(0, Number(p.shares || 0) * px) };
+              });
+      const matched = list
+        .map((x) => ({ ...x, kf: state.kronosBatchMap[x.code] }))
+        .filter((x) => x.kf && x.kf.summary);
+      if (!matched.length) {
+        bar.hidden = true;
+        bar.innerHTML = "";
+        return;
+      }
+      let totalMv = 0;
+      let weightedRet = 0;
+      let bull = 0, flat = 0, bear = 0;
+      let hasFallback = false;
+      for (const m of matched) {
+        const w = m.mv > 0 ? m.mv : 1;
+        totalMv += w;
+        weightedRet += w * Number(m.kf.summary.expected_return_pct || 0);
+        const dir = m.kf.summary.direction;
+        if (dir === "偏多") bull += 1;
+        else if (dir === "偏空") bear += 1;
+        else flat += 1;
+        if (m.kf.engine !== "kronos") hasFallback = true;
+      }
+      const avgRet = totalMv > 0 ? weightedRet / totalMv : 0;
+      const retCls = avgRet > 0 ? "up" : avgRet < 0 ? "down" : "";
+      const meta = state.kronosBatchMeta || {};
+      const badgeText = hasFallback
+        ? `部分/全部回退基线`
+        : `${meta.model || matched[0].kf.model || "Kronos"} · ${String(meta.device || matched[0].kf.device || "cpu").toUpperCase()}`;
+      const elapsedText = meta.elapsed_ms ? ` · 耗时 ${meta.elapsed_ms}ms` : "";
+      const avgLabel = (scope === "picks" || scope === "watchlist") ? "等权平均预期(5日)" : "市值加权预期(5日)";
+      const clickHint = scope === "picks" ? "点击卡片预测框可跳 K 线看区间" : "点击单行预测可跳 K 线看区间";
+      bar.hidden = false;
+      bar.innerHTML = `
+        <span class="kronos-badge ${hasFallback ? "fallback" : ""}">${esc(badgeText)}</span>
+        <span>已预测 <strong>${matched.length}/${list.length}</strong> 只</span>
+        <span>${avgLabel}: <strong class="${retCls}">${avgRet >= 0 ? "+" : ""}${avgRet.toFixed(2)}%</strong></span>
+        <span>分布: <strong class="up">偏多 ${bull}</strong> / 震荡 ${flat} / <strong class="down">偏空 ${bear}</strong></span>
+        <span>${clickHint}${elapsedText}</span>
+        <div class="kronos-disclaimer">仅基于历史量价序列的模型推演，不包含公告/突发消息/政策面，不构成投资建议。</div>
+      `;
+    }
+
+    async function runKronosBatch(scope) {
+      if (REVIEW_MODE || state.kronosBatchLoading) return;
+      const isSim = scope === "sim";
+      const isPicks = scope === "picks";
+      const isWatch = scope === "watchlist";
+      const btnId = isSim ? "simKronosBtn" : isPicks ? "pickKronosBtn" : isWatch ? "watchKronosBtn" : "posKronosBtn";
+      const selId = isSim ? "simKronosModelSelect" : isPicks ? "pickKronosModelSelect" : isWatch ? "watchKronosModelSelect" : "posKronosModelSelect";
+      const barId = isSim ? "simKronosBar" : isPicks ? "pickKronosBar" : isWatch ? "watchKronosBar" : "posKronosBar";
+      const idleLabel = isPicks ? "Kronos 批量预演" : isWatch ? "Kronos 自选预测" : "Kronos 持仓预测";
+      const btn = document.getElementById(btnId);
+      const sel = document.getElementById(selId);
+      const bar = document.getElementById(barId);
+      const model = sel ? sel.value : "Kronos-small";
+      const rawCodes = isSim
+        ? ((state.simPortfolio && state.simPortfolio.positions) || []).map((p) => String(p.thscode || "").toUpperCase())
+        : isPicks
+          ? ((state.lastPicksData && Array.isArray(state.lastPicksData.items)) ? state.lastPicksData.items : []).map((it) => String((it && (it.code || it.thscode)) || "").toUpperCase())
+          : isWatch
+            ? (state.watchlist || []).map((c) => String(c || "").toUpperCase())
+            : (state.positions || []).map((p) => String(p.thscode || "").toUpperCase());
+      const codes = Array.from(new Set(rawCodes.filter(Boolean)));
+      if (!codes.length) {
+        renderKronosBatchBar(scope, isPicks ? "当前暂无推荐股标的" : isWatch ? "当前无自选股标的" : "当前无持仓标的");
+        return;
+      }
+      state.kronosBatchLoading = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "推理中...";
+      }
+      if (bar) {
+        bar.hidden = false;
+        bar.innerHTML = `<span class="kronos-badge">${esc(model)}</span><span>正在批量推演 ${codes.length} 只${isPicks ? "推荐股" : isWatch ? "自选股" : "持仓"}未来 5 个交易日走势（一次加载模型，请稍候）...</span>`;
+      }
+      try {
+        if (typeof trackEvent === "function") {
+          trackEvent("kronos_batch", scope, `${model}:${codes.length}`);
+        }
+        const data = await privateApiPostJson("/api/kronos/batch", {
+          codes,
+          days: 5,
+          model,
+          samples: 5,
+        });
+        if (data && data.items) {
+          Object.assign(state.kronosBatchMap, data.items);
+        }
+        state.kronosBatchErrors = (data && data.errors) || {};
+        state.kronosBatchMeta = {
+          engine: data?.engine,
+          model: data?.model,
+          device: data?.device,
+          elapsed_ms: data?.elapsed_ms,
+        };
+        renderPositionsTableOnly();
+        if (state.simPortfolio) renderSimPortfolio(state.simPortfolio);
+        if (state.lastPicksData) renderPicksView(state.lastPicksData, state.lastPicksFetchedAt);
+        if (state.lastWatchlistData) renderWatchlistTable();
+        renderKronosBatchBar("positions");
+        renderKronosBatchBar("sim");
+        renderKronosBatchBar("picks");
+        renderKronosBatchBar("watchlist");
+      } catch (err) {
+        renderKronosBatchBar(scope, err.message || String(err));
+      } finally {
+        state.kronosBatchLoading = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = idleLabel;
+        }
+      }
+    }
+
+    document.getElementById("posKronosBtn")?.addEventListener("click", () => runKronosBatch("positions"));
+    document.getElementById("simKronosBtn")?.addEventListener("click", () => runKronosBatch("sim"));
+    document.getElementById("pickKronosBtn")?.addEventListener("click", () => runKronosBatch("picks"));
+    document.getElementById("watchKronosBtn")?.addEventListener("click", () => runKronosBatch("watchlist"));
+
+    function renderMarketKronosPanel(data, fallbackModel = "Kronos-small") {
+      const panel = document.getElementById("marketKronosPanel");
+      if (!panel || !data || !Array.isArray(data.indexes) || !data.indexes.length) return;
+      const ms = data.market_summary || {};
+      const indexes = data.indexes;
+      const isFallback = data.engine !== "kronos";
+      const badgeText = isFallback
+        ? "统计基线回退"
+        : `${data.model || fallbackModel} · ${String(data.device || "cpu").toUpperCase()}`;
+      const avgRet = Number(ms.avg_return_pct || 0);
+      const avgCls = avgRet > 0 ? "up" : avgRet < 0 ? "down" : "";
+      const ranAtText = data.ran_at ? ` · 更新 ${String(data.ran_at).slice(0, 19).replace("T", " ")}` : "";
+      const cardsHtml = indexes.map((idx) => {
+        const f = idx.forecast;
+        if (!f || !f.summary) {
+          return `<div class="market-kronos-card">
+            <div class="market-kronos-card-top"><strong>${esc(idx.name)}</strong><span class="stock-code num">${esc(idx.code)}</span></div>
+            <div class="brand-sub">暂无预测：${esc(idx.error || "数据缺失")}</div>
+          </div>`;
+        }
+        const sm = f.summary;
+        const pl = f.plan || {};
+        const ret = Number(sm.expected_return_pct || 0);
+        const rCls = ret > 0 ? "up" : ret < 0 ? "down" : "";
+        const lc = Number(f.last_close || 0);
+        const pc = Number(sm.pred_close || 0);
+        const prob = Number(sm.up_prob_pct || 0).toFixed(0);
+        return `<div class="market-kronos-card">
+          <div class="market-kronos-card-top">
+            <strong>${esc(idx.name)}</strong>
+            <span class="kronos-action-pill ${esc(pl.action_tone || "neutral")}">${esc(sm.direction || "震荡")}</span>
+          </div>
+          <div class="market-kronos-pts num">${lc.toFixed(2)} → <strong class="${rCls}">${pc.toFixed(2)}</strong></div>
+          <div class="market-kronos-meta num">
+            <span class="${rCls}"><strong>${ret >= 0 ? "+" : ""}${ret.toFixed(2)}%</strong></span>
+            <span>看涨 ${prob}%</span>
+          </div>
+          ${pl.defense_price ? `<div class="market-kronos-meta num">
+            <span>支撑 ${Number(pl.defense_price).toFixed(2)}</span>
+            <span>压力 ${Number(pl.take_profit_price).toFixed(2)}</span>
+          </div>` : ""}
+        </div>`;
+      }).join("");
+      panel.hidden = false;
+      panel.innerHTML = `
+        <div class="market-kronos-head">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;">
+            <span class="kronos-badge ${isFallback ? "fallback" : ""}">${esc(badgeText)}</span>
+            <span class="kronos-action-pill ${esc(ms.tone || "neutral")}">${esc(ms.stance || "大盘震荡分化")}</span>
+            <span>均值预期(5日): <strong class="num ${avgCls}">${avgRet >= 0 ? "+" : ""}${avgRet.toFixed(2)}%</strong></span>
+            <span class="num"><strong class="up">偏多 ${ms.bull_count || 0}</strong> / 震荡 ${ms.flat_count || 0} / <strong class="down">偏空 ${ms.bear_count || 0}</strong></span>
+            <span class="brand-sub">耗时 ${esc(data.elapsed_ms || 0)}ms${esc(ranAtText)}</span>
+          </div>
+          <button type="button" class="btn sm" id="marketKronosCloseBtn">收起</button>
+        </div>
+        <div style="font-size:12.5px;color:var(--text);"><strong>仓位建议：</strong>${esc(ms.position_suggestion || "")}</div>
+        <div class="market-kronos-grid">${cardsHtml}</div>
+        <div class="kronos-disclaimer">${esc(ms.disclaimer || "仅基于历史量价序列的模型推演，不构成投资建议。")}</div>
+      `;
+      document.getElementById("marketKronosCloseBtn")?.addEventListener("click", () => {
+        panel.hidden = true;
+      });
+    }
+
+    async function loadLatestMarketKronosSnapshot() {
+      try {
+        const res = await fetch("/api/kronos/market/latest", { cache: "no-store" });
+        if (!res.ok) return;
+        const body = await res.json().catch(() => null);
+        const snap = body && body.ok ? body.data : null;
+        if (snap && Array.isArray(snap.indexes) && snap.indexes.length) {
+          renderMarketKronosPanel(snap);
+        }
+      } catch {}
+    }
+
+    let marketKronosLoading = false;
+    async function runMarketKronosForecast(refresh = false) {
+      if (marketKronosLoading) return;
+      const btn = document.getElementById("marketKronosBtn");
+      const sel = document.getElementById("marketKronosModelSelect");
+      const panel = document.getElementById("marketKronosPanel");
+      if (!panel) return;
+      const model = sel ? sel.value : "Kronos-small";
+      marketKronosLoading = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "推演中...";
+      }
+      panel.hidden = false;
+      panel.innerHTML = `<div class="market-kronos-head"><span class="kronos-badge">${esc(model)}</span><span>正在一次加载模型批量推演 6 大指数未来 5 个交易日走势...</span></div>`;
+      try {
+        if (typeof trackEvent === "function") {
+          trackEvent("kronos_market", model, "5d");
+        }
+        const url = `/api/kronos/market?days=5&model=${encodeURIComponent(model)}${refresh ? "&refresh=1" : ""}`;
+        const data = await apiGet(url);
+        renderMarketKronosPanel(data, model);
+      } catch (err) {
+        panel.innerHTML = `<div class="market-kronos-head"><span class="kronos-badge fallback">大盘预测失败</span><span>${esc(err.message || String(err))}</span><button type="button" class="btn sm" id="marketKronosCloseBtn">收起</button></div>`;
+        document.getElementById("marketKronosCloseBtn")?.addEventListener("click", () => {
+          panel.hidden = true;
+        });
+      } finally {
+        marketKronosLoading = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "大盘预测";
+        }
+      }
+    }
+
+    document.getElementById("marketKronosBtn")?.addEventListener("click", () => runMarketKronosForecast(false));
+
     document.querySelectorAll(".range-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll(".range-btn").forEach((b) => b.classList.remove("active"));
@@ -12657,11 +13606,11 @@
     let schedulerConfigCache = null;
 
     function setSchedulerControlsDisabled(disabled) {
-      ["schedEnabledChk", "schedAuctionChk", "schedCloseBriefChk"].forEach((id) => {
+      ["schedEnabledChk", "schedAuctionChk", "schedCloseBriefChk", "schedKronosChk", "schedKronosRunBtn"].forEach((id) => {
         const el = document.getElementById(id);
         if (el) el.disabled = disabled;
       });
-      ["schedEnabledLabel", "schedAuctionLabel", "schedCloseBriefLabel"].forEach((id) => {
+      ["schedEnabledLabel", "schedAuctionLabel", "schedCloseBriefLabel", "schedKronosLabel"].forEach((id) => {
         const el = document.getElementById(id);
         if (el) el.classList.toggle("is-disabled", disabled);
       });
@@ -12674,18 +13623,22 @@
       const enChk = document.getElementById("schedEnabledChk");
       const auChk = document.getElementById("schedAuctionChk");
       const cbChk = document.getElementById("schedCloseBriefChk");
+      const krChk = document.getElementById("schedKronosChk");
       const auTxt = document.getElementById("schedAuctionTimeText");
       const cbTxt = document.getElementById("schedCloseBriefTimeText");
+      const krTxt = document.getElementById("schedKronosTimeText");
       const stEl = document.getElementById("schedStatus");
 
       if (enChk) enChk.checked = Boolean(cfg.enabled);
       if (auChk) auChk.checked = cfg.auction_enabled !== undefined ? Boolean(cfg.auction_enabled) : true;
       if (cbChk) cbChk.checked = cfg.close_brief_enabled !== undefined ? Boolean(cfg.close_brief_enabled) : true;
+      if (krChk) krChk.checked = cfg.kronos_holdings_enabled !== undefined ? Boolean(cfg.kronos_holdings_enabled) : true;
       if (auTxt && cfg.auction_time) auTxt.textContent = cfg.auction_time;
       if (cbTxt && cfg.close_brief_time) cbTxt.textContent = cfg.close_brief_time;
+      if (krTxt && cfg.kronos_holdings_time) krTxt.textContent = cfg.kronos_holdings_time;
 
       if (stEl) {
-        const jobLabel = (k) => k === "auction" ? "竞价异动" : k === "close_brief" ? "收盘日报" : k;
+        const jobLabel = (k) => k === "auction" ? "竞价异动" : k === "close_brief" ? "收盘日报" : k === "kronos_holdings" ? "持仓Kronos" : k;
         const parts = [cfg.enabled ? "已开启" : "未开启"];
         const lr = st.last_run;
         if (lr && typeof lr === "object") {
@@ -12822,6 +13775,7 @@
                 enabled: Boolean(document.getElementById("schedEnabledChk")?.checked),
                 auction_enabled: Boolean(document.getElementById("schedAuctionChk")?.checked),
                 close_brief_enabled: Boolean(document.getElementById("schedCloseBriefChk")?.checked),
+                kronos_holdings_enabled: Boolean(document.getElementById("schedKronosChk")?.checked),
               };
               const sRes = await fetch("/api/scheduler/config", {
                 method: "POST",
@@ -12903,7 +13857,74 @@
         }
       });
       loadAlertAndSourceConfig();
+      loadLatestKronosSnapshot();
+      loadLatestMarketKronosSnapshot();
     }
+
+    async function loadLatestKronosSnapshot() {
+      if (REVIEW_MODE) return;
+      try {
+        const res = await fetch("/api/kronos/latest", {
+          headers: { "X-Dashboard-View": "private" },
+          cache: "no-store",
+        });
+        if (!res.ok) return;
+        const body = await res.json().catch(() => null);
+        const snap = body && body.ok ? body.data : null;
+        if (!snap || !snap.items || typeof snap.items !== "object") return;
+        Object.assign(state.kronosBatchMap, snap.items);
+        state.kronosBatchMeta = {
+          engine: snap.engine,
+          model: snap.model,
+          device: snap.device,
+          elapsed_ms: snap.elapsed_ms,
+          ran_at: snap.ran_at,
+        };
+        if (typeof renderPositionsTableOnly === "function") renderPositionsTableOnly();
+        if (state.simPortfolio && typeof renderSimPortfolio === "function") renderSimPortfolio(state.simPortfolio);
+        if (state.lastPicksData && typeof renderPicksView === "function") renderPicksView(state.lastPicksData, state.lastPicksFetchedAt);
+        if (state.lastWatchlistData && typeof renderWatchlistTable === "function") renderWatchlistTable();
+        renderKronosBatchBar("positions");
+        renderKronosBatchBar("sim");
+        renderKronosBatchBar("picks");
+        renderKronosBatchBar("watchlist");
+      } catch {}
+    }
+
+    document.getElementById("schedKronosRunBtn")?.addEventListener("click", async () => {
+      if (REVIEW_MODE) return;
+      const btn = document.getElementById("schedKronosRunBtn");
+      const stEl = document.getElementById("schedStatus");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "执行中...";
+      }
+      if (stEl) stEl.textContent = "正在执行大盘 + 本地持仓 + AI模拟仓 Kronos 预演，请稍候...";
+      try {
+        const data = await privateApiPostJson("/api/scheduler/trigger", { job: "kronos_holdings" });
+        if (data && data.status) {
+          applySchedulerPayload({ config: data.status.config || schedulerConfigCache || {}, status: data.status });
+        }
+        await Promise.all([loadLatestKronosSnapshot(), loadLatestMarketKronosSnapshot()]);
+        if (alertMsgEl) {
+          const r = data && data.result;
+          const cnt = r && r.result ? (r.result.count ?? 0) : 0;
+          const mCnt = r && r.result ? (r.result.market_count ?? 0) : 0;
+          alertMsgEl.style.color = r && r.ok ? "var(--down)" : "var(--up)";
+          alertMsgEl.textContent = r && r.ok ? `Kronos 预演已完成（大盘 ${mCnt} 指数 / 持仓 ${cnt} 只）` : `执行失败：${(r && r.error) || "未知错误"}`;
+        }
+      } catch (err) {
+        if (alertMsgEl) {
+          alertMsgEl.style.color = "var(--up)";
+          alertMsgEl.textContent = err.message || "触发失败";
+        }
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "立即执行一次";
+        }
+      }
+    });
 
     // [LIMITUP-SENTIMENT-START]
     function getShanghaiDateStr(ms) {
@@ -13272,6 +14293,12 @@
       return val.toFixed(0) + " 亿";
     }
     function renderMarketOverview(data) {
+      lastMarketOverviewData = data;
+      try {
+        if ((localStorage.getItem("ashare_dashboard_theme") || "auto") === "auto") {
+          applyDashboardTheme("auto");
+        }
+      } catch {}
       const phase = {open:"盘中",after:"收盘",break:"午间休市",closed:"休市",preopen:"盘前",unknown:"交易日待确认"}[data.session];
       const time = ts => fmtTs(ts).split(" ").pop();
       const counts = data.breadth;
@@ -13556,13 +14583,57 @@
     let cmdSelectedIdx = 0;
     let cmdMatches = [];
 
-    function applyDashboardTheme(themeId) {
-      const next = ["lacquer", "obsidian", "cyberpunk"].includes(themeId) ? themeId : "lacquer";
+    const THEME_NAMES = {
+      lacquer: "东方漆金",
+      obsidian: "曜石黑金",
+      cyberpunk: "赛博朋克",
+    };
+    let lastMarketOverviewData = null;
+
+    function resolveMarketTheme(data) {
+      if (!data || !["open", "break", "after"].includes(data.session)) {
+        return "obsidian";
+      }
+      const indices = Array.isArray(data.indices) ? data.indices : [];
+      const pcts = indices
+        .map((r) => Number(r && r.pct))
+        .filter((v) => Number.isFinite(v));
+      let metric = null;
+      if (pcts.length > 0) {
+        metric = pcts.reduce((a, b) => a + b, 0) / pcts.length;
+      } else {
+        const med = Number(data.breadth && data.breadth.median_pct);
+        if (Number.isFinite(med)) metric = med;
+      }
+      if (metric === null) return "obsidian";
+      if (metric >= 0.3) return "lacquer";
+      if (metric <= -0.3) return "cyberpunk";
+      return "obsidian";
+    }
+
+    function applyDashboardTheme(themeMode) {
+      const validThemes = ["lacquer", "obsidian", "cyberpunk"];
+      const mode = themeMode === "auto" || validThemes.includes(themeMode) ? themeMode : "auto";
+      const prevTheme = document.documentElement.getAttribute("data-theme") || "";
+      const next = mode === "auto" ? resolveMarketTheme(lastMarketOverviewData) : mode;
       document.documentElement.setAttribute("data-theme", next);
+      try {
+        localStorage.setItem("ashare_dashboard_theme", mode);
+        if (mode === "auto") {
+          localStorage.setItem("ashare_dashboard_theme_resolved", next);
+        }
+      } catch {}
       const sel = document.getElementById("themeSelect");
-      if (sel) sel.value = next;
-      try { localStorage.setItem("ashare_dashboard_theme", next); } catch {}
-      if (state && state.activeTab === "stock" && state.stockData && typeof drawKline === "function") {
+      if (sel) {
+        const autoOpt = sel.querySelector('option[value="auto"]');
+        if (autoOpt) {
+          autoOpt.textContent = mode === "auto"
+            ? `主题: 自动(${THEME_NAMES[next] || next})`
+            : "主题: 随大盘自动";
+        }
+        sel.value = mode;
+      }
+      if (next !== prevTheme && state && state.activeTab === "stock" && state.stockData && typeof drawKline === "function") {
         drawKline();
       }
     }
@@ -13575,6 +14646,7 @@
         { label: "切换页面：热股榜", tag: "页面", kw: "hot 热股 榜单", run: () => switchTab("hot", true) },
         { label: "切换页面：情报中心 (板块/快讯/竞价异动)", tag: "页面", kw: "intel news auction 情报 快讯 板块 概念 竞价 异动", run: () => switchTab("intel", true) },
         { label: "切换页面：龙虎榜", tag: "页面", kw: "dragontiger 龙虎榜 游资", run: () => switchTab("dragontiger", true) },
+        { label: "切换主题：随大盘自动（涨东方/跌赛博/平黑金）", tag: "主题", kw: "theme auto 自动 大盘", run: () => applyDashboardTheme("auto") },
         { label: "切换主题：东方漆金", tag: "主题", kw: "theme lacquer 东方漆金 漆金", run: () => applyDashboardTheme("lacquer") },
         { label: "切换主题：曜石黑金", tag: "主题", kw: "theme obsidian 曜石黑金 黑金", run: () => applyDashboardTheme("obsidian") },
         { label: "切换主题：赛博朋克 HUD", tag: "主题", kw: "theme cyberpunk 赛博朋克", run: () => applyDashboardTheme("cyberpunk") },
@@ -13691,8 +14763,9 @@
 
     const themeSelect = document.getElementById("themeSelect");
     if (themeSelect) {
-      const currentTheme = document.documentElement.getAttribute("data-theme") || "lacquer";
-      themeSelect.value = currentTheme;
+      let savedMode = "auto";
+      try { savedMode = localStorage.getItem("ashare_dashboard_theme") || "auto"; } catch {}
+      applyDashboardTheme(savedMode);
       themeSelect.addEventListener("change", () => applyDashboardTheme(themeSelect.value));
     }
 
@@ -14153,8 +15226,8 @@
     bindTrackClick("refreshBtn", "manual_refresh", "手动刷新行情");
     bindTrackClick("simSubmitBtn", "sim_order", "模拟仓下单");
     document.getElementById("themeSelect")?.addEventListener("change", (e) => {
-      const val = e.target?.value || "lacquer";
-      const map = { lacquer: "东方漆金", obsidian: "曜石黑金", cyberpunk: "赛博朋克" };
+      const val = e.target?.value || "auto";
+      const map = { auto: "随大盘自动", lacquer: "东方漆金", obsidian: "曜石黑金", cyberpunk: "赛博朋克" };
       trackEvent("action", `theme_${val}`, `切换皮肤:${map[val] || val}`);
     });
     document.querySelectorAll("[data-intel-sub]").forEach((btn) => {

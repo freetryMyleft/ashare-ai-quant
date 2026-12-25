@@ -41,6 +41,8 @@ class TestBriefSchedulerConfig(unittest.TestCase):
                 "auction_time": "09:26",
                 "close_brief_enabled": True,
                 "close_brief_time": "15:05",
+                "kronos_holdings_enabled": True,
+                "kronos_holdings_time": "15:10",
             },
         )
         self.cfg_path.write_text("{bad json", encoding="utf-8")
@@ -292,6 +294,40 @@ class TestBriefSchedulerExecution(unittest.TestCase):
         self.assertEqual(
             brief_scheduler.DEFAULT_CONFIG_PATH.parent.name, ".sim-portfolio"
         )
+
+    def test_kronos_holdings_scheduled_and_manual_trigger(self) -> None:
+        calls: list[str] = []
+        brief_scheduler.save_config(
+            {
+                "enabled": True,
+                "auction_enabled": False,
+                "close_brief_enabled": False,
+                "kronos_holdings_enabled": True,
+                "kronos_holdings_time": "15:10",
+            },
+            path=self.cfg_path,
+        )
+        sched = BriefScheduler(
+            config_path=self.cfg_path,
+            session_fn=lambda now: "after",
+            on_kronos_holdings=lambda: (calls.append("kronos"), {"count": 2})[1],
+        )
+        now = datetime(2026, 12, 24, 15, 10, tzinfo=brief_scheduler.SH)
+        res = sched.tick_once(now)
+        self.assertEqual(len(res["ran"]), 1)
+        self.assertEqual(res["ran"][0]["job"], "kronos_holdings")
+        self.assertTrue(res["ran"][0]["ok"])
+        self.assertEqual(calls, ["kronos"])
+
+        # 同日重复 tick 不再触发
+        res_dup = sched.tick_once(now)
+        self.assertEqual(res_dup["ran"], [])
+
+        # 手动 trigger_job 可立即再次执行
+        manual = sched.trigger_job("kronos_holdings")
+        self.assertTrue(manual["ok"])
+        self.assertTrue(manual["manual"])
+        self.assertEqual(len(calls), 2)
 
 
 if __name__ == "__main__":

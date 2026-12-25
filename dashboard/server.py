@@ -575,10 +575,10 @@ def handle_dragon_tiger(params: dict[str, list[str]], refresh: bool) -> Any:
 
 
 if __package__:
-    from . import analytics, brief_scheduler, daily_brief, local_warehouse, market_intel, market_overview, perf_metrics, portfolio_opt, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
+    from . import analytics, brief_scheduler, daily_brief, kronos_forecast, local_warehouse, market_intel, market_overview, perf_metrics, portfolio_opt, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
     from .daily_picks import handle as handle_daily_picks
 else:
-    import analytics, brief_scheduler, daily_brief, local_warehouse, market_intel, market_overview, perf_metrics, portfolio_opt, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
+    import analytics, brief_scheduler, daily_brief, kronos_forecast, local_warehouse, market_intel, market_overview, perf_metrics, portfolio_opt, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
     from daily_picks import handle as handle_daily_picks
 
 
@@ -982,10 +982,134 @@ def _push_close_brief() -> dict[str, Any]:
     return {"feishu_ok": ok, "error": err, "title": brief["title"]}
 
 
+def _collect_holding_codes_with_sources() -> dict[str, str]:
+    """汇总本地持仓与 AI 模拟仓的全部有效持仓代码（shares > 0），标注来源。"""
+    source_sets: dict[str, set[str]] = {}
+    try:
+        real_data = handle_holdings({}, False)
+        for p in (real_data or {}).get("positions") or []:
+            code = str(p.get("thscode") or "").strip().upper()
+            try:
+                shares = float(p.get("shares") or 0)
+            except (TypeError, ValueError):
+                shares = 0.0
+            if code and shares > 0:
+                source_sets.setdefault(code, set()).add("本地")
+    except Exception:
+        pass
+    try:
+        sim_acc = load_sim_account(SIM_ACCOUNT_PATH)
+        for p in (sim_acc or {}).get("positions") or []:
+            code = str(p.get("thscode") or "").strip().upper()
+            try:
+                shares = float(p.get("shares") or 0)
+            except (TypeError, ValueError):
+                shares = 0.0
+            if code and shares > 0:
+                source_sets.setdefault(code, set()).add("模拟")
+    except Exception:
+        pass
+
+    out: dict[str, str] = {}
+    for code, tags in source_sets.items():
+        if "本地" in tags and "模拟" in tags:
+            out[code] = "本地+模拟"
+        elif "本地" in tags:
+            out[code] = "本地持仓"
+        else:
+            out[code] = "AI模拟仓"
+    return out
+
+
+def _run_scheduled_kronos_holdings() -> dict[str, Any]:
+    """定时任务：对本地持仓与 AI 模拟仓全部持仓运行 Kronos 预测并落盘快照（可选推送飞书）。"""
+    sources = _collect_holding_codes_with_sources()
+    codes = list(sources.keys())
+    if not codes:
+        return {"count": 0, "skipped": "无持仓"}
+
+    bars_by_code: dict[str, list[dict[str, Any]]] = {}
+    fetch_errors: dict[str, str] = {}
+
+    def _fetch_one(code: str) -> tuple[str, list[dict[str, Any]] | None, str | None]:
+        try:
+            res = handle_stock({"thscode": [code], "days": ["250"]}, refresh=False)
+            return code, ((res or {}).get("history") or []), None
+        except Exception as exc:
+            return code, None, str(exc)[:180]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for code, hist, err in pool.map(_fetch_one, codes):
+            if err or not hist:
+                fetch_errors[code] = err or "无历史日线"
+            else:
+                bars_by_code[code] = hist
+
+    batch_res = kronos_forecast.forecast_batch(
+        bars_by_code=bars_by_code,
+        pred_len=5,
+        model_key="Kronos-small",
+        samples=5,
+        refresh=True,
+    )
+    if fetch_errors:
+        merged_err = dict(fetch_errors)
+        merged_err.update(batch_res.get("errors") or {})
+        batch_res["errors"] = merged_err
+
+    snap = kronos_forecast.save_latest_snapshot(
+        batch_res,
+        sources=sources,
+        ran_at=now_sh_iso(),
+        merge=True,
+    )
+
+    market_res: dict[str, Any] | None = None
+    market_error: str | None = None
+    try:
+        market_res = handle_kronos_market(
+            {"days": ["5"], "model": ["Kronos-small"], "samples": ["5"]},
+            refresh=True,
+        )
+    except Exception as exc:
+        market_error = str(exc)[:180]
+
+    feishu_ok = None
+    feishu_err = None
+    try:
+        cfg = alerts.load_alert_config()
+        hook = str(cfg.get("feishu_webhook") or "").strip()
+        if hook:
+            # 飞书只推本次持仓集合的摘要，避免混入旧的非持仓标的
+            hold_snap = dict(snap)
+            hold_snap["items"] = {c: snap["items"][c] for c in codes if c in snap["items"]}
+            feishu_ok, feishu_err = alerts.send_feishu_text(
+                hook, kronos_forecast.format_feishu_summary(hold_snap, market_snapshot=market_res)
+            )
+    except Exception as exc:
+        feishu_ok = False
+        feishu_err = str(exc)[:160]
+
+    return {
+        "count": int(batch_res.get("count") or 0),
+        "engine": batch_res.get("engine"),
+        "device": batch_res.get("device"),
+        "elapsed_ms": batch_res.get("elapsed_ms"),
+        "ran_at": snap.get("ran_at"),
+        "market_stance": ((market_res or {}).get("market_summary") or {}).get("stance"),
+        "market_count": len([x for x in ((market_res or {}).get("indexes") or []) if x.get("forecast")]),
+        "market_error": market_error,
+        "feishu_ok": feishu_ok,
+        "feishu_error": feishu_err,
+        "errors": batch_res.get("errors") or {},
+    }
+
+
 _BRIEF_SCHEDULER = brief_scheduler.BriefScheduler(
     session_fn=current_session,
     on_auction=_push_auction_brief,
     on_close_brief=_push_close_brief,
+    on_kronos_holdings=_run_scheduled_kronos_holdings,
 )
 
 
@@ -997,6 +1121,163 @@ def handle_warehouse_status(_params, _refresh):
     return local_warehouse.get_warehouse_status()
 
 
+def handle_kronos_status(_params: dict[str, list[str]], _refresh: bool) -> Any:
+    return kronos_forecast.kronos_status()
+
+
+MARKET_KRONOS_INDEXES: list[tuple[str, str]] = [
+    ("000001.SH", "上证指数"),
+    ("399001.SZ", "深证成指"),
+    ("399006.SZ", "创业板指"),
+    ("000300.SH", "沪深300"),
+    ("000688.SH", "科创50"),
+    ("000852.SH", "中证1000"),
+]
+
+
+def handle_kronos_latest(_params: dict[str, list[str]], _refresh: bool) -> Any:
+    return kronos_forecast.load_latest_snapshot()
+
+
+def handle_kronos_market_latest(_params: dict[str, list[str]], _refresh: bool) -> Any:
+    return kronos_forecast.load_latest_market_snapshot()
+
+
+def handle_kronos_market(params: dict[str, list[str]], refresh: bool) -> Any:
+    pred_len = validate_int(params.get("days", [None])[0], default=5, min_val=3, max_val=20)
+    samples = validate_int(params.get("samples", [None])[0], default=5, min_val=1, max_val=10)
+    model_key = kronos_forecast.validate_model_key(params.get("model", [None])[0])
+
+    # 对齐到 5 分钟边界以复用 run_cli 缓存
+    end_ms = ((int(time.time()) // 300) + 1) * 300 * 1000
+    start_ms = end_ms - int((250 * 1.65 + 20) * 86400 * 1000)
+
+    bars_by_code: dict[str, list[dict[str, Any]]] = {}
+    fetch_errors: dict[str, str] = {}
+
+    def _fetch_idx(item: tuple[str, str]) -> tuple[str, list[dict[str, Any]] | None, str | None]:
+        code, _name = item
+        try:
+            data = run_cli(
+                [
+                    "index",
+                    "history",
+                    "--thscode",
+                    code,
+                    "--start-ms",
+                    str(start_ms),
+                    "--end-ms",
+                    str(end_ms),
+                ],
+                300,
+                False,
+            )
+            hist = (data or {}).get("item") or []
+            return code, (hist[-250:] if len(hist) > 250 else hist), None
+        except Exception as exc:
+            return code, None, str(exc)[:180]
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for code, hist, err in pool.map(_fetch_idx, MARKET_KRONOS_INDEXES):
+            if err or not hist:
+                fetch_errors[code] = err or "无历史日线"
+            else:
+                bars_by_code[code] = hist
+
+    batch_res = kronos_forecast.forecast_batch(
+        bars_by_code=bars_by_code,
+        pred_len=pred_len,
+        model_key=model_key,
+        samples=samples,
+        refresh=refresh,
+    )
+    items_map = batch_res.get("items") or {}
+    merged_err = dict(fetch_errors)
+    merged_err.update(batch_res.get("errors") or {})
+
+    indexes_out: list[dict[str, Any]] = []
+    rets: list[float] = []
+    bull = 0
+    flat = 0
+    bear = 0
+    for code, name in MARKET_KRONOS_INDEXES:
+        pred = items_map.get(code)
+        if pred:
+            sm = pred.get("summary") or {}
+            rets.append(float(sm.get("expected_return_pct") or 0.0))
+            direction = str(sm.get("direction") or "震荡")
+            if direction == "偏多":
+                bull += 1
+            elif direction == "偏空":
+                bear += 1
+            else:
+                flat += 1
+        indexes_out.append(
+            {
+                "code": code,
+                "name": name,
+                "forecast": pred,
+                "error": merged_err.get(code),
+            }
+        )
+
+    avg_ret = round(sum(rets) / len(rets), 2) if rets else 0.0
+    if bull >= 3 or (bull >= 2 and bear == 0 and avg_ret >= 0.8):
+        stance = "大盘整体偏多"
+        tone = "bull"
+        pos_suggestion = "可维持 6~8 成仓位，优先关注主线强势标的，回调守住支撑位持有。"
+    elif bear >= 3 or (bear >= 2 and bull == 0 and avg_ret <= -0.8):
+        stance = "大盘短期承压"
+        tone = "bear"
+        pos_suggestion = "建议将总仓位收缩至 3~5 成以下，严守防守位，少追高、多等企稳信号。"
+    else:
+        stance = "大盘震荡分化"
+        tone = "neutral"
+        pos_suggestion = "建议控制总仓位在 5~6 成左右，围绕结构性主线高抛低吸，忌重仓赌方向。"
+
+    result: dict[str, Any] = {
+        "engine": batch_res.get("engine"),
+        "model": batch_res.get("model"),
+        "device": batch_res.get("device"),
+        "pred_len": pred_len,
+        "samples": samples,
+        "elapsed_ms": batch_res.get("elapsed_ms"),
+        "errors": merged_err,
+        "market_summary": {
+            "stance": stance,
+            "tone": tone,
+            "avg_return_pct": avg_ret,
+            "bull_count": bull,
+            "flat_count": flat,
+            "bear_count": bear,
+            "position_suggestion": pos_suggestion,
+            "disclaimer": kronos_forecast.DISCLAIMER,
+        },
+        "indexes": indexes_out,
+    }
+    if any(idx.get("forecast") for idx in indexes_out):
+        saved = kronos_forecast.save_latest_market_snapshot(result, ran_at=now_sh_iso())
+        result["ran_at"] = saved.get("ran_at")
+    return result
+
+
+def handle_kronos_forecast(params: dict[str, list[str]], refresh: bool) -> Any:
+    code = validate_thscode(params.get("thscode", ["600519.SH"])[0])
+    pred_len = validate_int(params.get("days", [None])[0], default=5, min_val=3, max_val=20)
+    samples = validate_int(params.get("samples", [None])[0], default=5, min_val=1, max_val=10)
+    model_key = kronos_forecast.validate_model_key(params.get("model", [None])[0])
+    stock_res = handle_stock({"thscode": [code], "days": ["250"]}, refresh=False)
+    bars = (stock_res or {}).get("history") or []
+    return kronos_forecast.forecast_stock(
+        thscode=code,
+        bars=bars,
+        pred_len=pred_len,
+        model_key=model_key,
+        samples=samples,
+        refresh=refresh,
+    )
+
+
 API_ROUTES = {
     "/api/market-overview": handle_market_overview,
     "/api/market-radar": handle_market_radar,
@@ -1005,6 +1286,11 @@ API_ROUTES = {
     "/api/sim/performance": handle_sim_performance,
     "/api/scheduler/config": handle_scheduler_config,
     "/api/warehouse/status": handle_warehouse_status,
+    "/api/kronos/status": handle_kronos_status,
+    "/api/kronos/latest": handle_kronos_latest,
+    "/api/kronos/market": handle_kronos_market,
+    "/api/kronos/market/latest": handle_kronos_market_latest,
+    "/api/kronos/forecast": handle_kronos_forecast,
     "/api/intel/news": handle_intel_news,
     "/api/intel/signals": handle_intel_signals,
     "/api/intel/sectors": handle_intel_sectors,
@@ -1081,10 +1367,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if (path in ("/api/local-holdings", "/api/daily-brief", "/api/analytics/summary", "/api/scheduler/config", "/api/warehouse/status") or path.startswith("/api/review")) and not self._private_view():
+        if (path in ("/api/local-holdings", "/api/daily-brief", "/api/analytics/summary", "/api/scheduler/config", "/api/warehouse/status", "/api/kronos/latest") or path.startswith("/api/review")) and not self._private_view():
             self.send_json(403, {"ok": False, "error": "仅限本机私人看盘页"})
             return
-        if (path in ("/api/daily-picks", "/api/strong-picks", "/api/pick-score", "/api/pick-ai-analysis", "/api/market-radar") or path.startswith("/api/sim/") or path.startswith("/api/alerts/") or path.startswith("/api/intel/") or path == "/api/quotes/source") and self._is_cross_site_request():
+        if (path in ("/api/daily-picks", "/api/strong-picks", "/api/pick-score", "/api/pick-ai-analysis", "/api/market-radar") or path.startswith("/api/sim/") or path.startswith("/api/alerts/") or path.startswith("/api/intel/") or path.startswith("/api/kronos/") or path == "/api/quotes/source") and self._is_cross_site_request():
             self.send_json(403, {"ok": False, "error": "仅限本机看盘页"})
             return
         params = parse_qs(parsed.query)
@@ -1237,7 +1523,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         try:
             items = parse_position_risk_request(raw_body)
-            evaluated = evaluate_positions(items, int(time.time() * 1000))
+            try:
+                sess = current_session(datetime.now(SH_TZ))
+            except Exception:
+                sess = None
+            evaluated = evaluate_positions(
+                items, int(time.time() * 1000), session_state=sess
+            )
             self.send_json(
                 200,
                 {
@@ -1575,6 +1867,82 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             res = analytics.clear_usage()
             self.send_json(200, {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
+            return
+        if parsed.path == "/api/kronos/batch":
+            if not self._private_view():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
+                return
+            payload = self._parse_local_post_json(16384)
+            if payload is None:
+                return
+            if not isinstance(payload, dict):
+                self.send_json(400, {"ok": False, "data": None, "error": "请求体必须为 JSON 对象", "fetched_at": now_sh_iso()})
+                return
+            raw_codes = payload.get("codes")
+            if not isinstance(raw_codes, list) or not raw_codes:
+                self.send_json(400, {"ok": False, "data": None, "error": "codes 必须为非空数组", "fetched_at": now_sh_iso()})
+                return
+            codes: list[str] = []
+            seen: set[str] = set()
+            for item in raw_codes:
+                try:
+                    c = validate_thscode(str(item))
+                except ValueError:
+                    continue
+                if c not in seen:
+                    seen.add(c)
+                    codes.append(c)
+                if len(codes) >= kronos_forecast.MAX_BATCH_CODES:
+                    break
+            if not codes:
+                self.send_json(400, {"ok": False, "data": None, "error": "没有有效的股票代码", "fetched_at": now_sh_iso()})
+                return
+            try:
+                raw_days = payload.get("days")
+                raw_samples = payload.get("samples")
+                pred_len = validate_int(None if raw_days is None else str(raw_days), default=5, min_val=3, max_val=20)
+                samples = validate_int(None if raw_samples is None else str(raw_samples), default=5, min_val=1, max_val=10)
+                model_key = kronos_forecast.validate_model_key(payload.get("model"))
+            except ValueError as exc:
+                self.send_json(400, {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()})
+                return
+            refresh = bool(payload.get("refresh", False))
+            bars_by_code: dict[str, list[dict[str, Any]]] = {}
+            fetch_errors: dict[str, str] = {}
+
+            def _fetch_one(code: str) -> tuple[str, list[dict[str, Any]] | None, str | None]:
+                try:
+                    res = handle_stock({"thscode": [code], "days": ["250"]}, refresh=False)
+                    return code, ((res or {}).get("history") or []), None
+                except Exception as exc:
+                    return code, None, str(exc)[:180]
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for code, hist, err in pool.map(_fetch_one, codes):
+                    if err or not hist:
+                        fetch_errors[code] = err or "无历史日线"
+                    else:
+                        bars_by_code[code] = hist
+
+            try:
+                batch_res = kronos_forecast.forecast_batch(
+                    bars_by_code=bars_by_code,
+                    pred_len=pred_len,
+                    model_key=model_key,
+                    samples=samples,
+                    refresh=refresh,
+                )
+                if fetch_errors:
+                    merged_err = dict(fetch_errors)
+                    merged_err.update(batch_res.get("errors") or {})
+                    batch_res["errors"] = merged_err
+                if batch_res.get("items"):
+                    kronos_forecast.save_latest_snapshot(batch_res, ran_at=now_sh_iso(), merge=True)
+                self.send_json(200, {"ok": True, "data": batch_res, "error": None, "fetched_at": now_sh_iso()})
+            except ValueError as exc:
+                self.send_json(400, {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()})
+            except Exception as exc:
+                self.send_json(502, {"ok": False, "data": None, "error": f"Kronos 批量预测失败: {exc}", "fetched_at": now_sh_iso()})
             return
         if parsed.path == "/api/warehouse/sync":
             if not self._private_view():

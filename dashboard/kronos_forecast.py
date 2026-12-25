@@ -1,0 +1,829 @@
+"""Kronos 金融 K 线大模型调度与缓存模块（主进程零 torch 依赖）。
+
+- 就绪时通过子进程调用隔离环境 `dashboard/.kronos-env/bin/python` 运行 `kronos_worker.py`。
+- 环境不可用或推理异常时，自动回退纯 NumPy 统计基线（engine="fallback-numpy"），保证接口结构一致。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import subprocess
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+BASE_DIR = Path(__file__).resolve().parent
+KRONOS_REPO_DIR = BASE_DIR / ".kronos-repo"
+KRONOS_VENV_PYTHON = BASE_DIR / ".kronos-env" / "bin" / "python"
+KRONOS_WORKER_PATH = BASE_DIR / "kronos_worker.py"
+CACHE_DIR = BASE_DIR / ".sim-portfolio" / "kronos_cache"
+
+SH_TZ = timezone(timedelta(hours=8))
+
+MODEL_SPECS: dict[str, tuple[str, str, int]] = {
+    "Kronos-small": ("NeoQuasar/Kronos-small", "NeoQuasar/Kronos-Tokenizer-base", 512),
+    "Kronos-mini": ("NeoQuasar/Kronos-mini", "NeoQuasar/Kronos-Tokenizer-2k", 2048),
+    "Kronos-base": ("NeoQuasar/Kronos-base", "NeoQuasar/Kronos-Tokenizer-base", 512),
+}
+
+DEFAULT_MODEL = "Kronos-small"
+MIN_BARS = 20
+WORKER_TIMEOUT_SEC = 180
+DISCLAIMER = "仅基于历史量价序列的模型推演，不包含公告/突发消息/政策面，不构成投资建议。"
+
+_MEM_CACHE: dict[str, dict[str, Any]] = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def validate_model_key(model_key: str | None) -> str:
+    key = (model_key or DEFAULT_MODEL).strip()
+    if key not in MODEL_SPECS:
+        allowed = ", ".join(MODEL_SPECS.keys())
+        raise ValueError(f"不支持的模型: {key}（可选: {allowed}）")
+    return key
+
+
+def kronos_status() -> dict[str, Any]:
+    repo_ok = (KRONOS_REPO_DIR / "model" / "kronos.py").exists()
+    venv_ok = KRONOS_VENV_PYTHON.exists()
+    worker_ok = KRONOS_WORKER_PATH.exists()
+    ready = bool(repo_ok and venv_ok and worker_ok)
+    return {
+        "ready": ready,
+        "repo_ready": repo_ok,
+        "venv_ready": venv_ok,
+        "worker_ready": worker_ok,
+        "default_model": DEFAULT_MODEL,
+        "models": list(MODEL_SPECS.keys()),
+        "repo_dir": str(KRONOS_REPO_DIR),
+        "venv_python": str(KRONOS_VENV_PYTHON),
+    }
+
+
+def _bar_date_str(bar: dict[str, Any]) -> str:
+    raw_date = bar.get("date")
+    if isinstance(raw_date, str) and len(raw_date) >= 10:
+        return raw_date[:10]
+    ms = bar.get("date_ms")
+    if ms is None:
+        return ""
+    try:
+        dt = datetime.fromtimestamp(float(ms) / 1000.0, tz=SH_TZ)
+        return dt.strftime("%Y-%m-%d")
+    except (ValueError, TypeError, OSError):
+        return ""
+
+
+def normalize_bars(bars: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """将 dashboard K 线列表清洗成升序、无缺失值的标准 OHLCVA 序列。"""
+    by_date: dict[str, dict[str, Any]] = {}
+    for b in bars or []:
+        if not isinstance(b, dict):
+            continue
+        d_str = _bar_date_str(b)
+        if not d_str:
+            continue
+        try:
+            o = float(b.get("open_price", b.get("open")))
+            h = float(b.get("high_price", b.get("high")))
+            l = float(b.get("low_price", b.get("low")))
+            c = float(b.get("close_price", b.get("close")))
+        except (ValueError, TypeError):
+            continue
+        if not all(math.isfinite(x) and x > 0 for x in (o, h, l, c)):
+            continue
+        try:
+            v = float(b.get("volume") or 0.0)
+            if not math.isfinite(v) or v < 0:
+                v = 0.0
+        except (ValueError, TypeError):
+            v = 0.0
+        amt_raw = b.get("turnover", b.get("amount"))
+        try:
+            amt = float(amt_raw) if amt_raw is not None else v * (o + h + l + c) / 4.0
+            if not math.isfinite(amt) or amt < 0:
+                amt = v * (o + h + l + c) / 4.0
+        except (ValueError, TypeError):
+            amt = v * (o + h + l + c) / 4.0
+
+        by_date[d_str] = {
+            "date": d_str,
+            "open": o,
+            "high": max(h, o, c),
+            "low": min(l, o, c),
+            "close": c,
+            "volume": v,
+            "amount": amt,
+        }
+
+    return [by_date[k] for k in sorted(by_date.keys())]
+
+
+def next_trading_dates(last_date_str: str, count: int) -> list[str]:
+    """跳过周六/周日生成未来 count 个交易日 YYYY-MM-DD。"""
+    if count <= 0:
+        return []
+    dt = datetime.strptime(last_date_str[:10], "%Y-%m-%d").date()
+    out: list[str] = []
+    cur = dt
+    while len(out) < count:
+        cur = cur + timedelta(days=1)
+        if cur.weekday() < 5:
+            out.append(cur.strftime("%Y-%m-%d"))
+    return out
+
+
+def _build_summary(
+    last_close: float,
+    forecast: list[dict[str, Any]],
+    up_prob_pct: float,
+) -> dict[str, Any]:
+    pred_close = float(forecast[-1]["close"])
+    expected_ret = ((pred_close - last_close) / last_close) * 100.0 if last_close > 0 else 0.0
+    max_up = max(((float(p["upper"]) - last_close) / last_close) * 100.0 for p in forecast) if last_close > 0 else 0.0
+    max_dn = min(((float(p["lower"]) - last_close) / last_close) * 100.0 for p in forecast) if last_close > 0 else 0.0
+    if expected_ret >= 1.5 and up_prob_pct >= 55:
+        direction = "偏多"
+    elif expected_ret <= -1.5 and up_prob_pct <= 45:
+        direction = "偏空"
+    else:
+        direction = "震荡"
+    return {
+        "pred_close": round(pred_close, 4),
+        "expected_return_pct": round(expected_ret, 2),
+        "max_upside_pct": round(max_up, 2),
+        "max_downside_pct": round(max_dn, 2),
+        "up_prob_pct": round(float(up_prob_pct), 1),
+        "direction": direction,
+        "disclaimer": DISCLAIMER,
+    }
+
+
+def _build_action_plan(
+    last_close: float,
+    forecast: list[dict[str, Any]],
+    summary: dict[str, Any],
+) -> dict[str, Any]:
+    """根据 Kronos 预测路径与风控夹逼规则，生成可执行的防守位/止损位/止盈位与持仓建议。"""
+    lc = float(last_close) if last_close > 0 else 1.0
+    digits = 3 if lc < 20 else 2
+
+    raw_low = min(min(float(p.get("lower", p["close"])), float(p.get("low", p["close"]))) for p in forecast)
+    raw_high = max(max(float(p.get("upper", p["close"])), float(p.get("high", p["close"]))) for p in forecast)
+
+    def_lo, def_hi = lc * 0.94, lc * 0.985
+    defense_clamped = raw_low < def_lo or raw_low > def_hi
+    defense_price = round(min(max(raw_low, def_lo), def_hi), digits)
+
+    stop_lo = lc * 0.90
+    stop_hi = min(defense_price * 0.985, lc * 0.97)
+    stop_raw = min(raw_low, defense_price * 0.985)
+    stop_clamped = stop_raw < stop_lo or stop_raw > stop_hi
+    stop_loss_price = round(min(max(stop_raw, stop_lo), stop_hi), digits)
+    # 保证四舍五入后仍严格满足 stop_loss_price < defense_price < lc
+    step = 10 ** (-digits)
+    if stop_loss_price >= defense_price:
+        stop_loss_price = round(max(stop_lo, defense_price - step), digits)
+
+    tp_lo, tp_hi = lc * 1.03, lc * 1.18
+    tp_clamped = raw_high < tp_lo or raw_high > tp_hi
+    take_profit_price = round(min(max(raw_high, tp_lo), tp_hi), digits)
+    if take_profit_price <= lc:
+        take_profit_price = round(lc + step, digits)
+
+    defense_pct = round((defense_price - lc) / lc * 100.0, 2)
+    stop_loss_pct = round((stop_loss_price - lc) / lc * 100.0, 2)
+    take_profit_pct = round((take_profit_price - lc) / lc * 100.0, 2)
+    risk_per_share = max(1e-6, lc - stop_loss_price)
+    rr = round((take_profit_price - lc) / risk_per_share, 2)
+
+    direction = str(summary.get("direction") or "震荡")
+    exp_ret = float(summary.get("expected_return_pct") or 0.0)
+    up_prob = float(summary.get("up_prob_pct") if summary.get("up_prob_pct") is not None else 50.0)
+
+    if direction == "偏多" and up_prob >= 60.0 and rr >= 1.5:
+        action_label = "持有待涨 / 上移防守"
+        action_tone = "bull"
+        position_hint = "保持现有仓位，可把防守位上移至建议防守位；跌破防守位先减半，接近止盈位分批锁利。"
+    elif direction == "偏多":
+        action_label = "谨慎持有 / 逢高分批止盈"
+        action_tone = "bull"
+        position_hint = "顺势持有但留意上方压力，反弹至止盈位附近先落袋 1/3~1/2 仓位，守住防守位再看高。"
+    elif direction == "偏空" and (exp_ret <= -5.0 or up_prob <= 25.0):
+        action_label = "控制回撤 / 逢反抽减仓"
+        action_tone = "bear"
+        position_hint = "模型短期偏弱，建议优先逢反抽减仓 1/3~1/2，严守止损位，暂不盲目补仓。"
+    elif direction == "偏空":
+        action_label = "收缩防守 / 破位止损"
+        action_tone = "bear"
+        position_hint = "短期动能偏弱，暂不加仓，把防守位贴近现价；一旦跌破止损位按纪律果断退出。"
+    else:
+        action_label = "区间观望 / 严守防守"
+        action_tone = "neutral"
+        position_hint = "方向暂不明确，不建议追高；守住防守位继续观察，放量跌破防守位先减仓控险。"
+
+    clamped = bool(defense_clamped or stop_clamped or tp_clamped)
+    return {
+        "defense_price": defense_price,
+        "defense_pct": defense_pct,
+        "stop_loss_price": stop_loss_price,
+        "stop_loss_pct": stop_loss_pct,
+        "take_profit_price": take_profit_price,
+        "take_profit_pct": take_profit_pct,
+        "risk_reward_ratio": rr,
+        "action_label": action_label,
+        "action_tone": action_tone,
+        "position_hint": position_hint,
+        "clamped": clamped,
+    }
+
+
+def _ensure_plan(result: dict[str, Any]) -> dict[str, Any]:
+    """确保结果（含旧磁盘/内存缓存）都包含最新的 plan 字段。"""
+    if isinstance(result, dict) and not result.get("plan") and result.get("forecast"):
+        lc = float(result.get("last_close") or result["forecast"][0].get("open") or 1.0)
+        sm = result.get("summary") or _build_summary(lc, result["forecast"], 50.0)
+        result = dict(result)
+        result["plan"] = _build_action_plan(lc, result["forecast"], sm)
+    return result
+
+
+def _fallback_numpy_forecast(
+    clean_bars: list[dict[str, Any]],
+    future_dates: list[str],
+    samples: int,
+) -> tuple[list[dict[str, Any]], float, int]:
+    """纯 NumPy 漂移-波动率蒙特卡洛基线（环境未就绪或 worker 失败时无缝回退）。"""
+    t0 = time.monotonic()
+    closes = np.array([b["close"] for b in clean_bars], dtype=np.float64)
+    log_rets = np.diff(np.log(closes[-min(len(closes), 61) :]))
+    mu = float(np.clip(np.mean(log_rets), -0.015, 0.015))
+    sigma = float(np.clip(np.std(log_rets, ddof=1) if len(log_rets) > 1 else 0.02, 0.008, 0.06))
+    last_close = float(closes[-1])
+    pred_len = len(future_dates)
+
+    # 确定性种子，确保同日重复请求稳定
+    seed_val = int(hashlib.md5(f"{clean_bars[-1]['date']}:{last_close:.4f}".encode()).hexdigest()[:8], 16)
+    rng = np.random.default_rng(seed_val)
+    n_paths = max(64, samples * 32)
+    shocks = rng.normal(loc=mu, scale=sigma, size=(n_paths, pred_len))
+    cum_paths = last_close * np.exp(np.cumsum(shocks, axis=1))
+
+    mean_path = np.mean(cum_paths, axis=0)
+    p15_path = np.percentile(cum_paths, 15, axis=0)
+    p85_path = np.percentile(cum_paths, 85, axis=0)
+
+    forecast: list[dict[str, Any]] = []
+    prev_c = last_close
+    for i, d_str in enumerate(future_dates):
+        c = float(max(0.01, mean_path[i]))
+        o = prev_c
+        spread = float(max(0.005 * c, (p85_path[i] - p15_path[i]) * 0.35))
+        hi = max(o, c) + spread * 0.5
+        lo = max(0.01, min(o, c) - spread * 0.5)
+        upper = float(max(p85_path[i], c))
+        lower = float(max(0.01, min(p15_path[i], c)))
+        forecast.append(
+            {
+                "date": d_str,
+                "open": round(o, 4),
+                "high": round(hi, 4),
+                "low": round(lo, 4),
+                "close": round(c, 4),
+                "upper": round(upper, 4),
+                "lower": round(lower, 4),
+            }
+        )
+        prev_c = c
+
+    up_prob = float(np.mean(cum_paths[:, -1] > last_close) * 100.0)
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    return forecast, up_prob, elapsed_ms
+
+
+def _cache_key(thscode: str, last_date: str, pred_len: int, model_key: str, samples: int) -> str:
+    return f"{thscode.upper()}__{last_date}__{pred_len}__{model_key}__{samples}"
+
+
+def _read_disk_cache(key: str) -> dict[str, Any] | None:
+    path = CACHE_DIR / f"{key}.json"
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("forecast"):
+            return data
+    except (OSError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def _write_disk_cache(key: str, payload: dict[str, Any]) -> None:
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        path = CACHE_DIR / f"{key}.json"
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _invoke_worker(payload: dict[str, Any], timeout_sec: int = WORKER_TIMEOUT_SEC) -> dict[str, Any]:
+    env = os.environ.copy()
+    env.setdefault("TOKENIZERS_PARALLELISM", "false")
+    env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+    proc = subprocess.run(
+        [str(KRONOS_VENV_PYTHON), str(KRONOS_WORKER_PATH)],
+        input=json.dumps(payload, ensure_ascii=False),
+        text=True,
+        capture_output=True,
+        timeout=timeout_sec,
+        env=env,
+    )
+    stdout = (proc.stdout or "").strip()
+    if not stdout:
+        err = (proc.stderr or "").strip()[:300]
+        raise RuntimeError(f"Kronos worker 无输出 (rc={proc.returncode}): {err}")
+    last_line = stdout.splitlines()[-1]
+    res = json.loads(last_line)
+    if proc.returncode != 0 or not res.get("ok"):
+        raise RuntimeError(str(res.get("error") or proc.stderr or "worker 推理失败")[:300])
+    return res
+
+
+def forecast_stock(
+    thscode: str,
+    bars: list[dict[str, Any]],
+    pred_len: int = 5,
+    model_key: str = DEFAULT_MODEL,
+    samples: int = 5,
+    refresh: bool = False,
+    allow_fallback: bool = True,
+) -> dict[str, Any]:
+    """生成单只标的未来 pred_len 个交易日的 Kronos 预测结果。"""
+    model_key = validate_model_key(model_key)
+    pred_len = max(3, min(20, int(pred_len)))
+    samples = max(1, min(10, int(samples)))
+
+    clean_bars = normalize_bars(bars)
+    if len(clean_bars) < MIN_BARS:
+        raise ValueError(f"历史日线不足 {MIN_BARS} 根（当前 {len(clean_bars)} 根），无法预测")
+
+    last_date = clean_bars[-1]["date"]
+    last_close = float(clean_bars[-1]["close"])
+    key = _cache_key(thscode, last_date, pred_len, model_key, samples)
+
+    if not refresh:
+        with _CACHE_LOCK:
+            mem_hit = _MEM_CACHE.get(key)
+        if mem_hit is not None:
+            out = _ensure_plan(dict(mem_hit))
+            out["cached"] = True
+            return out
+        disk_hit = _read_disk_cache(key)
+        if disk_hit is not None:
+            disk_hit = _ensure_plan(disk_hit)
+            with _CACHE_LOCK:
+                _MEM_CACHE[key] = disk_hit
+            out = dict(disk_hit)
+            out["cached"] = True
+            return out
+
+    model_id, tokenizer_id, max_context = MODEL_SPECS[model_key]
+    feed_bars = clean_bars[-min(len(clean_bars), max_context) :]
+    future_dates = next_trading_dates(last_date, pred_len)
+
+    status = kronos_status()
+    engine = "kronos"
+    device = "cpu"
+    elapsed_ms = 0
+    up_prob_pct = 50.0
+    fallback_reason = None
+    forecast: list[dict[str, Any]] = []
+
+    if status["ready"]:
+        payload = {
+            "repo_dir": str(KRONOS_REPO_DIR),
+            "model_id": model_id,
+            "tokenizer_id": tokenizer_id,
+            "max_context": max_context,
+            "pred_len": pred_len,
+            "temperature": 1.0,
+            "top_p": 0.9,
+            "sample_count": samples,
+            "bars": feed_bars,
+            "future_dates": future_dates,
+        }
+        try:
+            res = _invoke_worker(payload)
+            device = str(res.get("device") or "cpu")
+            elapsed_ms = int(res.get("elapsed_ms") or 0)
+            raw_up_prob = res.get("up_prob_pct")
+            up_prob_pct = float(raw_up_prob) if raw_up_prob is not None else 50.0
+            forecast = list(res.get("forecast") or [])
+            if len(forecast) != pred_len:
+                raise RuntimeError("Kronos 返回长度异常")
+        except Exception as exc:
+            if not allow_fallback:
+                raise
+            engine = "fallback-numpy"
+            fallback_reason = str(exc)[:200]
+            forecast, up_prob_pct, elapsed_ms = _fallback_numpy_forecast(clean_bars, future_dates, samples)
+    else:
+        if not allow_fallback:
+            raise RuntimeError("Kronos 环境未就绪")
+        engine = "fallback-numpy"
+        fallback_reason = "Kronos 隔离环境未就绪"
+        forecast, up_prob_pct, elapsed_ms = _fallback_numpy_forecast(clean_bars, future_dates, samples)
+
+    summary = _build_summary(last_close, forecast, up_prob_pct)
+    result: dict[str, Any] = {
+        "thscode": thscode.upper(),
+        "engine": engine,
+        "model": model_key if engine == "kronos" else "numpy-mc-baseline",
+        "device": device,
+        "samples": samples,
+        "pred_len": pred_len,
+        "last_date": last_date,
+        "last_close": round(last_close, 4),
+        "elapsed_ms": elapsed_ms,
+        "cached": False,
+        "summary": summary,
+        "plan": _build_action_plan(last_close, forecast, summary),
+        "forecast": forecast,
+    }
+    if fallback_reason:
+        result["fallback_reason"] = fallback_reason
+
+    # 仅缓存真实 kronos 推理结果到磁盘，避免短暂网络问题把 fallback 永久缓存
+    if engine == "kronos":
+        with _CACHE_LOCK:
+            _MEM_CACHE[key] = result
+        _write_disk_cache(key, result)
+
+    return result
+
+
+MAX_BATCH_CODES = 20
+
+
+def forecast_batch(
+    bars_by_code: dict[str, list[dict[str, Any]]],
+    pred_len: int = 5,
+    model_key: str = DEFAULT_MODEL,
+    samples: int = 5,
+    refresh: bool = False,
+    allow_fallback: bool = True,
+) -> dict[str, Any]:
+    """批量生成多只标的的 Kronos 预测（复用缓存，未命中标的只启动一次 worker）。"""
+    t0 = time.monotonic()
+    model_key = validate_model_key(model_key)
+    pred_len = max(3, min(20, int(pred_len)))
+    samples = max(1, min(10, int(samples)))
+
+    # 去重并限制单次最多 MAX_BATCH_CODES 只
+    ordered_codes: list[str] = []
+    seen: set[str] = set()
+    for raw_code in bars_by_code.keys():
+        code = str(raw_code).strip().upper()
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        ordered_codes.append(code)
+        if len(ordered_codes) >= MAX_BATCH_CODES:
+            break
+
+    items_out: dict[str, dict[str, Any]] = {}
+    errors: dict[str, str] = {}
+    pending: list[dict[str, Any]] = []
+    pending_meta: dict[str, tuple[str, float, list[dict[str, Any]], list[str], str]] = {}
+
+    model_id, tokenizer_id, max_context = MODEL_SPECS[model_key]
+
+    for code in ordered_codes:
+        raw_bars = bars_by_code.get(code) or []
+        clean_bars = normalize_bars(raw_bars)
+        if len(clean_bars) < MIN_BARS:
+            errors[code] = f"历史日线不足 {MIN_BARS} 根（当前 {len(clean_bars)} 根）"
+            continue
+        last_date = clean_bars[-1]["date"]
+        last_close = float(clean_bars[-1]["close"])
+        key = _cache_key(code, last_date, pred_len, model_key, samples)
+
+        if not refresh:
+            with _CACHE_LOCK:
+                mem_hit = _MEM_CACHE.get(key)
+            if mem_hit is not None:
+                out = _ensure_plan(dict(mem_hit))
+                out["cached"] = True
+                items_out[code] = out
+                continue
+            disk_hit = _read_disk_cache(key)
+            if disk_hit is not None:
+                disk_hit = _ensure_plan(disk_hit)
+                with _CACHE_LOCK:
+                    _MEM_CACHE[key] = disk_hit
+                out = dict(disk_hit)
+                out["cached"] = True
+                items_out[code] = out
+                continue
+
+        feed_bars = clean_bars[-min(len(clean_bars), max_context) :]
+        future_dates = next_trading_dates(last_date, pred_len)
+        pending.append({"thscode": code, "bars": feed_bars, "future_dates": future_dates})
+        pending_meta[code] = (last_date, last_close, clean_bars, future_dates, key)
+
+    batch_engine = "kronos"
+    batch_device = "cpu"
+    worker_err: str | None = None
+
+    if pending:
+        status = kronos_status()
+        worker_results: dict[str, dict[str, Any]] = {}
+        worker_item_errors: dict[str, str] = {}
+
+        if status["ready"]:
+            payload = {
+                "repo_dir": str(KRONOS_REPO_DIR),
+                "model_id": model_id,
+                "tokenizer_id": tokenizer_id,
+                "max_context": max_context,
+                "pred_len": pred_len,
+                "temperature": 1.0,
+                "top_p": 0.9,
+                "sample_count": samples,
+                "items": pending,
+            }
+            timeout_sec = max(WORKER_TIMEOUT_SEC, 60 + 25 * len(pending))
+            try:
+                res = _invoke_worker(payload, timeout_sec=timeout_sec)
+                batch_device = str(res.get("device") or "cpu")
+                worker_results = dict(res.get("results") or {})
+                worker_item_errors = dict(res.get("errors") or {})
+            except Exception as exc:
+                if not allow_fallback:
+                    raise
+                worker_err = str(exc)[:200]
+                batch_engine = "fallback-numpy"
+        else:
+            if not allow_fallback:
+                raise RuntimeError("Kronos 环境未就绪")
+            worker_err = "Kronos 隔离环境未就绪"
+            batch_engine = "fallback-numpy"
+
+        for item in pending:
+            code = item["thscode"]
+            last_date, last_close, clean_bars, future_dates, key = pending_meta[code]
+            w_one = worker_results.get(code)
+            if w_one and isinstance(w_one.get("forecast"), list) and len(w_one["forecast"]) == pred_len:
+                raw_up_prob = w_one.get("up_prob_pct")
+                up_prob_pct = float(raw_up_prob) if raw_up_prob is not None else 50.0
+                fc = w_one["forecast"]
+                sm = _build_summary(last_close, fc, up_prob_pct)
+                res_obj: dict[str, Any] = {
+                    "thscode": code,
+                    "engine": "kronos",
+                    "model": model_key,
+                    "device": batch_device,
+                    "samples": samples,
+                    "pred_len": pred_len,
+                    "last_date": last_date,
+                    "last_close": round(last_close, 4),
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    "cached": False,
+                    "summary": sm,
+                    "plan": _build_action_plan(last_close, fc, sm),
+                    "forecast": fc,
+                }
+                with _CACHE_LOCK:
+                    _MEM_CACHE[key] = res_obj
+                _write_disk_cache(key, res_obj)
+                items_out[code] = res_obj
+            elif allow_fallback:
+                reason = worker_item_errors.get(code) or worker_err or "Kronos 推理未返回该标的"
+                fc, up_prob_pct, fb_ms = _fallback_numpy_forecast(clean_bars, future_dates, samples)
+                sm = _build_summary(last_close, fc, up_prob_pct)
+                items_out[code] = {
+                    "thscode": code,
+                    "engine": "fallback-numpy",
+                    "model": "numpy-mc-baseline",
+                    "device": "cpu",
+                    "samples": samples,
+                    "pred_len": pred_len,
+                    "last_date": last_date,
+                    "last_close": round(last_close, 4),
+                    "elapsed_ms": fb_ms,
+                    "cached": False,
+                    "fallback_reason": reason[:200],
+                    "summary": sm,
+                    "plan": _build_action_plan(last_close, fc, sm),
+                    "forecast": fc,
+                }
+                if not worker_results:
+                    batch_engine = "fallback-numpy"
+            else:
+                errors[code] = worker_item_errors.get(code) or worker_err or "Kronos 推理失败"
+    else:
+        # 全部命中缓存时，从命中结果推断展示引擎与设备
+        first_hit = next(iter(items_out.values()), None)
+        if first_hit:
+            batch_engine = str(first_hit.get("engine") or "kronos")
+            batch_device = str(first_hit.get("device") or "cpu")
+
+    # 若混有 kronos 与 fallback，标注实际引擎
+    engines = {str(v.get("engine")) for v in items_out.values()}
+    if "kronos" in engines:
+        first_k = next(v for v in items_out.values() if v.get("engine") == "kronos")
+        batch_engine = "kronos" if len(engines) == 1 else "mixed"
+        batch_device = str(first_k.get("device") or batch_device)
+    elif "fallback-numpy" in engines:
+        batch_engine = "fallback-numpy"
+
+    return {
+        "engine": batch_engine,
+        "model": model_key if batch_engine != "fallback-numpy" else "numpy-mc-baseline",
+        "device": batch_device,
+        "pred_len": pred_len,
+        "samples": samples,
+        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        "count": len(items_out),
+        "items": items_out,
+        "errors": errors,
+    }
+
+
+LATEST_SNAPSHOT_PATH = BASE_DIR / ".sim-portfolio" / "kronos_latest.json"
+
+
+def save_latest_snapshot(
+    batch_result: dict[str, Any],
+    sources: dict[str, str] | None = None,
+    ran_at: str | None = None,
+    *,
+    merge: bool = True,
+    path: Path | None = None,
+) -> dict[str, Any]:
+    """原子落盘最新一次 Kronos 批量预测快照（可选与现有快照合并）。"""
+    target = Path(path) if path is not None else LATEST_SNAPSHOT_PATH
+    now_str = ran_at or datetime.now(SH_TZ).isoformat(timespec="seconds")
+
+    merged_items: dict[str, Any] = {}
+    merged_sources: dict[str, str] = {}
+    merged_errors: dict[str, str] = {}
+    if merge and target.exists():
+        try:
+            old = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(old, dict):
+                if isinstance(old.get("items"), dict):
+                    merged_items.update(old["items"])
+                if isinstance(old.get("sources"), dict):
+                    merged_sources.update(old["sources"])
+                if isinstance(old.get("errors"), dict):
+                    merged_errors.update(old["errors"])
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    new_items = batch_result.get("items") if isinstance(batch_result.get("items"), dict) else {}
+    for code, item in new_items.items():
+        c = str(code).upper()
+        merged_items[c] = _ensure_plan(dict(item))
+        merged_errors.pop(c, None)
+
+    if isinstance(sources, dict):
+        for code, src in sources.items():
+            merged_sources[str(code).upper()] = str(src)
+
+    new_errors = batch_result.get("errors") if isinstance(batch_result.get("errors"), dict) else {}
+    for code, err in new_errors.items():
+        merged_errors[str(code).upper()] = str(err)
+
+    snapshot = {
+        "ran_at": now_str,
+        "engine": str(batch_result.get("engine") or "kronos"),
+        "model": str(batch_result.get("model") or DEFAULT_MODEL),
+        "device": str(batch_result.get("device") or "cpu"),
+        "pred_len": int(batch_result.get("pred_len") or 5),
+        "elapsed_ms": int(batch_result.get("elapsed_ms") or 0),
+        "count": len(merged_items),
+        "sources": merged_sources,
+        "items": merged_items,
+        "errors": merged_errors,
+    }
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(target)
+    except OSError:
+        pass
+    return snapshot
+
+
+def load_latest_snapshot(path: Path | None = None) -> dict[str, Any] | None:
+    """读取最新落盘的 Kronos 批量预测快照；不存在或损坏时返回 None。"""
+    target = Path(path) if path is not None else LATEST_SNAPSHOT_PATH
+    if not target.exists():
+        return None
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("items"), dict):
+        return None
+    items = {str(k).upper(): _ensure_plan(dict(v)) for k, v in data["items"].items() if isinstance(v, dict)}
+    out = dict(data)
+    out["items"] = items
+    out["count"] = len(items)
+    return out
+
+
+LATEST_MARKET_SNAPSHOT_PATH = BASE_DIR / ".sim-portfolio" / "kronos_market_latest.json"
+
+
+def save_latest_market_snapshot(
+    market_result: dict[str, Any],
+    ran_at: str | None = None,
+    *,
+    path: Path | None = None,
+) -> dict[str, Any]:
+    """原子落盘最新一次 Kronos 大盘指数预测快照。"""
+    target = Path(path) if path is not None else LATEST_MARKET_SNAPSHOT_PATH
+    now_str = ran_at or datetime.now(SH_TZ).isoformat(timespec="seconds")
+    snapshot = dict(market_result)
+    snapshot["ran_at"] = now_str
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(target)
+    except OSError:
+        pass
+    return snapshot
+
+
+def load_latest_market_snapshot(path: Path | None = None) -> dict[str, Any] | None:
+    """读取最新落盘的 Kronos 大盘指数预测快照；不存在或损坏时返回 None。"""
+    target = Path(path) if path is not None else LATEST_MARKET_SNAPSHOT_PATH
+    if not target.exists():
+        return None
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("indexes"), list):
+        return None
+    return data
+
+
+def format_feishu_summary(
+    snapshot: dict[str, Any],
+    market_snapshot: dict[str, Any] | None = None,
+) -> str:
+    """生成持仓（及可选大盘）Kronos 定时预演的简洁飞书摘要文本。"""
+    ran_at = str(snapshot.get("ran_at") or "")[:19].replace("T", " ")
+    engine = str(snapshot.get("engine") or "kronos")
+    model = str(snapshot.get("model") or DEFAULT_MODEL)
+    device = str(snapshot.get("device") or "cpu").upper()
+    sources = snapshot.get("sources") if isinstance(snapshot.get("sources"), dict) else {}
+    items = snapshot.get("items") if isinstance(snapshot.get("items"), dict) else {}
+
+    header = f"[Kronos 持仓预演] {ran_at} ({model}·{device if engine == 'kronos' else '基线'})"
+    lines = [header]
+    if isinstance(market_snapshot, dict):
+        ms = market_snapshot.get("market_summary") or {}
+        if ms:
+            avg_ret = float(ms.get("avg_return_pct") or 0.0)
+            stance = ms.get("stance") or "大盘震荡分化"
+            idx_cnt = len(market_snapshot.get("indexes") or [])
+            lines.append(
+                f"大盘({idx_cnt}指数): {stance} · 5日均值 {avg_ret:+.2f}% "
+                f"(偏多{ms.get('bull_count', 0)}/震荡{ms.get('flat_count', 0)}/偏空{ms.get('bear_count', 0)})"
+            )
+            pos_sug = str(ms.get("position_suggestion") or "").strip()
+            if pos_sug:
+                lines.append(f"仓位建议: {pos_sug}")
+    if not items:
+        lines.append("当前无有效持仓预测结果。")
+        return "\n".join(lines)
+
+    for code, item in sorted(items.items()):
+        sm = item.get("summary") or {}
+        pl = item.get("plan") or {}
+        src = sources.get(code)
+        src_tag = f"[{src}]" if src else ""
+        ret = float(sm.get("expected_return_pct") or 0.0)
+        direction = sm.get("direction") or "震荡"
+        action = pl.get("action_label") or "区间观望"
+        line = f"- {src_tag}{code} 5日{ret:+.2f}%({direction})｜{action}"
+        if pl:
+            line += f"｜防 {pl.get('defense_price')} / 损 {pl.get('stop_loss_price')} / 盈 {pl.get('take_profit_price')}"
+        lines.append(line)
+    lines.append(f"提示：{DISCLAIMER}")
+    return "\n".join(lines)

@@ -11,6 +11,7 @@ from typing import Any
 MAX_ITEMS = 100
 MAX_BODY_BYTES = 65536
 STALE_PAST_MS = 300_000
+OFF_MARKET_STALE_PAST_MS = 4 * 86_400_000
 STALE_FUTURE_MS = 60_000
 
 THSCODE_RE = re.compile(r"^[0-9A-Za-z._-]+$")
@@ -126,17 +127,29 @@ def parse_position_risk_request(raw_body: bytes) -> list[dict[str, Any]]:
     return items
 
 
-def evaluate_positions(items: Any, now_ms: int) -> list[dict[str, Any]]:
+def evaluate_positions(
+    items: Any,
+    now_ms: int,
+    *,
+    session_state: str | None = None,
+) -> list[dict[str, Any]]:
     """纯函数：按约定优先级评估持仓防守位状态。
 
     优先级：unset -> unknown -> stale -> above / touch / below。
     前三种状态 distance 和 amount 均为 None。
+    盘中（session_state is None 或 "open"）严格按 5 分钟判定过期；
+    休市时段（after / break / preopen / closed 等）放宽至最近 4 天收盘价。
     """
     if not isinstance(items, list):
         raise ValueError("items 必须是数组")
     if len(items) > MAX_ITEMS:
         raise ValueError(f"单次最多评估 {MAX_ITEMS} 条持仓")
     now_int = _validate_positive_int_ms(now_ms, "当前时间参数非法")
+    max_past_ms = (
+        STALE_PAST_MS
+        if (session_state is None or session_state == "open")
+        else OFF_MARKET_STALE_PAST_MS
+    )
 
     results: list[dict[str, Any]] = []
     for raw_item in items:
@@ -188,7 +201,7 @@ def evaluate_positions(items: Any, now_ms: int) -> list[dict[str, Any]]:
             continue
 
         age_ms = now_int - quote_ts
-        if age_ms > STALE_PAST_MS or -age_ms > STALE_FUTURE_MS:
+        if age_ms > max_past_ms or -age_ms > STALE_FUTURE_MS:
             results.append(
                 {"thscode": thscode, "status": "stale", "distance": None, "amount": None}
             )

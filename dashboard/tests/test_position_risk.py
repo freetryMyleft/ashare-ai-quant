@@ -215,6 +215,38 @@ class TestEvaluatePositionsPureFunction(unittest.TestCase):
             self.assertIsNone(row["distance"], f"标的 {row['thscode']} distance 应为 None")
             self.assertIsNone(row["amount"], f"标的 {row['thscode']} amount 应为 None")
 
+    def test_off_market_session_allows_recent_close(self) -> None:
+        """休市时段（after/closed/break/preopen）2小时前收盘价不应误判 stale；盘中仍严格判 stale。"""
+        items = [
+            {
+                "thscode": "518850.SH",
+                "shares": 600,
+                "last_price": 7.56,
+                "defense": 7.45,
+                "quote_ts": FRESH_NOW_MS - 2 * 3_600_000,
+            },
+            {
+                "thscode": "002685.SZ",
+                "shares": 400,
+                "last_price": 6.50,
+                "defense": 7.00,
+                "quote_ts": FRESH_NOW_MS - 2 * 3_600_000,
+            },
+        ]
+        # 盘中严格过期
+        res_open = _unwrap_eval_result(self.evaluate(items, FRESH_NOW_MS, session_state="open"))
+        self.assertEqual([r["status"] for r in res_open], ["stale", "stale"])
+
+        # 休市放宽至最近 4 天
+        for sess in ("after", "break", "preopen", "closed"):
+            res_off = _unwrap_eval_result(self.evaluate(items, FRESH_NOW_MS, session_state=sess))
+            self.assertEqual([r["status"] for r in res_off], ["above", "below"], f"session={sess}")
+
+        # 超过 4 天仍应判 stale
+        ancient = [dict(items[0], quote_ts=FRESH_NOW_MS - 5 * 86_400_000)]
+        res_old = _unwrap_eval_result(self.evaluate(ancient, FRESH_NOW_MS, session_state="after"))
+        self.assertEqual(res_old[0]["status"], "stale")
+
     def test_stale_and_future_time_boundaries(self) -> None:
         """验证 300 秒过期与 60 秒未来的精确毫秒边界。"""
         items = [
@@ -454,7 +486,8 @@ class TestDashboardHttpRiskContracts(unittest.TestCase):
             },
         ]
 
-        status, _raw, body = self._post_risk({"items": req_items})
+        with mock.patch.object(server, "current_session", return_value="open"):
+            status, _raw, body = self._post_risk({"items": req_items})
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
         self.assertIsNone(body["error"])

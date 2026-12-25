@@ -1,44 +1,104 @@
+<div align="center">
+
 # ashare-ai-quant
 
-A 股 AI 量化看盘与复盘台 | China A-Share AI Quant Dashboard (TradingView K-Line, Market Intel & Radar, Qlib Alpha158 Factors, HRP Portfolio Opt, QuantStats Perf, DuckDB/SQLite Warehouse & Sim Portfolio)
+**A 股 AI 量化看盘与复盘台 · 本地优先 · 零重型依赖 · 集成清华 Kronos K 线大模型**
+
+China A-Share AI Quant Dashboard powered by **Kronos K-Line Foundation Model**, **TradingView Lightweight Charts**, **Qlib Factors**, **HRP Portfolio Optimization**, **QuantStats**, **DuckDB/SQLite**, and **Local Sim Portfolio**
+
+<p>
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white" />
+  <img alt="Dependencies" src="https://img.shields.io/badge/Core_Deps-Stdlib_%2B_NumPy-0A9396" />
+  <img alt="Kronos" src="https://img.shields.io/badge/Kronos-MPS_%2F_CUDA_%2F_CPU-F59E0B" />
+  <img alt="Tests" src="https://img.shields.io/badge/Unit_Tests-334_Passing-22C55E" />
+  <img alt="Privacy" src="https://img.shields.io/badge/Mode-Local--First_%26_No_Broker-6366F1" />
+</p>
+
+<p>
+  <a href="#为什么选择-ashare-ai-quant">核心亮点</a> ·
+  <a href="#系统全景架构">架构图</a> ·
+  <a href="#核心能力">核心能力</a> ·
+  <a href="#界面预览">界面预览</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#启用-kronos-本地大模型可选">Kronos 启用</a>
+</p>
+
+</div>
+
+---
+
+## 为什么选择 ashare-ai-quant？
+
+市面上很多量化框架要么动辄数 GB 依赖装半天，要么只给代码没有看盘和复盘闭环，或者把你的持仓数据上传云端。本项目主打 **「装完就用、看盘-预演-风控-复盘闭环、持仓数据 100% 留本机」**：
+
+- **零重型框架 10 秒启动**：核心仅需 `Python 3 + 标准库 + NumPy`，无需强装 `pyqlib`、`backtrader`、`rqalpha`、`vnpy` 或 Node 构建链；可选引擎（`torch`/`Kronos`、`duckdb`、`skfolio`）缺失时全部自动优雅回退。
+- **清华 Kronos K 线大模型全站融入**：隔离 `uv` 虚拟环境 + 子进程推理，Apple Silicon MPS 下单股/6 大指数仅需 1.6~4.7 秒，优先读取本地权重并给出 **防守位 / 止损位 / 止盈位 / 盈亏比 / 白话操作建议**。
+- **真本地、零实盘风险**：不连接任何真实券商交易账户，所有持仓、模拟账本、本地埋点与数仓文件均落在 `.gitignore` 保护的本机目录中，服务端接口带跨站与私人视图校验。
+- **盘前-盘中-盘后自动闭环**：交易日 `09:26` 竞价异动、`15:05` 收盘日报、`15:10` 大盘 + 持仓 + 模拟仓 Kronos 预演，可选一键推送飞书。
+
+## 系统全景架构
+
+```mermaid
+flowchart LR
+    A["多行情源容灾<br/>新浪 / 腾讯 / 东财 / 同花顺"] --> B["核心服务 server.py<br/>缓存 · 跨站与隐私校验"]
+    B --> C1["Kronos K 线大模型<br/>MPS / CPU 隔离推理"]
+    B --> C2["Qlib 因子实验室<br/>RankIC · TopK-Dropout"]
+    B --> C3["HRP 风险平价配权<br/>skfolio / 纯 NumPy"]
+    B --> C4["QuantStats & 风控闸门<br/>T+1 · 涨跌停 · 休市防误报"]
+    B --> C5["本地 SQL 数仓<br/>DuckDB / SQLite WAL"]
+    C1 & C2 & C3 & C4 & C5 --> D["6 组单页工作台 index.html<br/>TradingView K 线 · 自动变色主题"]
+    B --> E["交易日定时调度器<br/>09:26 / 15:05 / 15:10 → 飞书"]
+```
 
 ## 核心能力
 
-- **精简 6 组工作台与三套主题皮肤**（[server.py](dashboard/server.py)、[index.html](dashboard/index.html)）：左侧导航收口为「持仓与模拟 / AI 选股 / 个股K线 / 市场情绪 / 投研工作台 / 复盘与数仓」6 组 + 顶部二级切页；支持东方漆金 / 曜石黑金 / 赛博朋克 HUD 三套主题、`⌘K` 全局搜索与快捷键、多行情源自动容灾（[fast_quotes.py](dashboard/fast_quotes.py)）。
-- **大盘热度全景、每日决策日报与市场情报中心**（[market_overview.py](dashboard/market_overview.py)、[daily_brief.py](dashboard/daily_brief.py)、[market_intel.py](dashboard/market_intel.py)）：顶部展示 6 大指数、两市成交额、7 档涨跌分布柱状图、涨跌停/炸板率与热门主线；支持一键生成每日决策简报并推送飞书；情报中心覆盖行业/概念排行与成分股穿透、7×24 快讯与热门专题、竞价抢筹/资金异动与严重异动红线监控。
-- **TradingView 交互 K 线与个股排雷**（[index.html](dashboard/index.html)、[market_intel.py](dashboard/market_intel.py)）：集成 TradingView Lightweight Charts v4.2.1（自动适配三套主题，离线回退 Canvas），叠加成本线/止损线/止盈线与模拟仓买卖点标记，同屏展示个股核心财务指标、盈利趋势与资讯公告时间线。
-- **分板块多维 AI 选股与 HRP 风险平价配权**（[pick_sectors.py](dashboard/pick_sectors.py)、[pick_strategy.py](dashboard/pick_strategy.py)、[ai_book_advisor.py](dashboard/ai_book_advisor.py)、[portfolio_opt.py](dashboard/portfolio_opt.py)）：支持按意图/主线共振/评分筛选，23 册投资经典 AI 复审给出入选逻辑与失效反例；内置 HRP（层次风险平价）组合配权引擎（优先调用 `skfolio`，未安装时自动回退内置纯 NumPy 实现）。
-- **AI 模拟仓、QuantStats 绩效与交易日定时调度**（[sim_portfolio.py](dashboard/sim_portfolio.py)、[trade_guard.py](dashboard/trade_guard.py)、[perf_metrics.py](dashboard/perf_metrics.py)、[brief_scheduler.py](dashboard/brief_scheduler.py)）：遵循 A 股 100 股一手、T+1、佣金印花税与涨跌停风控闸门；新增夏普/索提诺/卡玛比率、最大回撤与沪深 300 超额收益等量化绩效指标；支持交易日 `09:26` / `15:05` 自动推送盘前/盘后日报与防守位告警。
-- **四维复盘、Qlib 因子实验室、Vibe 投研与本地 SQL 数仓**（[qlib_factors.py](dashboard/qlib_factors.py)、[auto_review.py](dashboard/auto_review.py)、[vibe](dashboard/vibe/README.md)、[local_warehouse.py](dashboard/local_warehouse.py)、[analytics.py](dashboard/analytics.py)）：整合 Qlib 低乖离反转因子体检与 Vibe 投研工作台；新增本地数仓同步与只读 SQL 查询（优先 DuckDB，未安装时自动回退标准库 SQLite WAL）；提供纯本地隐私友好的功能热度埋点统计。
+| 模块 | 能力亮点 | 核心文件 |
+| --- | --- | --- |
+| **Kronos K 线大模型全站预演** | 覆盖 **个股 K 线**（叠加未来 5/10 日区间与止盈/防守/止损三线）、**6 大指数大盘预演**（上证/深证/创业板/沪深300/科创50/中证1000 + 总仓位建议）、**本地持仓 / AI 模拟仓 / 每日推荐股 / 自选股** 一键批量预演，支持一键套用防守位或止损止盈计划 | [kronos_forecast.py](dashboard/kronos_forecast.py)、[kronos_worker.py](dashboard/kronos_worker.py) |
+| **随大盘自动变色主题 & 6 组工作台** | 默认开启「随大盘自动」皮肤：**涨了东方漆金 / 跌了赛博朋克 / 震荡曜石黑金**（可随时手动锁定）；左侧收口为 6 组导航 + `⌘K` 全局命令面板；打开默认随机抽持仓看 K 线并支持「随机看持仓」一键切换 | [index.html](dashboard/index.html)、[server.py](dashboard/server.py)、[fast_quotes.py](dashboard/fast_quotes.py) |
+| **大盘热度全景、日报与情报中心** | 顶部 6 大指数、两市成交额、7 档涨跌分布柱状图、涨跌停/炸板率与热门主线；支持每日决策日报与飞书推送；情报中心含行业/概念排行穿透、7×24 快讯、竞价抢筹与严重异动红线 | [market_overview.py](dashboard/market_overview.py)、[daily_brief.py](dashboard/daily_brief.py)、[market_intel.py](dashboard/market_intel.py) |
+| **TradingView 交互 K 线与排雷** | 集成 TradingView Lightweight Charts v4.2.1（自适应三套主题，离线自动回退 Canvas），同屏叠加成本线/防守线/止损止盈线、模拟仓买卖点标记与 Kronos 预测带，下方直连核心财报与新闻时间线 | [index.html](dashboard/index.html)、[market_intel.py](dashboard/market_intel.py) |
+| **分板块 AI 选股与 HRP 配权** | 行业强弱 + 量价突破/缩量回踩 + 估值/热度打分 + 23 册投资经典 AI 复审；支持主线共振筛选；内置 HRP 层次风险平价配权（优先 `skfolio`，未装自动回退纯 NumPy） | [pick_sectors.py](dashboard/pick_sectors.py)、[pick_strategy.py](dashboard/pick_strategy.py)、[ai_book_advisor.py](dashboard/ai_book_advisor.py)、[portfolio_opt.py](dashboard/portfolio_opt.py) |
+| **模拟仓、智能风控与定时调度** | 100 股一手 / T+1 / 佣金印花税 / 涨跌停拦截；**盘中严格 5 分钟防过期，午休/收盘后/周末自动放宽至最近 4 天收盘价不再误报**；QuantStats 绩效与沪深300超额收益；交易日 `09:26` / `15:05` / `15:10` 自动任务与快照回填 | [sim_portfolio.py](dashboard/sim_portfolio.py)、[position_risk.py](dashboard/position_risk.py)、[perf_metrics.py](dashboard/perf_metrics.py)、[brief_scheduler.py](dashboard/brief_scheduler.py) |
+| **四维复盘、Qlib 因子与本地数仓** | 整合 Qlib 低乖离反转 RankIC 体检与 Vibe 投研工作台；本地数仓支持只读 SQL 秒查（优先 DuckDB，未装回退 SQLite WAL）；附带纯本地隐私友好功能热度埋点 | [qlib_factors.py](dashboard/qlib_factors.py)、[auto_review.py](dashboard/auto_review.py)、[vibe](dashboard/vibe/README.md)、[local_warehouse.py](dashboard/local_warehouse.py)、[analytics.py](dashboard/analytics.py) |
 
 ## 界面预览
 
-### 1. 每日推荐股（分板块多维观察 + 23 册书 AI 复审）
+### 1. 今日大盘 + Kronos 6 指数预演（随大盘下跌自动切换赛博朋克主题）
+![今日大盘与Kronos 6指数预演](docs/screenshots/05-market-kronos-cyberpunk.png)
+
+### 2. TradingView K 线叠加 Kronos AI 预测区间与止盈/防守/止损三线
+![TradingView K线叠加Kronos预测](docs/screenshots/06-kline-kronos-overlay.png)
+
+### 3. 市场情报中心（行业/概念板块排行与成分股穿透）
+![市场情报中心板块排行](docs/screenshots/07-market-intel-sectors.png)
+
+<details>
+<summary>查看更多页面预览（每日推荐股 / Qlib 因子实验室 / AI 自动复盘）</summary>
+
+#### 每日推荐股（分板块多维观察 + 23 册书 AI 复审）
 ![每日推荐股](docs/screenshots/01-daily-picks.png)
 
-### 2. 个股行情与 K 线看板
+#### 个股行情与 K 线看板（历史版本）
 ![个股与K线](docs/screenshots/02-stock-kline.png)
 
-### 3. Qlib 因子实验室（低乖离反转 RankIC 体检 + TopK-Dropout）
+#### Qlib 因子实验室（低乖离反转 RankIC 体检 + TopK-Dropout）
 ![Qlib因子实验室](docs/screenshots/03-qlib-factor-lab.png)
 
-### 4. AI 自动复盘（四维系统综合复盘分）
+#### AI 自动复盘（四维系统综合复盘分）
 ![AI自动复盘](docs/screenshots/04-ai-auto-review.png)
 
-## 架构与文档
+</details>
 
-- [五大开源量化系统综合集成蓝图（QUANT_INTEGRATION_CONTEXT.md）](dashboard/QUANT_INTEGRATION_CONTEXT.md)：记录以 QuantConnect / LEAN 五层架构整合 Qlib、RQAlpha、Backtrader、vn.py 思路的设计与 5 年实测基线。
-- [Vibe 投研工作台说明（dashboard/vibe/README.md）](dashboard/vibe/README.md)：记录 Vibe-Trading 因子库、研究团队模板及许可说明。
+## 快速开始
 
-## 技术栈
-
-- **Python 3 + 标准库 + NumPy**（核心无需安装重型框架；可选接入 `duckdb` / `skfolio`，缺失时自动回退标准库 SQLite WAL / 纯 NumPy HRP）
-- **原生 HTML / CSS / JavaScript + TradingView Lightweight Charts v4.2.1**（单页无构建打包，离线自动回退 Canvas）
-- **多行情源**：新浪 / 腾讯 / 东方财富 / 同花顺 `hithink-finance`
-
-## 快速启动
+### 1. 基础启动（零重型依赖，10 秒跑起）
 
 ```bash
+# 克隆仓库
+git clone https://github.com/freetryMyleft/ashare-ai-quant.git
+cd ashare-ai-quant
+
 # 启动本地看盘服务（默认监听 http://127.0.0.1:8787）
 python3 -B dashboard/server.py
 
@@ -46,13 +106,43 @@ python3 -B dashboard/server.py
 RISK_SAG_FAST=1 RISK_NEON_CLI=1 python3 -B dashboard/server.py
 ```
 
-## 运行测试
+### 2. 启用 Kronos 本地大模型（可选）
+
+不安装也可正常使用全部功能（预测接口会自动回退内置 NumPy 统计基线）。如需开启真实 Kronos 推理（支持 Apple Silicon MPS / CUDA / CPU）：
 
 ```bash
-# 当前共 318 项单元测试全部通过
+# 1) 稀疏拉取 Kronos model/ 源码（已加入 .gitignore）
+git clone --depth 1 --filter=blob:none --sparse https://github.com/shiyu-coder/Kronos.git dashboard/.kronos-repo
+git -C dashboard/.kronos-repo sparse-checkout set model
+
+# 2) 用 uv 创建独立 Python 3.12 虚拟环境，避免污染主服务
+uv venv --python 3.12 dashboard/.kronos-env
+uv pip install --python dashboard/.kronos-env/bin/python torch numpy pandas einops huggingface_hub safetensors tqdm
+
+# 3) 国内网络可预走 hf-mirror.com 下载权重（完成后永久优先读本地缓存）
+HF_ENDPOINT=https://hf-mirror.com dashboard/.kronos-env/bin/python -c \
+  "from huggingface_hub import snapshot_download; [snapshot_download(r, allow_patterns=['*.json','*.safetensors']) for r in ['NeoQuasar/Kronos-small','NeoQuasar/Kronos-Tokenizer-base']]"
+```
+
+### 3. 运行单元测试
+
+```bash
+# 当前共 334 项单元测试全部通过
 python3 -m unittest discover -s dashboard/tests -q
 ```
 
+## 架构文档与致谢
+
+- [五大开源量化系统综合集成蓝图（QUANT_INTEGRATION_CONTEXT.md）](dashboard/QUANT_INTEGRATION_CONTEXT.md)：以 QuantConnect / LEAN 五层架构整合 Qlib、RQAlpha、Backtrader、vn.py 思路的设计与 5 年实测基线。
+- [Vibe 投研工作台说明（dashboard/vibe/README.md）](dashboard/vibe/README.md)：Vibe-Trading 因子库、研究团队模板及许可说明。
+- 感谢开源项目 [Kronos](https://github.com/shiyu-coder/Kronos)（MIT）、[TradingView Lightweight Charts](https://github.com/tradingview/lightweight-charts)、[Qlib](https://github.com/microsoft/qlib)、[QuantStats](https://github.com/ranaroussi/quantstats)、[skfolio](https://github.com/skfolio/skfolio)、[DuckDB](https://github.com/duckdb/duckdb)。
+
+## 技术栈
+
+- **后端**：Python 3 + 标准库 + NumPy（可选：`torch`+Kronos、`duckdb`、`skfolio`；缺失自动回退）
+- **前端**：原生单页 HTML / CSS / JavaScript + TradingView Lightweight Charts v4.2.1（无构建打包，离线回退 Canvas）
+- **数据源**：新浪 / 腾讯 / 东方财富 / 同花顺 `hithink-finance`
+
 ## 免责声明
 
-本项目仅用于量化研究、策略回测与模拟演练，不构成任何实际投资或买卖建议，不连接真实券商交易账户。
+本项目仅用于量化研究、策略回测与模拟演练，不构成任何实际投资或买卖建议，不连接真实券商交易账户。Kronos 预测仅基于历史量价序列，不包含公告、突发消息与政策面变化。

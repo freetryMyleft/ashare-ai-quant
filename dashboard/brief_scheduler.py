@@ -28,12 +28,21 @@ DEFAULT_CONFIG_PATH = (
 )
 DEFAULT_POLL_INTERVAL = 20.0
 DEFAULT_MISFIRE_GRACE_MINUTES = 5
-JOB_NAMES: tuple[str, ...] = ("auction", "close_brief")
+JOB_NAMES: tuple[str, ...] = ("auction", "close_brief", "kronos_holdings")
 TRADING_SESSION_STATES = frozenset({"preopen", "open", "break", "after"})
 
 _HHMM_RE = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
-_BOOL_KEYS: tuple[str, ...] = ("enabled", "auction_enabled", "close_brief_enabled")
-_TIME_KEYS: tuple[str, ...] = ("auction_time", "close_brief_time")
+_BOOL_KEYS: tuple[str, ...] = (
+    "enabled",
+    "auction_enabled",
+    "close_brief_enabled",
+    "kronos_holdings_enabled",
+)
+_TIME_KEYS: tuple[str, ...] = (
+    "auction_time",
+    "close_brief_time",
+    "kronos_holdings_time",
+)
 _CONFIG_LOCK = threading.Lock()
 _MAX_ERROR_LEN = 300
 _DEDUP_KEEP_DAYS = 7
@@ -44,6 +53,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auction_time": "09:26",
     "close_brief_enabled": True,
     "close_brief_time": "15:05",
+    "kronos_holdings_enabled": True,
+    "kronos_holdings_time": "15:10",
 }
 
 
@@ -141,6 +152,7 @@ class BriefScheduler:
         session_fn: Callable[[datetime], str] | None = None,
         on_auction: Callable[[], Any] | None = None,
         on_close_brief: Callable[[], Any] | None = None,
+        on_kronos_holdings: Callable[[], Any] | None = None,
         *,
         poll_interval: float = DEFAULT_POLL_INTERVAL,
         misfire_grace_minutes: int = DEFAULT_MISFIRE_GRACE_MINUTES,
@@ -159,6 +171,7 @@ class BriefScheduler:
         self._callbacks: dict[str, Callable[[], Any] | None] = {
             "auction": on_auction,
             "close_brief": on_close_brief,
+            "kronos_holdings": on_kronos_holdings,
         }
         self._poll_interval = float(poll_interval)
         self._misfire_grace_minutes = misfire_grace_minutes
