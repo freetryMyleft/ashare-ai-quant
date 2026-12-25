@@ -52,12 +52,24 @@ export interface ChatRequest {
   risk_plans?: Record<string, RiskPlanEntry | number>;
 }
 
+export type TraceStepStatus = "running" | "done" | "error";
+
+export interface TraceStep {
+  id: string;
+  label: string;
+  status: TraceStepStatus;
+  detail: string;
+  elapsed_ms: number;
+}
+
 export interface ChatResponse {
   reply: string;
   mode: "llm" | "fallback";
   model: string;
   elapsed_ms: number;
   fallback_reason?: string;
+  reasoning?: string;
+  trace?: TraceStep[];
   stats_snapshot?: Record<string, unknown>;
 }
 

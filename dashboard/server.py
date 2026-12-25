@@ -1187,7 +1187,20 @@ def handle_llm_config(_params, _refresh):
     return llm_assistant.get_public_config()
 
 
-def _collect_site_stats_for_chat(payload: dict[str, Any]) -> dict[str, Any]:
+def _collect_site_stats_for_chat(
+    payload: dict[str, Any],
+    *,
+    on_step: Any = None,
+    trace_out: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    local_trace = trace_out if trace_out is not None else []
+
+    def emit(step_id: str, label: str, status: str, detail: str = "", elapsed_ms: int = 0) -> None:
+        llm_assistant._upsert_step(local_trace, on_step, step_id, label, status, detail, elapsed_ms)
+
+    # 1. 本地持仓与实时行情
+    t1 = time.monotonic()
+    emit("stats_holdings", "采集本地持仓与实时行情", "running", "正在拉取持仓快照…")
     client_positions = payload.get("client_positions")
     if isinstance(client_positions, list) and client_positions:
         positions = client_positions
@@ -1209,7 +1222,17 @@ def _collect_site_stats_for_chat(payload: dict[str, Any]) -> dict[str, Any]:
             quote_map = _fetch_fast_quotes(quote_codes, ttl=5.0, refresh=False) or {}
         except Exception:
             quote_map = {}
+    emit(
+        "stats_holdings",
+        "采集本地持仓与实时行情",
+        "done",
+        f"持仓 {len(positions)} 只 · 行情 {len(quote_map)} 条 · 自选 {len(watchlist)} 只",
+        int((time.monotonic() - t1) * 1000),
+    )
 
+    # 2. AI 模拟仓与 QuantStats 绩效
+    t2 = time.monotonic()
+    emit("stats_sim", "采集 AI 模拟仓与 QuantStats 绩效", "running", "计算净值与风险指标…")
     sim_view = None
     sim_perf = None
     try:
@@ -1217,7 +1240,18 @@ def _collect_site_stats_for_chat(payload: dict[str, Any]) -> dict[str, Any]:
         sim_perf = perf_metrics.build_sim_performance(sim_view, cli=run_cli)
     except Exception:
         pass
+    sim_pos_n = len((sim_view or {}).get("positions") or [])
+    emit(
+        "stats_sim",
+        "采集 AI 模拟仓与 QuantStats 绩效",
+        "done",
+        f"模拟持仓 {sim_pos_n} 只 · 绩效样本 {(sim_perf or {}).get('points_count', 0)} 点",
+        int((time.monotonic() - t2) * 1000),
+    )
 
+    # 3. 大盘、热股明暗资金流、Kronos 与本地数仓
+    t3 = time.monotonic()
+    emit("stats_market", "采集大盘、热股资金流与 Kronos/数仓", "running", "汇总市场情绪与预测…")
     mkt_ov = None
     try:
         mkt_ov = handle_market_overview({}, False)
@@ -1230,6 +1264,15 @@ def _collect_site_stats_for_chat(payload: dict[str, Any]) -> dict[str, Any]:
     except Exception:
         pass
 
+    sectors_data: dict[str, Any] = {}
+    for sec_tag in ("industry", "cn_concept"):
+        try:
+            sec_resp = handle_intel_sectors({"tag": [sec_tag]}, False)
+            if isinstance(sec_resp, dict):
+                sectors_data[sec_tag] = sec_resp.get("gainers") or []
+        except Exception:
+            pass
+
     km = kronos_forecast.load_latest_market_snapshot()
     kh = kronos_forecast.load_latest_snapshot()
     wh = None
@@ -1237,6 +1280,17 @@ def _collect_site_stats_for_chat(payload: dict[str, Any]) -> dict[str, Any]:
         wh = local_warehouse.get_warehouse_status()
     except Exception:
         pass
+    hot_n = len((hot_data or {}).get("item") or [])
+    ind_n = len(sectors_data.get("industry") or [])
+    con_n = len(sectors_data.get("cn_concept") or [])
+    wh_tables_n = len((wh or {}).get("tables") or {})
+    emit(
+        "stats_market",
+        "采集大盘、热股资金流与 Kronos/数仓",
+        "done",
+        f"热股 {hot_n} 只 · 行业 {ind_n}/概念 {con_n} 板块 · Kronos {'已就绪' if km else '未生成'} · 数仓 {wh_tables_n} 表",
+        int((time.monotonic() - t3) * 1000),
+    )
 
     current_stock = None
     if cur_code:
@@ -1261,7 +1315,152 @@ def _collect_site_stats_for_chat(payload: dict[str, Any]) -> dict[str, Any]:
         kronos_holdings=kh,
         warehouse_status=wh,
         current_stock=current_stock,
+        sectors_data=sectors_data or None,
     )
+
+
+def _build_llm_harness_tools() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """构建轻量本地只读 Agent Harness 工具箱（仅允许查询，禁止写操作与交易）。"""
+
+    def tool_query_warehouse_sql(args: dict[str, Any]) -> dict[str, Any]:
+        sql = str(args.get("sql") or "").strip()
+        if not sql:
+            return {"ok": False, "error": "sql 参数不能为空"}
+        return local_warehouse.run_readonly_query(sql, limit=30)
+
+    def tool_get_stock_detail(args: dict[str, Any]) -> dict[str, Any]:
+        raw = str(args.get("thscode") or args.get("code") or "").strip()
+        code = llm_assistant.normalize_a_share_code(raw)
+        if not code:
+            return {"ok": False, "error": f"无效股票代码: {raw}"}
+        data = handle_stock({"thscode": [code]}, False) or {}
+        quote = data.get("quote") or {}
+        history = list(data.get("history") or [])[-5:]
+        bars = [
+            {
+                "date": r.get("date") or r.get("date_ms"),
+                "close": r.get("close_price") if r.get("close_price") is not None else r.get("close"),
+                "pct": r.get("price_change_ratio_pct"),
+                "vol": r.get("volume"),
+            }
+            for r in history
+            if isinstance(r, dict)
+        ]
+        return {
+            "thscode": code,
+            "name": quote.get("name") or data.get("name") or code,
+            "last_price": quote.get("last_price"),
+            "pct_change": quote.get("price_change_ratio_pct"),
+            "recent_5_bars": bars,
+        }
+
+    def tool_get_hot_stocks(args: dict[str, Any]) -> dict[str, Any]:
+        raw_limit = args.get("limit", 10)
+        try:
+            limit = max(1, min(20, int(raw_limit)))
+        except (TypeError, ValueError):
+            limit = 10
+        data = handle_hot({"limit": [str(limit)]}, False) or {}
+        items = list(data.get("item") or [])[:limit]
+        return {
+            "flow_summary": data.get("flow_summary") or {},
+            "items": [
+                {
+                    "rank": x.get("rank"),
+                    "thscode": x.get("thscode"),
+                    "name": x.get("name"),
+                    "heat": x.get("heat"),
+                    "pct_change": x.get("pct_change"),
+                    "main_net": x.get("main_net"),
+                    "dark_net": x.get("dark_net"),
+                    "flow_signal": x.get("flow_signal"),
+                }
+                for x in items
+                if isinstance(x, dict)
+            ],
+        }
+
+    def tool_get_hot_sectors(args: dict[str, Any]) -> dict[str, Any]:
+        raw_tag = str(args.get("tag") or "industry").strip().lower()
+        tag = "cn_concept" if raw_tag in ("cn_concept", "concept", "概念") else "industry"
+        data = handle_intel_sectors({"tag": [tag]}, False) or {}
+        gainers = list(data.get("gainers") or [])[:12]
+        losers = list(data.get("losers") or [])[:6]
+        return {
+            "tag": tag,
+            "total": data.get("total"),
+            "gainers": gainers,
+            "losers": losers,
+            "fetched_at": data.get("fetched_at"),
+        }
+
+    tools = {
+        "query_warehouse_sql": tool_query_warehouse_sql,
+        "get_stock_detail": tool_get_stock_detail,
+        "get_hot_stocks": tool_get_hot_stocks,
+        "get_hot_sectors": tool_get_hot_sectors,
+    }
+    schemas = [
+        {
+            "type": "function",
+            "function": {
+                "name": "query_warehouse_sql",
+                "description": "对本地行情/模拟交易 SQLite 数仓执行只读 SELECT/WITH 查询（最多返回 30 行），适合查询成交明细、历史快照与统计。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "sql": {"type": "string", "description": "单条只读 SQL SELECT/WITH 语句"},
+                    },
+                    "required": ["sql"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_stock_detail",
+                "description": "查询指定 A 股或场内 ETF 的最新行情与最近 5 个交易日收盘摘要。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "thscode": {"type": "string", "description": "6 位代码或带后缀如 600519.SH / 002685.SZ"},
+                    },
+                    "required": ["thscode"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_hot_stocks",
+                "description": "获取实时热股榜 Top N 的热度、涨跌幅、明盘主力与暗盘（中单代理）资金流。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {"type": "integer", "description": "返回数量 1~20，默认 10"},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_hot_sectors",
+                "description": "获取当日热门行业或概念板块领涨前 12 名与领跌前 6 名（含涨跌幅与成交额亿元）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "tag": {
+                            "type": "string",
+                            "enum": ["industry", "cn_concept"],
+                            "description": "industry=行业板块，cn_concept=概念板块",
+                        },
+                    },
+                },
+            },
+        },
+    ]
+    return tools, schemas
 
 
 def handle_kronos_status(_params: dict[str, list[str]], _refresh: bool) -> Any:
@@ -2083,9 +2282,79 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_json(400, {"ok": False, "data": None, "error": "请求体必须为 JSON 对象", "fetched_at": now_sh_iso()})
                 return
             messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
-            stats_ctx = _collect_site_stats_for_chat(payload)
-            res = llm_assistant.chat_with_stats(messages, stats_ctx)
+            initial_trace: list[dict[str, Any]] = []
+            try:
+                stats_ctx = _collect_site_stats_for_chat(payload, trace_out=initial_trace)
+            except TypeError:
+                stats_ctx = _collect_site_stats_for_chat(payload)
+            tools, tool_schemas = _build_llm_harness_tools()
+            try:
+                res = llm_assistant.chat_with_stats(
+                    messages,
+                    stats_ctx,
+                    tools=tools,
+                    tool_schemas=tool_schemas,
+                    initial_trace=initial_trace,
+                )
+            except TypeError:
+                res = llm_assistant.chat_with_stats(messages, stats_ctx)
             self.send_json(200, {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
+            return
+        if parsed.path == "/api/llm/chat/stream":
+            if not self._private_view():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
+                return
+            payload = self._parse_local_post_json(131072)
+            if payload is None:
+                return
+            if not isinstance(payload, dict):
+                self.send_json(400, {"ok": False, "data": None, "error": "请求体必须为 JSON 对象", "fetched_at": now_sh_iso()})
+                return
+            messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.close_connection = True
+
+            stream_open = True
+
+            def send_sse(event: str, data: dict[str, Any]) -> None:
+                nonlocal stream_open
+                if not stream_open:
+                    return
+                frame = f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n".encode("utf-8")
+                try:
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    stream_open = False
+
+            initial_trace: list[dict[str, Any]] = []
+            try:
+                try:
+                    stats_ctx = _collect_site_stats_for_chat(
+                        payload,
+                        on_step=lambda step: send_sse("step", step),
+                        trace_out=initial_trace,
+                    )
+                except TypeError:
+                    stats_ctx = _collect_site_stats_for_chat(payload)
+                tools, tool_schemas = _build_llm_harness_tools()
+                res = llm_assistant.chat_with_stats(
+                    messages,
+                    stats_ctx,
+                    on_step=lambda step: send_sse("step", step),
+                    tools=tools,
+                    tool_schemas=tool_schemas,
+                    initial_trace=initial_trace,
+                    should_abort=lambda: not stream_open,
+                )
+                send_sse("done", {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
+            except Exception as exc:
+                send_sse("error", {"ok": False, "data": None, "error": str(exc)[:240], "fetched_at": now_sh_iso()})
             return
         if parsed.path == "/api/llm/parse-screenshot":
             if not self._private_view():

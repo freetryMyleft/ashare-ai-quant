@@ -833,5 +833,292 @@ class TestDistStaticServing(unittest.TestCase):
                         self.assertEqual(st, 403)
 
 
+class TestHarnessAndStream(unittest.TestCase):
+    httpd: ThreadingHTTPServer
+    server_thread: threading.Thread
+    port: int
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.DashboardHandler)
+        cls.port = cls.httpd.server_address[1]
+        cls.server_thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.server_thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.server_thread.join(timeout=5)
+
+    def test_reasoning_extraction_and_readonly_tool_loop(self) -> None:
+        stats_ctx = _sample_stats_ctx()
+        cfg = {"base_url": "http://172.18.8.12:51120/v1", "model": "Qwen4-35B-A3B", "api_key": "sk-k"}
+        emitted: list[dict[str, Any]] = []
+        calls = {"n": 0}
+        tool_called: list[dict[str, Any]] = []
+
+        def fake_tool(args: dict[str, Any]) -> dict[str, Any]:
+            tool_called.append(args)
+            return {"ok": True, "rows": [{"code": "600519.SH", "pnl": 5000}]}
+
+        schemas = [
+            {
+                "type": "function",
+                "function": {"name": "query_warehouse_sql", "description": "readonly sql", "parameters": {"type": "object"}},
+            }
+        ]
+
+        def transport(method: str, url: str, headers: dict[str, str], body: Any, timeout: float) -> tuple[int, str]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                self.assertIn("tools", body)
+                return 200, json.dumps(
+                    {
+                        "model": "Qwen4-35B-A3B",
+                        "choices": [
+                            {
+                                "message": {
+                                    "reasoning_content": "先查数仓核对明细",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "tc_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "query_warehouse_sql",
+                                                "arguments": json.dumps({"sql": "SELECT 1"}),
+                                            },
+                                        }
+                                    ],
+                                }
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+            # 第二轮应收到 role=tool 的结果
+            self.assertTrue(any(m.get("role") == "tool" for m in body["messages"]))
+            return 200, json.dumps(
+                {
+                    "model": "Qwen4-35B-A3B",
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "<think>结合工具结果输出最终结论</think>\n\n已完成核对，浮盈 5,000 元。"
+                            }
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+
+        res = llm_assistant.chat_with_stats(
+            [{"role": "user", "content": "查下数仓明细"}],
+            stats_ctx,
+            cfg,
+            transport=transport,
+            on_step=emitted.append,
+            tools={"query_warehouse_sql": fake_tool},
+            tool_schemas=schemas,
+        )
+        self.assertEqual(res["mode"], "llm")
+        self.assertEqual(len(tool_called), 1)
+        self.assertEqual(tool_called[0]["sql"], "SELECT 1")
+        self.assertIn("先查数仓核对明细", res["reasoning"])
+        self.assertIn("结合工具结果输出最终结论", res["reasoning"])
+        self.assertNotIn("<think>", res["reasoning"])
+        self.assertNotIn("</think>", res["reasoning"])
+        self.assertNotIn("<think>", res["reply"])
+        self.assertTrue(any(s["id"].startswith("tool_r1_") and s["status"] == "done" for s in res["trace"]))
+        self.assertTrue(len(emitted) >= 3)
+
+    def test_respects_user_timeout_sec_and_strips_think_tags(self) -> None:
+        stats_ctx = _sample_stats_ctx()
+        cfg = {
+            "base_url": "http://172.18.8.12:51120/v1",
+            "model": "Qwen4-35B-A3B",
+            "api_key": "sk-k",
+            "timeout_sec": 30,
+        }
+        seen_timeouts: list[float] = []
+
+        def transport(method: str, url: str, headers: dict[str, str], body: Any, timeout: float) -> tuple[int, str]:
+            seen_timeouts.append(timeout)
+            return 200, json.dumps(
+                {
+                    "model": "Qwen4-35B-A3B",
+                    "choices": [{"message": {"content": "<think>纯文本思路</think>正文结论"}}],
+                },
+                ensure_ascii=False,
+            )
+
+        res = llm_assistant.chat_with_stats(
+            [{"role": "user", "content": "测试超时和思考标签"}],
+            stats_ctx,
+            cfg,
+            transport=transport,
+        )
+        self.assertEqual(seen_timeouts, [30.0])
+        self.assertEqual(res["mode"], "llm")
+        self.assertEqual(res["reasoning"], "纯文本思路")
+        self.assertNotIn("<think>", res["reasoning"])
+        self.assertNotIn("</think>", res["reasoning"])
+        self.assertEqual(res["reply"], "正文结论")
+
+    def test_should_abort_stops_model_and_tool_calls(self) -> None:
+        stats_ctx = _sample_stats_ctx()
+        cfg = {"base_url": "http://172.18.8.12:51120/v1", "model": "Qwen4-35B-A3B", "api_key": "sk-k"}
+
+        # 场景 1：第一轮前已断开，不应调用模型
+        calls_before = {"n": 0}
+
+        def never_transport(*_a: Any) -> tuple[int, str]:
+            calls_before["n"] += 1
+            raise AssertionError("should not call transport when aborted")
+
+        res_pre = llm_assistant.chat_with_stats(
+            [{"role": "user", "content": "测试提前断开"}],
+            stats_ctx,
+            cfg,
+            transport=never_transport,
+            should_abort=lambda: True,
+        )
+        self.assertEqual(calls_before["n"], 0)
+        self.assertEqual(res_pre["mode"], "aborted")
+
+        # 场景 2：第一轮返回 tool_calls 后断开，不应执行工具也不发起第二轮
+        aborted = {"flag": False}
+        model_calls = {"n": 0}
+        tool_calls = {"n": 0}
+
+        def fake_tool(_a: dict[str, Any]) -> dict[str, Any]:
+            tool_calls["n"] += 1
+            return {"ok": True}
+
+        def mid_transport(*_a: Any) -> tuple[int, str]:
+            model_calls["n"] += 1
+            aborted["flag"] = True
+            return 200, json.dumps(
+                {
+                    "model": "Qwen4-35B-A3B",
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "tc_1",
+                                        "type": "function",
+                                        "function": {"name": "query_warehouse_sql", "arguments": "{}"},
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+
+        res_mid = llm_assistant.chat_with_stats(
+            [{"role": "user", "content": "测试中途断开"}],
+            stats_ctx,
+            cfg,
+            transport=mid_transport,
+            tools={"query_warehouse_sql": fake_tool},
+            tool_schemas=[{"type": "function", "function": {"name": "query_warehouse_sql"}}],
+            should_abort=lambda: aborted["flag"],
+        )
+        self.assertEqual(model_calls["n"], 1)
+        self.assertEqual(tool_calls["n"], 0)
+        self.assertEqual(res_mid["mode"], "aborted")
+
+    def test_harness_downgrades_when_tools_unsupported(self) -> None:
+        stats_ctx = _sample_stats_ctx()
+        cfg = {"base_url": "http://172.18.8.12:51120/v1", "model": "Qwen4-35B-A3B", "api_key": "sk-k"}
+        seen_tools_flag: list[bool] = []
+        tool_calls = {"n": 0}
+
+        def fake_tool(_a: dict[str, Any]) -> dict[str, Any]:
+            tool_calls["n"] += 1
+            return {}
+
+        def transport(method: str, url: str, headers: dict[str, str], body: Any, timeout: float) -> tuple[int, str]:
+            seen_tools_flag.append("tools" in body)
+            if len(seen_tools_flag) == 1:
+                return 400, '{"error":"tools not supported"}'
+            return 200, json.dumps(
+                {
+                    "model": "Qwen4-35B-A3B",
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "降级直答成功",
+                                "tool_calls": [
+                                    {"id": "tc_ignored", "function": {"name": "query_warehouse_sql", "arguments": "{}"}}
+                                ],
+                            }
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+
+        res = llm_assistant.chat_with_stats(
+            [{"role": "user", "content": "测试降级"}],
+            stats_ctx,
+            cfg,
+            transport=transport,
+            tools={"query_warehouse_sql": fake_tool},
+            tool_schemas=[{"type": "function", "function": {"name": "query_warehouse_sql"}}],
+        )
+        self.assertEqual(seen_tools_flag, [True, False])
+        self.assertEqual(tool_calls["n"], 0)
+        self.assertEqual(res["mode"], "llm")
+        self.assertEqual(res["reply"], "降级直答成功")
+        self.assertTrue(any("不支持工具调用" in s["label"] for s in res["trace"]))
+
+    def test_chat_stream_endpoint_auth_and_sse_events(self) -> None:
+        body = json.dumps({"messages": [{"role": "user", "content": "汇总"}]}).encode("utf-8")
+        # 无私有头必须 403
+        st_deny, _ = _http_request(
+            self.port,
+            "POST",
+            "/api/llm/chat/stream",
+            body=body,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_deny, 403)
+
+        # 带私有头返回 SSE stream（event: step + event: done）
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(os.environ, _clean_env(), clear=True):
+            cfg_path = Path(tmpdir) / "llm_settings.json"
+            with (
+                mock.patch.object(server.llm_assistant, "DEFAULT_CONFIG_PATH", cfg_path),
+                mock.patch.object(server, "_collect_site_stats_for_chat", side_effect=lambda payload, on_step=None, trace_out=None: (
+                    server.llm_assistant._upsert_step(trace_out if trace_out is not None else [], on_step, "stats_holdings", "采集持仓", "done", "mock ok", 12),
+                    _sample_stats_ctx(),
+                )[1]),
+            ):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                try:
+                    conn.request(
+                        "POST",
+                        "/api/llm/chat/stream",
+                        body=body,
+                        headers={"Content-Type": "application/json", "X-Dashboard-View": "private"},
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("text/event-stream", resp.getheader("Content-Type") or "")
+                    raw_sse = resp.read().decode("utf-8")
+                finally:
+                    conn.close()
+                self.assertIn("event: step", raw_sse)
+                self.assertIn("event: done", raw_sse)
+                self.assertIn("采集持仓", raw_sse)
+                self.assertIn("local-deterministic-stats", raw_sse)
+
+
 if __name__ == "__main__":
     unittest.main()

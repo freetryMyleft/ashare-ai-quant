@@ -2,15 +2,17 @@ import {
   getLlmConfig,
   parseScreenshotConfig,
   saveLlmConfig,
-  sendLlmChat,
+  streamLlmChat,
   testLlmConnection,
 } from "../api/client";
+import { renderMarkdownToFragment } from "../utils/renderMarkdown";
 import type {
   ChatMessage,
   DashboardBridge,
   LlmConfigPatch,
   ParsedShotConfig,
   ShotTarget,
+  TraceStep,
 } from "../types/api";
 
 interface QuickPrompt {
@@ -18,10 +20,285 @@ interface QuickPrompt {
   question: string;
 }
 
+interface StoredChatEntry {
+  role: "user" | "assistant";
+  content: string;
+  meta?: string;
+  reasoning?: string;
+  trace?: TraceStep[];
+}
+
+interface ChatSession {
+  id: string;
+  title: string;
+  updatedAt: number;
+  messages: StoredChatEntry[];
+}
+
+interface ChatStoreState {
+  activeId: string;
+  contextTurns: number;
+  sessions: ChatSession[];
+}
+
 const VIEWPORT_MARGIN = 8;
 const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
 const ALLOWED_IMAGE_MIME = /^image\/(png|jpeg|webp)$/i;
-const MAX_HISTORY_SEND = 12;
+const SESSION_STORAGE_KEY = "ashare_ai_sessions_v1";
+const MAX_STORED_SESSIONS = 15;
+const MAX_STORED_MESSAGES = 40;
+const MAX_SESSION_TITLE_LEN = 18;
+const DEFAULT_CONTEXT_TURNS = 6;
+const ALLOWED_CONTEXT_TURNS = [0, 3, 6, 8] as const;
+const MAX_HISTORY_ASSISTANT_CHARS = 2000;
+const CONTEXT_WARN_CHARS = 8000;
+const MAX_STORED_REASONING_CHARS = 4000;
+
+function createSessionId(): string {
+  return `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function createEmptySession(): ChatSession {
+  return {
+    id: createSessionId(),
+    title: "新对话",
+    updatedAt: Date.now(),
+    messages: [],
+  };
+}
+
+function sanitizeTraceStep(raw: unknown): TraceStep | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.id !== "string" || typeof obj.label !== "string") return null;
+  const status =
+    obj.status === "running" || obj.status === "done" || obj.status === "error"
+      ? obj.status
+      : "done";
+  const detail = typeof obj.detail === "string" ? obj.detail.slice(0, 240) : "";
+  const elapsed =
+    typeof obj.elapsed_ms === "number" && Number.isFinite(obj.elapsed_ms)
+      ? Math.max(0, Math.round(obj.elapsed_ms))
+      : 0;
+  return { id: obj.id, label: obj.label, status, detail, elapsed_ms: elapsed };
+}
+
+function sanitizeStoredEntry(raw: unknown): StoredChatEntry | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const role = obj.role;
+  const content = obj.content;
+  if ((role !== "user" && role !== "assistant") || typeof content !== "string") return null;
+  const entry: StoredChatEntry = { role, content };
+  if (typeof obj.meta === "string") entry.meta = obj.meta;
+  if (typeof obj.reasoning === "string" && obj.reasoning.trim()) {
+    entry.reasoning = obj.reasoning.slice(0, MAX_STORED_REASONING_CHARS);
+  }
+  if (Array.isArray(obj.trace)) {
+    const cleanTrace: TraceStep[] = [];
+    for (const s of obj.trace.slice(0, 24)) {
+      const step = sanitizeTraceStep(s);
+      if (step) cleanTrace.push(step);
+    }
+    if (cleanTrace.length > 0) entry.trace = cleanTrace;
+  }
+  return entry;
+}
+
+function buildTraceStepListElement(steps: readonly TraceStep[]): HTMLUListElement {
+  const ul = document.createElement("ul");
+  ul.className = "ai-trace-steps";
+  for (const step of steps) {
+    const li = document.createElement("li");
+    li.className = `ai-trace-step is-${step.status}`;
+
+    const icon = document.createElement("span");
+    icon.className = "ai-trace-icon";
+    icon.setAttribute("aria-hidden", "true");
+    icon.textContent = step.status === "done" ? "✓" : step.status === "error" ? "!" : "";
+
+    const textWrap = document.createElement("div");
+    textWrap.className = "ai-trace-step-text";
+    const labelEl = document.createElement("span");
+    labelEl.className = "ai-trace-step-label";
+    labelEl.textContent = step.label;
+    textWrap.append(labelEl);
+    if (step.detail) {
+      const detailEl = document.createElement("span");
+      detailEl.className = "ai-trace-step-detail";
+      detailEl.textContent = step.detail;
+      textWrap.append(detailEl);
+    }
+
+    const msEl = document.createElement("span");
+    msEl.className = "ai-trace-step-ms num";
+    msEl.textContent = step.status === "running" ? "进行中" : `${step.elapsed_ms}ms`;
+
+    li.append(icon, textWrap, msEl);
+    ul.append(li);
+  }
+  return ul;
+}
+
+function buildTraceDetailsElement(
+  trace?: readonly TraceStep[],
+  reasoning?: string,
+  elapsedMs?: number,
+): HTMLDetailsElement | null {
+  const hasTrace = Boolean(trace && trace.length > 0);
+  const cleanReasoning = (reasoning ?? "").trim();
+  if (!hasTrace && !cleanReasoning) return null;
+
+  const details = document.createElement("details");
+  details.className = "ai-trace-box";
+
+  const summary = document.createElement("summary");
+  summary.className = "ai-trace-summary";
+  const parts: string[] = [];
+  if (trace && trace.length > 0) parts.push(`执行 ${trace.length} 步`);
+  if (cleanReasoning) parts.push("含思考过程");
+  if (elapsedMs !== undefined && elapsedMs > 0) parts.push(`${elapsedMs}ms`);
+  summary.textContent = `执行与思考过程（${parts.join(" · ")}）`;
+  details.append(summary);
+
+  const body = document.createElement("div");
+  body.className = "ai-trace-body";
+  if (trace && trace.length > 0) {
+    const secTitle = document.createElement("div");
+    secTitle.className = "ai-trace-sec-title";
+    secTitle.textContent = "执行轨迹";
+    body.append(secTitle, buildTraceStepListElement(trace));
+  }
+  if (cleanReasoning) {
+    const rTitle = document.createElement("div");
+    rTitle.className = "ai-trace-sec-title";
+    rTitle.textContent = "模型思考过程";
+    const pre = document.createElement("pre");
+    pre.className = "ai-trace-reasoning";
+    pre.textContent = cleanReasoning;
+    body.append(rTitle, pre);
+  }
+  details.append(body);
+  return details;
+}
+
+function sanitizeSession(raw: unknown): ChatSession | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.id !== "string" || !obj.id.trim()) return null;
+  const title =
+    typeof obj.title === "string" && obj.title.trim() ? obj.title.trim().slice(0, 40) : "新对话";
+  const updatedAt =
+    typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) ? obj.updatedAt : Date.now();
+  const rawMsgs = Array.isArray(obj.messages) ? obj.messages : [];
+  const messages: StoredChatEntry[] = [];
+  for (const item of rawMsgs.slice(-MAX_STORED_MESSAGES)) {
+    const entry = sanitizeStoredEntry(item);
+    if (entry) messages.push(entry);
+  }
+  return { id: obj.id, title, updatedAt, messages };
+}
+
+function loadChatStore(): ChatStoreState {
+  try {
+    const rawText = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!rawText) {
+      const fresh = createEmptySession();
+      return { activeId: fresh.id, contextTurns: DEFAULT_CONTEXT_TURNS, sessions: [fresh] };
+    }
+    const parsed: unknown = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== "object") {
+      throw new Error("invalid store");
+    }
+    const obj = parsed as Record<string, unknown>;
+    const rawSessions = Array.isArray(obj.sessions) ? obj.sessions : [];
+    const sessions: ChatSession[] = [];
+    for (const item of rawSessions) {
+      const session = sanitizeSession(item);
+      if (session) sessions.push(session);
+    }
+    sessions.sort((a, b) => b.updatedAt - a.updatedAt);
+    const trimmed = sessions.slice(0, MAX_STORED_SESSIONS);
+    if (trimmed.length === 0) {
+      const fresh = createEmptySession();
+      return { activeId: fresh.id, contextTurns: DEFAULT_CONTEXT_TURNS, sessions: [fresh] };
+    }
+    const rawTurns = obj.contextTurns;
+    const contextTurns =
+      typeof rawTurns === "number" &&
+      (ALLOWED_CONTEXT_TURNS as readonly number[]).includes(rawTurns)
+        ? rawTurns
+        : DEFAULT_CONTEXT_TURNS;
+    const rawActiveId = typeof obj.activeId === "string" ? obj.activeId : "";
+    const activeExists = trimmed.some((s) => s.id === rawActiveId);
+    return {
+      activeId: activeExists ? rawActiveId : trimmed[0]!.id,
+      contextTurns,
+      sessions: trimmed,
+    };
+  } catch {
+    const fresh = createEmptySession();
+    return { activeId: fresh.id, contextTurns: DEFAULT_CONTEXT_TURNS, sessions: [fresh] };
+  }
+}
+
+function saveChatStore(store: ChatStoreState): void {
+  try {
+    const sorted = [...store.sessions]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, MAX_STORED_SESSIONS)
+      .map((s) => ({
+        id: s.id,
+        title: s.title,
+        updatedAt: s.updatedAt,
+        messages: s.messages.slice(-MAX_STORED_MESSAGES),
+      }));
+    const payload: ChatStoreState = {
+      activeId: sorted.some((s) => s.id === store.activeId)
+        ? store.activeId
+        : (sorted[0]?.id ?? ""),
+      contextTurns: store.contextTurns,
+      sessions: sorted,
+    };
+    window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // localStorage 不可用或配额已满时忽略，不影响实时对话
+  }
+}
+
+function buildContextMessages(
+  messages: readonly StoredChatEntry[],
+  contextTurns: number,
+  currentQuestion: string,
+): ChatMessage[] {
+  const current: ChatMessage = { role: "user", content: currentQuestion };
+  if (contextTurns <= 0) return [current];
+  const limit = contextTurns * 2;
+  const slice = messages.slice(-limit);
+  const history: ChatMessage[] = slice.map((entry) => {
+    const trimmedContent =
+      entry.role === "assistant" && entry.content.length > MAX_HISTORY_ASSISTANT_CHARS
+        ? `${entry.content.slice(0, MAX_HISTORY_ASSISTANT_CHARS)}\n…（历史回复已裁剪）`
+        : entry.content;
+    return { role: entry.role, content: trimmedContent };
+  });
+  return [...history, current];
+}
+
+function formatCharCount(chars: number): string {
+  if (chars >= 1000) {
+    return `~${(chars / 1000).toFixed(1)}k 字`;
+  }
+  return `~${chars} 字`;
+}
+
+function makeSessionTitle(question: string): string {
+  const singleLine = question.replace(/\s+/g, " ").trim();
+  if (!singleLine) return "新对话";
+  return singleLine.length > MAX_SESSION_TITLE_LEN
+    ? `${singleLine.slice(0, MAX_SESSION_TITLE_LEN)}…`
+    : singleLine;
+}
 
 const REVIEW_HIDDEN_TRIGGER_IDS = [
   "openAiDrawerBtn",
@@ -134,6 +411,10 @@ interface MountedNodes {
   configBtn: HTMLButtonElement;
   clearBtn: HTMLButtonElement;
   closeBtn: HTMLButtonElement;
+  sessionSelect: HTMLSelectElement;
+  newSessionBtn: HTMLButtonElement;
+  contextTurnsSelect: HTMLSelectElement;
+  contextMetaEl: HTMLSpanElement;
   messagesEl: HTMLDivElement;
   shotHintEl: HTMLDivElement;
   fileInputEl: HTMLInputElement;
@@ -195,6 +476,48 @@ function mountFloatAssistant(): MountedNodes {
   actionsEl.append(expandBtn, configBtn, clearBtn, closeBtn);
   headEl.append(titleGroup, actionsEl);
 
+  // 会话与上下文窗口管理栏
+  const ctxBarEl = document.createElement("div");
+  ctxBarEl.className = "ai-ctx-bar";
+
+  const sessionSelect = document.createElement("select");
+  sessionSelect.id = "aiSessionSelect";
+  sessionSelect.className = "ai-ctx-select ai-session-select";
+  sessionSelect.title = "切换历史对话会话";
+  sessionSelect.setAttribute("aria-label", "切换历史对话会话");
+
+  const newSessionBtn = createButton(
+    "aiNewSessionBtn",
+    "btn sm ai-ctx-new-btn",
+    "+ 新对话",
+    "新建空白对话（保留旧会话历史）",
+  );
+
+  const contextTurnsSelect = document.createElement("select");
+  contextTurnsSelect.id = "aiContextTurnsSelect";
+  contextTurnsSelect.className = "ai-ctx-select ai-turns-select";
+  contextTurnsSelect.title = "设置每次提问携带的历史轮数";
+  contextTurnsSelect.setAttribute("aria-label", "携带历史轮数");
+  const turnsLabels: ReadonlyArray<{ value: number; label: string }> = [
+    { value: 0, label: "仅本次" },
+    { value: 3, label: "带 3 轮" },
+    { value: 6, label: "带 6 轮" },
+    { value: 8, label: "带 8 轮" },
+  ];
+  for (const item of turnsLabels) {
+    const opt = document.createElement("option");
+    opt.value = String(item.value);
+    opt.textContent = item.label;
+    contextTurnsSelect.append(opt);
+  }
+
+  const contextMetaEl = document.createElement("span");
+  contextMetaEl.id = "aiContextMeta";
+  contextMetaEl.className = "ai-ctx-meta num";
+  contextMetaEl.textContent = "携带 0 条 · ~0 字";
+
+  ctxBarEl.append(sessionSelect, newSessionBtn, contextTurnsSelect, contextMetaEl);
+
   // 4 个快捷统计提问按钮
   const chipsEl = document.createElement("div");
   chipsEl.className = "ai-float-chips";
@@ -241,7 +564,7 @@ function mountFloatAssistant(): MountedNodes {
   inputRow.append(fileInputEl, uploadBtn, inputEl, sendBtn);
   footEl.append(shotHintEl, inputRow);
 
-  winEl.append(headEl, chipsEl, messagesEl, footEl);
+  winEl.append(headEl, ctxBarEl, chipsEl, messagesEl, footEl);
   document.body.append(fabBtn, winEl);
 
   return {
@@ -254,6 +577,10 @@ function mountFloatAssistant(): MountedNodes {
     configBtn,
     clearBtn,
     closeBtn,
+    sessionSelect,
+    newSessionBtn,
+    contextTurnsSelect,
+    contextMetaEl,
     messagesEl,
     shotHintEl,
     fileInputEl,
@@ -282,11 +609,61 @@ export function initAiFloatAssistant(bridge: DashboardBridge): void {
 
   const nodes = mountFloatAssistant();
 
-  let chatHistory: ChatMessage[] = [];
+  const chatStore = loadChatStore();
+  const sessionEpochs = new Map<string, number>();
   let chatBusy = false;
+  let activeChatAbort: AbortController | null = null;
+  let activeChatSessionId: string | null = null;
   let shotTarget: ShotTarget = "auto";
   let hasCustomPosition = false;
   let isExpanded = false;
+
+  const getSessionEpoch = (sessionId: string): number => sessionEpochs.get(sessionId) ?? 0;
+
+  const bumpSessionEpoch = (sessionId: string): void => {
+    sessionEpochs.set(sessionId, getSessionEpoch(sessionId) + 1);
+  };
+
+  const getActiveSession = (): ChatSession => {
+    const found = chatStore.sessions.find((s) => s.id === chatStore.activeId);
+    if (found) return found;
+    const fresh = createEmptySession();
+    chatStore.sessions.unshift(fresh);
+    chatStore.activeId = fresh.id;
+    saveChatStore(chatStore);
+    return fresh;
+  };
+
+  const renderContextControls = (): void => {
+    const sorted = [...chatStore.sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+    nodes.sessionSelect.replaceChildren(
+      ...sorted.map((s) => {
+        const opt = document.createElement("option");
+        opt.value = s.id;
+        const countLabel = s.messages.length > 0 ? ` (${s.messages.length})` : "";
+        opt.textContent = `${s.title}${countLabel}`;
+        return opt;
+      }),
+    );
+    nodes.sessionSelect.value = chatStore.activeId;
+    nodes.contextTurnsSelect.value = String(chatStore.contextTurns);
+
+    const active = getActiveSession();
+    const limit = chatStore.contextTurns > 0 ? chatStore.contextTurns * 2 : 0;
+    const carrySlice = limit > 0 ? active.messages.slice(-limit) : [];
+    const totalChars = carrySlice.reduce((sum, entry) => {
+      const len =
+        entry.role === "assistant"
+          ? Math.min(entry.content.length, MAX_HISTORY_ASSISTANT_CHARS)
+          : entry.content.length;
+      return sum + len;
+    }, 0);
+    const isWarn = totalChars > CONTEXT_WARN_CHARS;
+    nodes.contextMetaEl.textContent = isWarn
+      ? `携带 ${carrySlice.length} 条 · ${formatCharCount(totalChars)} · 建议新开`
+      : `携带 ${carrySlice.length} 条 · ${formatCharCount(totalChars)}`;
+    nodes.contextMetaEl.classList.toggle("is-warn", isWarn);
+  };
 
   const updateConnectionIndicator = (online: boolean, badgeText: string): void => {
     nodes.fabDot.classList.toggle("is-online", online);
@@ -298,6 +675,8 @@ export function initAiFloatAssistant(bridge: DashboardBridge): void {
     role: "user" | "assistant",
     text: string,
     metaText?: string,
+    trace?: readonly TraceStep[],
+    reasoning?: string,
   ): HTMLDivElement => {
     const bubble = document.createElement("div");
     bubble.className = `ai-msg ${role}`;
@@ -307,12 +686,77 @@ export function initAiFloatAssistant(bridge: DashboardBridge): void {
       meta.textContent = metaText;
       bubble.append(meta);
     }
+    if (role === "assistant") {
+      const traceEl = buildTraceDetailsElement(trace, reasoning);
+      if (traceEl) bubble.append(traceEl);
+    }
     const body = document.createElement("div");
-    body.textContent = text;
+    if (role === "assistant") {
+      body.className = "ai-md-body";
+      body.append(renderMarkdownToFragment(text));
+    } else {
+      body.textContent = text;
+    }
     bubble.append(body);
     nodes.messagesEl.append(bubble);
     nodes.messagesEl.scrollTop = nodes.messagesEl.scrollHeight;
     return bubble;
+  };
+
+  const pushSessionMessage = (
+    role: "user" | "assistant",
+    text: string,
+    metaText?: string,
+    trace?: readonly TraceStep[],
+    reasoning?: string,
+    targetSessionId?: string,
+    targetEpoch?: number,
+  ): HTMLDivElement | null => {
+    const session = targetSessionId
+      ? chatStore.sessions.find((s) => s.id === targetSessionId)
+      : getActiveSession();
+    if (!session) return null;
+    if (targetEpoch !== undefined && getSessionEpoch(session.id) !== targetEpoch) {
+      return null;
+    }
+
+    const hadUserMsg = session.messages.some((m) => m.role === "user");
+    const entry: StoredChatEntry = { role, content: text };
+    if (metaText) entry.meta = metaText;
+    if (reasoning && reasoning.trim()) {
+      entry.reasoning = reasoning.trim().slice(0, MAX_STORED_REASONING_CHARS);
+    }
+    if (trace && trace.length > 0) {
+      entry.trace = trace.slice(0, 24).map((s) => ({ ...s }));
+    }
+    session.messages.push(entry);
+    if (session.messages.length > MAX_STORED_MESSAGES) {
+      session.messages = session.messages.slice(-MAX_STORED_MESSAGES);
+    }
+    if (role === "user" && !hadUserMsg && session.title === "新对话") {
+      session.title = makeSessionTitle(text);
+    }
+    session.updatedAt = Date.now();
+    saveChatStore(chatStore);
+    renderContextControls();
+    if (session.id !== chatStore.activeId) {
+      return null;
+    }
+    return appendMessage(role, text, metaText, entry.trace, entry.reasoning);
+  };
+
+  const renderActiveSession = (): void => {
+    const active = getActiveSession();
+    nodes.messagesEl.replaceChildren();
+    if (active.messages.length === 0) {
+      nodes.messagesEl.append(buildWelcomeElement());
+    } else {
+      for (const entry of active.messages) {
+        appendMessage(entry.role, entry.content, entry.meta, entry.trace, entry.reasoning);
+      }
+    }
+    nodes.messagesEl.scrollTop = nodes.messagesEl.scrollHeight;
+    renderContextControls();
   };
 
   const appendShotPreviewCard = (parsed: ParsedShotConfig): void => {
@@ -369,7 +813,7 @@ export function initAiFloatAssistant(bridge: DashboardBridge): void {
       const btnPos = createButton(null, "btn sm primary", `写入本地持仓 (${posList.length}笔)`);
       btnPos.addEventListener("click", () => {
         const count = bridge.mergePositions(posList);
-        appendMessage("assistant", `已将 ${count} 笔识别结果合并写入「本地持仓」。`);
+        pushSessionMessage("assistant", `已将 ${count} 笔识别结果合并写入「本地持仓」。`);
       });
       actionRow.append(btnPos);
     }
@@ -379,7 +823,7 @@ export function initAiFloatAssistant(bridge: DashboardBridge): void {
       btnWl.addEventListener("click", () => {
         const added = bridge.mergeWatchlist(wlList);
         const skipped = Math.max(0, wlList.length - added);
-        appendMessage("assistant", `已新增 ${added} 只自选股（跳过重复 ${skipped} 只）。`);
+        pushSessionMessage("assistant", `已新增 ${added} 只自选股（跳过重复 ${skipped} 只）。`);
       });
       actionRow.append(btnWl);
     }
@@ -389,7 +833,7 @@ export function initAiFloatAssistant(bridge: DashboardBridge): void {
       btnSettings.addEventListener("click", () => {
         const applied = bridge.applySettings(stObj);
         const summary = applied.length > 0 ? applied.join(" / ") : stPairs.join(" / ");
-        appendMessage("assistant", `已应用识别设置：${summary}。`);
+        pushSessionMessage("assistant", `已应用识别设置：${summary}。`);
       });
       actionRow.append(btnSettings);
     }
@@ -554,6 +998,7 @@ export function initAiFloatAssistant(bridge: DashboardBridge): void {
     nodes.fabBtn.classList.add("is-open");
     nodes.fabBtn.setAttribute("aria-expanded", "true");
     clampWindowToViewport();
+    nodes.messagesEl.scrollTop = nodes.messagesEl.scrollHeight;
     void loadLlmConfigUi();
     nodes.inputEl.focus();
   };
@@ -589,9 +1034,47 @@ export function initAiFloatAssistant(bridge: DashboardBridge): void {
   });
 
   nodes.clearBtn.addEventListener("click", () => {
-    chatHistory = [];
-    nodes.messagesEl.replaceChildren();
-    appendMessage("assistant", "对话已清空。可以直接提问全站数据统计，或上传/粘贴截图识别配置。");
+    const active = getActiveSession();
+    bumpSessionEpoch(active.id);
+    if (activeChatAbort && activeChatSessionId === active.id) {
+      activeChatAbort.abort();
+    }
+    active.messages = [];
+    active.title = "新对话";
+    active.updatedAt = Date.now();
+    saveChatStore(chatStore);
+    renderActiveSession();
+  });
+
+  nodes.sessionSelect.addEventListener("change", () => {
+    const nextId = nodes.sessionSelect.value;
+    if (!chatStore.sessions.some((s) => s.id === nextId)) return;
+    chatStore.activeId = nextId;
+    saveChatStore(chatStore);
+    renderActiveSession();
+  });
+
+  nodes.newSessionBtn.addEventListener("click", () => {
+    const fresh = createEmptySession();
+    chatStore.sessions.unshift(fresh);
+    if (chatStore.sessions.length > MAX_STORED_SESSIONS) {
+      chatStore.sessions = chatStore.sessions
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, MAX_STORED_SESSIONS);
+    }
+    chatStore.activeId = fresh.id;
+    saveChatStore(chatStore);
+    renderActiveSession();
+    nodes.inputEl.focus();
+  });
+
+  nodes.contextTurnsSelect.addEventListener("change", () => {
+    const val = Number(nodes.contextTurnsSelect.value);
+    if ((ALLOWED_CONTEXT_TURNS as readonly number[]).includes(val)) {
+      chatStore.contextTurns = val;
+      saveChatStore(chatStore);
+      renderContextControls();
+    }
   });
 
   nodes.closeBtn.addEventListener("click", closeFloatWindow);
@@ -608,30 +1091,121 @@ export function initAiFloatAssistant(bridge: DashboardBridge): void {
     const question = rawQuestion.trim();
     if (!question || chatBusy) return;
 
+    const active = getActiveSession();
+    const originSessionId = active.id;
+    const originEpoch = getSessionEpoch(originSessionId);
+    const requestMessages = buildContextMessages(
+      active.messages,
+      chatStore.contextTurns,
+      question,
+    );
+
+    const abortController = new AbortController();
+    activeChatAbort = abortController;
+    activeChatSessionId = originSessionId;
     chatBusy = true;
     nodes.sendBtn.disabled = true;
     nodes.sendBtn.textContent = "分析中...";
-    appendMessage("user", question);
-    chatHistory.push({ role: "user", content: question });
+    pushSessionMessage(
+      "user",
+      question,
+      undefined,
+      undefined,
+      undefined,
+      originSessionId,
+      originEpoch,
+    );
     nodes.inputEl.value = "";
 
+    // 实时执行进度卡片（SSE 边执行边更新）
+    const liveSteps: TraceStep[] = [];
+    const liveCard = document.createElement("div");
+    liveCard.className = "ai-msg assistant ai-live-trace";
+    const liveHead = document.createElement("div");
+    liveHead.className = "ai-live-trace-head";
+    const liveDot = document.createElement("span");
+    liveDot.className = "ai-live-pulse";
+    liveDot.setAttribute("aria-hidden", "true");
+    const liveTitle = document.createElement("span");
+    liveTitle.textContent = "正在执行分析流程…";
+    liveHead.append(liveDot, liveTitle);
+    const liveBody = document.createElement("div");
+    liveBody.className = "ai-live-trace-body";
+    liveCard.append(liveHead, liveBody);
+    nodes.messagesEl.append(liveCard);
+    nodes.messagesEl.scrollTop = nodes.messagesEl.scrollHeight;
+
+    const isStillViewingOrigin = (): boolean =>
+      chatStore.activeId === originSessionId && getSessionEpoch(originSessionId) === originEpoch;
+
+    const removeLiveCardIfCurrent = (): void => {
+      if (liveCard.parentElement === nodes.messagesEl) {
+        liveCard.remove();
+      }
+    };
+
+    const upsertLiveStep = (step: TraceStep): void => {
+      const idx = liveSteps.findIndex((s) => s.id === step.id);
+      if (idx >= 0) {
+        liveSteps[idx] = step;
+      } else {
+        liveSteps.push(step);
+      }
+      if (!isStillViewingOrigin() || liveCard.parentElement !== nodes.messagesEl) {
+        return;
+      }
+      liveTitle.textContent =
+        step.status === "running"
+          ? `正在执行：${step.label}`
+          : `已完成 ${liveSteps.filter((s) => s.status === "done").length}/${liveSteps.length} 步…`;
+      liveBody.replaceChildren(buildTraceStepListElement(liveSteps));
+      nodes.messagesEl.scrollTop = nodes.messagesEl.scrollHeight;
+    };
+
     try {
-      const res = await sendLlmChat({
-        messages: chatHistory.slice(-MAX_HISTORY_SEND),
-        current_code: bridge.getCurrentCode(),
-        client_positions: bridge.getPositions(),
-        client_watchlist: bridge.getWatchlist(),
-        risk_plans: bridge.getRiskPlans(),
-      });
+      const res = await streamLlmChat(
+        {
+          messages: requestMessages,
+          current_code: bridge.getCurrentCode(),
+          client_positions: bridge.getPositions(),
+          client_watchlist: bridge.getWatchlist(),
+          risk_plans: bridge.getRiskPlans(),
+        },
+        upsertLiveStep,
+        { signal: abortController.signal },
+      );
+      removeLiveCardIfCurrent();
       const reply = res.reply || "未返回内容";
-      chatHistory.push({ role: "assistant", content: reply });
       const isLlm = res.mode === "llm";
       const engineLabel = isLlm ? res.model || "LLM" : "本地统计引擎";
-      appendMessage("assistant", reply, `${engineLabel} · ${res.elapsed_ms ?? 0}ms`);
+      const finalTrace =
+        Array.isArray(res.trace) && res.trace.length > 0 ? res.trace : liveSteps;
+      pushSessionMessage(
+        "assistant",
+        reply,
+        `${engineLabel} · ${res.elapsed_ms ?? 0}ms`,
+        finalTrace,
+        res.reasoning,
+        originSessionId,
+        originEpoch,
+      );
       updateConnectionIndicator(isLlm, isLlm ? res.model || "LLM" : "本地统计模式");
     } catch (err) {
-      appendMessage("assistant", `请求失败：${formatErrorMessage(err)}`);
+      removeLiveCardIfCurrent();
+      pushSessionMessage(
+        "assistant",
+        `请求失败：${formatErrorMessage(err)}`,
+        undefined,
+        liveSteps.length > 0 ? liveSteps : undefined,
+        undefined,
+        originSessionId,
+        originEpoch,
+      );
     } finally {
+      if (activeChatAbort === abortController) {
+        activeChatAbort = null;
+        activeChatSessionId = null;
+      }
       chatBusy = false;
       nodes.sendBtn.disabled = false;
       nodes.sendBtn.textContent = "发送";
@@ -667,14 +1241,52 @@ export function initAiFloatAssistant(bridge: DashboardBridge): void {
       return;
     }
 
+    const active = getActiveSession();
+    const originSessionId = active.id;
+    const originEpoch = getSessionEpoch(originSessionId);
+    const originTarget = shotTarget;
+
     chatBusy = true;
-    appendMessage("user", `[已提交截图识别：${file.name || "粘贴图片"} · 目标 ${shotTarget}]`);
+    pushSessionMessage(
+      "user",
+      `[已提交截图识别：${file.name || "粘贴图片"} · 目标 ${originTarget}]`,
+      undefined,
+      undefined,
+      undefined,
+      originSessionId,
+      originEpoch,
+    );
     try {
       const dataUrl = await readFileAsDataUrl(file);
-      const parsed = await parseScreenshotConfig(dataUrl, shotTarget);
-      appendShotPreviewCard(parsed);
+      const parsed = await parseScreenshotConfig(dataUrl, originTarget);
+      if (getSessionEpoch(originSessionId) !== originEpoch) {
+        return;
+      }
+      if (chatStore.activeId === originSessionId) {
+        appendShotPreviewCard(parsed);
+      } else {
+        const posCount = Array.isArray(parsed.positions) ? parsed.positions.length : 0;
+        const wlCount = Array.isArray(parsed.watchlist) ? parsed.watchlist.length : 0;
+        pushSessionMessage(
+          "assistant",
+          `截图识别已完成（持仓 ${posCount} 笔 / 自选 ${wlCount} 只），因已切换会话，请在原会话重新提交以打开导入卡片。`,
+          undefined,
+          undefined,
+          undefined,
+          originSessionId,
+          originEpoch,
+        );
+      }
     } catch (err) {
-      appendMessage("assistant", `截图识别失败：${formatErrorMessage(err)}`);
+      pushSessionMessage(
+        "assistant",
+        `截图识别失败：${formatErrorMessage(err)}`,
+        undefined,
+        undefined,
+        undefined,
+        originSessionId,
+        originEpoch,
+      );
     } finally {
       chatBusy = false;
     }
@@ -781,5 +1393,6 @@ export function initAiFloatAssistant(bridge: DashboardBridge): void {
     })();
   });
 
+  renderActiveSession();
   void loadLlmConfigUi();
 }

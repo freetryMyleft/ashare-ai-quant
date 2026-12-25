@@ -35,15 +35,21 @@ SH_TZ = timezone(timedelta(hours=8))
 
 DEFAULT_BASE_URL = "http://172.18.8.12:51120/v1"
 DEFAULT_MODEL = "Qwen4-35B-A3B"
-DEFAULT_TIMEOUT_SEC = 45.0
-MAX_TIMEOUT_SEC = 180.0
+DEFAULT_TIMEOUT_SEC = 120.0
+MAX_TIMEOUT_SEC = 300.0
 MAX_RESPONSE_BYTES = 524_288
 MAX_IMAGE_DATA_URL_BYTES = 8 * 1024 * 1024
 MAX_CHAT_HISTORY = 16
+MAX_HARNESS_ROUNDS = 3
+MAX_TOOL_RESULT_CHARS = 4000
+MAX_REASONING_CHARS = 6000
+
+StepCallback = Callable[[dict[str, Any]], None]
+HarnessToolFn = Callable[[dict[str, Any]], Any]
 
 _CONFIG_LOCK = threading.Lock()
 _ALLOWED_IMG_PREFIX_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\s]+$", re.IGNORECASE)
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*\n?(.*?)\n?```", re.DOTALL | re.IGNORECASE)
 _FULL_THSCODE_RE = re.compile(r"^(\d{6})\.(SH|SZ|BJ)$", re.IGNORECASE)
 _SIX_DIGITS_RE = re.compile(r"(?<!\d)(\d{6})(?!\d)")
@@ -300,6 +306,7 @@ def build_site_stats_context(
     kronos_holdings: Mapping[str, Any] | None = None,
     warehouse_status: Mapping[str, Any] | None = None,
     current_stock: Mapping[str, Any] | None = None,
+    sectors_data: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """在 Python 侧确定性计算全站精确统计指标，避免 LLM 心算幻觉。"""
     qmap = quote_map or {}
@@ -520,6 +527,28 @@ def build_site_stats_context(
         else None,
     }
 
+    hot_sectors: dict[str, Any] | None = None
+    if isinstance(sectors_data, Mapping):
+        def _clean_sector_list(rows: Any) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for s in list(rows or [])[:8]:
+                if not isinstance(s, Mapping):
+                    continue
+                out.append(
+                    {
+                        "thscode": s.get("thscode"),
+                        "name": s.get("name"),
+                        "pct": _to_float(s.get("pct")),
+                        "turnover_yi": _to_float(s.get("turnover_yi")),
+                    }
+                )
+            return out
+
+        hot_sectors = {
+            "industry": _clean_sector_list(sectors_data.get("industry")),
+            "cn_concept": _clean_sector_list(sectors_data.get("cn_concept")),
+        }
+
     return {
         "generated_at": _now_sh_iso(),
         "watchlist_count": len(watchlist or []),
@@ -529,6 +558,7 @@ def build_site_stats_context(
         "sim_performance": perf_stat,
         "market": market_stat,
         "hot_stocks": hot_stat,
+        "hot_sectors": hot_sectors,
         "kronos": kronos_stat,
         "warehouse": warehouse_status or None,
         "current_stock": current_stock or None,
@@ -542,12 +572,19 @@ def _fmt_num(val: Any, digits: int = 2, suffix: str = "") -> str:
     return f"{n:,.{digits}f}{suffix}"
 
 
-def _build_deterministic_reply(stats_ctx: Mapping[str, Any], user_question: str, reason: str) -> str:
+def _build_deterministic_reply(
+    stats_ctx: Mapping[str, Any],
+    user_question: str,
+    reason: str,
+    *,
+    has_api_key: bool = False,
+) -> str:
     pos = stats_ctx.get("positions") or {}
     sim = stats_ctx.get("sim_portfolio") or {}
     perf = stats_ctx.get("sim_performance") or {}
     mkt = stats_ctx.get("market") or {}
     hot = (stats_ctx.get("hot_stocks") or {}).get("flow_summary") or {}
+    sectors = stats_ctx.get("hot_sectors") or {}
     km = ((stats_ctx.get("kronos") or {}).get("market") or {}).get("summary") or {}
     wh = stats_ctx.get("warehouse") or {}
 
@@ -585,6 +622,21 @@ def _build_deterministic_reply(stats_ctx: Mapping[str, Any], user_question: str,
             lines.append(
                 f"   - 热股资金：明盘主力 {m_tot:+.2f}亿 / 暗盘(中单) {d_tot:+.2f}亿｜明暗共振流入 {hot.get('both_in_count', 0)} 家 / 明出暗吸 {hot.get('dark_absorb_count', 0)} 家"
             )
+    ind_top = list(sectors.get("industry") or [])[:3]
+    con_top = list(sectors.get("cn_concept") or [])[:3]
+    if ind_top or con_top:
+        lines.append("")
+        lines.append("   热门板块（领涨前 3）：")
+        if ind_top:
+            lines.append(
+                "   - 行业："
+                + "、".join(f"{x.get('name')} {_fmt_num(x.get('pct'), 2, '%')}" for x in ind_top)
+            )
+        if con_top:
+            lines.append(
+                "   - 概念："
+                + "、".join(f"{x.get('name')} {_fmt_num(x.get('pct'), 2, '%')}" for x in con_top)
+            )
     if km.get("stance"):
         lines += [
             "",
@@ -597,8 +649,73 @@ def _build_deterministic_reply(stats_ctx: Mapping[str, Any], user_question: str,
             f"5. 本地数仓：{wh.get('engine') or 'sqlite'} · 表统计 {wh.get('tables')}",
         ]
     lines.append("")
-    lines.append("提示：如需开启自然语言深度追问和截图识别，请在右上角「🔔 预警/源 → 本地 LLM 设置」中填入 API Key 并测试连通。以上仅为统计分析，不构成投资建议。")
+    if has_api_key:
+        lines.append("提示：内网模型响应超时或暂不可用，可稍后重试，或切换「仅本次」减少上下文。以上仅为统计分析，不构成投资建议。")
+    else:
+        lines.append("提示：如需开启自然语言深度追问和截图识别，请在右上角「🔔 预警/源 → 本地 LLM 设置」中填入 API Key 并测试连通。以上仅为统计分析，不构成投资建议。")
     return "\n".join(lines)
+
+
+def _split_reasoning_and_content(message: Mapping[str, Any]) -> tuple[str, str]:
+    """提取 OpenAI 兼容响应中的 reasoning_content 与 <think>...</think> 思考过程，返回 (reasoning, content)。"""
+    parts: list[str] = []
+    raw_rc = message.get("reasoning_content")
+    if isinstance(raw_rc, str) and raw_rc.strip():
+        parts.append(raw_rc.strip())
+
+    raw_content = message.get("content")
+    content_str = raw_content if isinstance(raw_content, str) else ""
+    think_blocks = [b.strip() for b in _THINK_BLOCK_RE.findall(content_str) if b and b.strip()]
+    for block in think_blocks:
+        if block not in parts:
+            parts.append(block)
+    cleaned_content = _THINK_BLOCK_RE.sub("", content_str).strip()
+    reasoning = "\n\n".join(parts)
+    if len(reasoning) > MAX_REASONING_CHARS:
+        reasoning = reasoning[:MAX_REASONING_CHARS] + "\n…（思考过程过长已截断）"
+    return reasoning, cleaned_content
+
+
+def _upsert_step(
+    trace: list[dict[str, Any]],
+    on_step: StepCallback | None,
+    step_id: str,
+    label: str,
+    status: str,
+    detail: str = "",
+    elapsed_ms: int = 0,
+) -> dict[str, Any]:
+    step = {
+        "id": step_id,
+        "label": label,
+        "status": status,
+        "detail": detail[:240],
+        "elapsed_ms": max(0, int(elapsed_ms)),
+    }
+    for idx, existing in enumerate(trace):
+        if existing.get("id") == step_id:
+            trace[idx] = step
+            break
+    else:
+        trace.append(step)
+    if on_step is not None:
+        try:
+            on_step(dict(step))
+        except Exception:
+            pass
+    return step
+
+
+def _summarize_tool_args(args: Mapping[str, Any]) -> str:
+    if not args:
+        return ""
+    parts: list[str] = []
+    for k, v in list(args.items())[:3]:
+        s = str(v).replace("\n", " ").strip()
+        if len(s) > 48:
+            s = s[:48] + "…"
+        parts.append(f"{k}={s}")
+    return ", ".join(parts)
 
 
 def _strip_think_and_extract_json(text: str) -> dict[str, Any]:
@@ -627,11 +744,17 @@ def chat_with_stats(
     cfg: Mapping[str, Any] | None = None,
     *,
     transport: HttpTransport | None = None,
+    on_step: StepCallback | None = None,
+    tools: Mapping[str, HarnessToolFn] | None = None,
+    tool_schemas: list[dict[str, Any]] | None = None,
+    initial_trace: list[dict[str, Any]] | None = None,
+    should_abort: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """带全站精确统计上下文的多轮对话分析（失败自动优雅降级为确定性统计报告）。"""
+    """带全站精确统计上下文与轻量只读 Harness 工具循环的多轮对话分析（失败优雅降级为确定性报告）。"""
     t0 = time.monotonic()
     conf = dict(cfg) if cfg is not None else load_config()
     model = str(conf.get("model") or DEFAULT_MODEL)
+    trace: list[dict[str, Any]] = [dict(s) for s in (initial_trace or []) if isinstance(s, Mapping)]
 
     cleaned_msgs: list[dict[str, str]] = []
     for m in (messages or [])[-MAX_CHAT_HISTORY:]:
@@ -645,14 +768,18 @@ def chat_with_stats(
     if not cleaned_msgs:
         cleaned_msgs = [{"role": "user", "content": last_user_q}]
 
-    if not str(conf.get("api_key") or "").strip() and transport is None:
+    has_key = bool(str(conf.get("api_key") or "").strip())
+    if not has_key and transport is None:
         reason = "尚未配置本地 LLM API Key"
+        _upsert_step(trace, on_step, "fallback", "生成本地确定性统计报告", "done", reason, int((time.monotonic() - t0) * 1000))
         return {
-            "reply": _build_deterministic_reply(stats_ctx, last_user_q, reason),
+            "reply": _build_deterministic_reply(stats_ctx, last_user_q, reason, has_api_key=has_key),
             "mode": "fallback",
             "model": "local-deterministic-stats",
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
             "fallback_reason": reason,
+            "reasoning": "",
+            "trace": trace,
             "stats_snapshot": stats_ctx,
         }
 
@@ -660,61 +787,254 @@ def chat_with_stats(
         base_url = validate_local_base_url(str(conf.get("base_url") or ""))
     except ValueError as exc:
         reason = str(exc)
+        _upsert_step(trace, on_step, "fallback", "校验模型地址失败，切换本地统计报告", "error", reason, int((time.monotonic() - t0) * 1000))
         return {
-            "reply": _build_deterministic_reply(stats_ctx, last_user_q, reason),
+            "reply": _build_deterministic_reply(stats_ctx, last_user_q, reason, has_api_key=has_key),
             "mode": "fallback",
             "model": "local-deterministic-stats",
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
             "fallback_reason": reason,
+            "reasoning": "",
+            "trace": trace,
             "stats_snapshot": stats_ctx,
         }
 
+    has_tools = bool(tools and tool_schemas)
+    tool_guide = (
+        "\n4. 如果需要下钻查本地数仓明细、某只股票最近 K 线、热股榜或行业/概念热门板块，可调用提供的只读工具；已足够回答则直接输出结论。"
+        if has_tools
+        else ""
+    )
     sys_prompt = (
         "你是本机 A 股量化看盘台的「全站数据统计分析助手」，回答必须使用简洁直白的简体中文。\n"
         "严格约束：\n"
-        "1. 所有数字、盈亏、比例、排名、防守位和资金流必须严格引用下方 JSON 中的精确统计值，严禁编造或篡改数字。\n"
+        "1. 所有数字、盈亏、比例、排名、防守位和资金流必须严格引用下方 JSON 或只读工具返回的精确值，严禁编造或篡改数字。\n"
         "2. 数据缺失时直说“当前暂无该项数据”，不要猜测。\n"
-        "3. 可以做风险敞口、盈亏分布、集中度、胜率、资金流对照等客观分析，但不要替用户直接下达买卖指令，结尾简短附“仅供参考，不构成投资建议”。\n\n"
-        "以下是 Python 实时计算好的全站精确统计快照：\n"
+        "3. 可以做风险敞口、盈亏分布、集中度、胜率、资金流对照等客观分析，但不要替用户直接下达买卖指令，结尾简短附“仅供参考，不构成投资建议”。"
+        + tool_guide
+        + "\n\n以下是 Python 实时计算好的全站精确统计快照：\n"
         + json.dumps(stats_ctx, ensure_ascii=False)
     )
-    req_body = {
-        "model": model,
-        "messages": [{"role": "system", "content": sys_prompt}, *cleaned_msgs],
-        "temperature": 0.3,
-    }
+    conversation: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}, *cleaned_msgs]
     send = transport or _default_http_transport
-    try:
-        status, raw = send(
-            "POST",
-            f"{base_url}/chat/completions",
-            _build_auth_headers(conf),
-            req_body,
-            float(conf.get("timeout_sec") or DEFAULT_TIMEOUT_SEC),
-        )
-        if status >= 400:
-            raise RuntimeError(f"HTTP {status}: {raw[:160]}")
-        payload = json.loads(raw)
-        choices = payload.get("choices") or []
-        content = str((((choices[0] or {}).get("message") or {}).get("content")) or "") if choices else ""
-        content = _THINK_BLOCK_RE.sub("", content).strip()
-        if not content:
-            raise RuntimeError("模型返回空内容")
+    timeout_sec = max(5.0, min(MAX_TIMEOUT_SEC, float(conf.get("timeout_sec") or DEFAULT_TIMEOUT_SEC)))
+    active_tools = dict(tools) if has_tools else {}
+    active_schemas = list(tool_schemas) if has_tools else []
+    use_tools = has_tools
+    tools_downgraded = False
+    reasoning_parts: list[str] = []
+    final_content = ""
+    final_model = model
+
+    def _is_aborted() -> bool:
+        if should_abort is None:
+            return False
+        try:
+            return bool(should_abort())
+        except Exception:
+            return False
+
+    def _abort_result() -> dict[str, Any]:
+        reason = "客户端已断开连接，中止后续分析"
+        _upsert_step(trace, on_step, "aborted", "客户端已断开，中止执行", "error", reason, int((time.monotonic() - t0) * 1000))
         return {
-            "reply": content,
-            "mode": "llm",
-            "model": str(payload.get("model") or model),
+            "reply": "",
+            "mode": "aborted",
+            "model": final_model,
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "fallback_reason": reason,
+            "reasoning": "\n\n".join(reasoning_parts)[:MAX_REASONING_CHARS],
+            "trace": trace,
+            "stats_snapshot": stats_ctx,
+        }
+
+    try:
+        for round_idx in range(1, MAX_HARNESS_ROUNDS + 2):
+            if _is_aborted():
+                return _abort_result()
+            step_id = f"llm_r{round_idx}"
+            allow_tool_call = use_tools and round_idx <= MAX_HARNESS_ROUNDS
+            step_label = (
+                f"调用模型 {model}"
+                if round_idx == 1
+                else f"模型综合分析（第 {round_idx} 轮）"
+            )
+            _upsert_step(trace, on_step, step_id, step_label, "running", "正在等待模型响应…")
+            req_body: dict[str, Any] = {
+                "model": model,
+                "messages": conversation,
+                "temperature": 0.3,
+            }
+            if allow_tool_call:
+                req_body["tools"] = active_schemas
+                req_body["tool_choice"] = "auto"
+
+            r_t0 = time.monotonic()
+            status, raw = send(
+                "POST",
+                f"{base_url}/chat/completions",
+                _build_auth_headers(conf),
+                req_body,
+                timeout_sec,
+            )
+            r_ms = int((time.monotonic() - r_t0) * 1000)
+
+            # 若模型服务不支持 function calling，自动降级为纯文本对话重试一次
+            if status in (400, 422) and allow_tool_call and not tools_downgraded:
+                tools_downgraded = True
+                use_tools = False
+                allow_tool_call = False
+                _upsert_step(
+                    trace,
+                    on_step,
+                    step_id,
+                    "模型不支持工具调用，自动切换直答模式",
+                    "done",
+                    f"HTTP {status}，去掉 tools 重试",
+                    r_ms,
+                )
+                req_body.pop("tools", None)
+                req_body.pop("tool_choice", None)
+                retry_id = f"llm_r{round_idx}_retry"
+                _upsert_step(trace, on_step, retry_id, f"调用模型 {model}（直答模式）", "running", "正在等待模型响应…")
+                r_t0 = time.monotonic()
+                status, raw = send(
+                    "POST",
+                    f"{base_url}/chat/completions",
+                    _build_auth_headers(conf),
+                    req_body,
+                    timeout_sec,
+                )
+                r_ms = int((time.monotonic() - r_t0) * 1000)
+                step_id = retry_id
+
+            if status >= 400:
+                _upsert_step(trace, on_step, step_id, step_label, "error", f"HTTP {status}: {raw[:120]}", r_ms)
+                raise RuntimeError(f"HTTP {status}: {raw[:160]}")
+
+            payload = json.loads(raw)
+            final_model = str(payload.get("model") or model)
+            choices = payload.get("choices") or []
+            msg = (choices[0] or {}).get("message") or {} if choices else {}
+            if not isinstance(msg, Mapping):
+                msg = {}
+            round_reasoning, round_content = _split_reasoning_and_content(msg)
+            if round_reasoning and round_reasoning not in reasoning_parts:
+                reasoning_parts.append(round_reasoning)
+
+            raw_tool_calls = msg.get("tool_calls") if allow_tool_call else None
+            tool_calls = raw_tool_calls if isinstance(raw_tool_calls, list) and raw_tool_calls else []
+
+            if tool_calls:
+                detail_names = [
+                    str(((tc or {}).get("function") or {}).get("name") or "unknown")
+                    for tc in tool_calls
+                    if isinstance(tc, Mapping)
+                ]
+                _upsert_step(
+                    trace,
+                    on_step,
+                    step_id,
+                    f"模型规划调用工具（{len(detail_names)} 项）",
+                    "done",
+                    ", ".join(detail_names),
+                    r_ms,
+                )
+                conversation.append(
+                    {
+                        "role": "assistant",
+                        "content": round_content or "",
+                        "tool_calls": tool_calls,
+                    }
+                )
+                for tc_idx, tc in enumerate(tool_calls, start=1):
+                    if _is_aborted():
+                        return _abort_result()
+                    if not isinstance(tc, Mapping):
+                        continue
+                    call_id = str(tc.get("id") or f"call_{round_idx}_{tc_idx}")
+                    fn_info = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
+                    tool_name = str(fn_info.get("name") or "").strip()
+                    raw_args = fn_info.get("arguments")
+                    parsed_args: dict[str, Any] = {}
+                    if isinstance(raw_args, Mapping):
+                        parsed_args = dict(raw_args)
+                    elif isinstance(raw_args, str) and raw_args.strip():
+                        try:
+                            maybe_obj = json.loads(raw_args)
+                            if isinstance(maybe_obj, Mapping):
+                                parsed_args = dict(maybe_obj)
+                        except json.JSONDecodeError:
+                            parsed_args = {}
+
+                    t_step_id = f"tool_r{round_idx}_{tc_idx}"
+                    arg_summary = _summarize_tool_args(parsed_args)
+                    tool_label = f"只读工具：{tool_name or '未知'}"
+                    _upsert_step(trace, on_step, t_step_id, tool_label, "running", arg_summary or "执行中…")
+                    t_t0 = time.monotonic()
+                    fn = active_tools.get(tool_name)
+                    if fn is None:
+                        tool_result_text = json.dumps({"ok": False, "error": f"未知或禁止的工具: {tool_name}"}, ensure_ascii=False)
+                        _upsert_step(trace, on_step, t_step_id, tool_label, "error", f"不在白名单中: {tool_name}", int((time.monotonic() - t_t0) * 1000))
+                    else:
+                        try:
+                            out = fn(parsed_args)
+                            tool_result_text = json.dumps(out, ensure_ascii=False, default=str)
+                            if len(tool_result_text) > MAX_TOOL_RESULT_CHARS:
+                                tool_result_text = tool_result_text[:MAX_TOOL_RESULT_CHARS] + "…（结果已截断）"
+                            t_ms = int((time.monotonic() - t_t0) * 1000)
+                            preview = f"{arg_summary} → 返回 {len(tool_result_text)} 字符" if arg_summary else f"返回 {len(tool_result_text)} 字符"
+                            _upsert_step(trace, on_step, t_step_id, tool_label, "done", preview, t_ms)
+                        except Exception as tool_exc:
+                            t_ms = int((time.monotonic() - t_t0) * 1000)
+                            err_msg = str(tool_exc)[:160]
+                            tool_result_text = json.dumps({"ok": False, "error": err_msg}, ensure_ascii=False)
+                            _upsert_step(trace, on_step, t_step_id, tool_label, "error", err_msg, t_ms)
+
+                    conversation.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": tool_result_text,
+                        }
+                    )
+                continue
+
+            if not round_content:
+                _upsert_step(trace, on_step, step_id, step_label, "error", "模型返回空内容", r_ms)
+                raise RuntimeError("模型返回空内容")
+
+            final_content = round_content
+            summary = f"输出 {len(final_content)} 字" + (" · 含思考过程" if round_reasoning else "")
+            _upsert_step(trace, on_step, step_id, "模型生成分析结论", "done", summary, r_ms)
+            break
+
+        if not final_content:
+            raise RuntimeError("达到最大工具调用轮次仍未产出最终回答")
+
+        reasoning_text = "\n\n".join(reasoning_parts)
+        if len(reasoning_text) > MAX_REASONING_CHARS:
+            reasoning_text = reasoning_text[:MAX_REASONING_CHARS] + "\n…（思考过程过长已截断）"
+        return {
+            "reply": final_content,
+            "mode": "llm",
+            "model": final_model,
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            "reasoning": reasoning_text,
+            "trace": trace,
             "stats_snapshot": stats_ctx,
         }
     except Exception as exc:
         reason = f"内网模型调用失败（{str(exc)[:120]}）"
+        _upsert_step(trace, on_step, "fallback", "切换本地确定性统计报告", "done", reason, int((time.monotonic() - t0) * 1000))
         return {
-            "reply": _build_deterministic_reply(stats_ctx, last_user_q, reason),
+            "reply": _build_deterministic_reply(stats_ctx, last_user_q, reason, has_api_key=has_key),
             "mode": "fallback",
             "model": "local-deterministic-stats",
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
             "fallback_reason": reason,
+            "reasoning": "\n\n".join(reasoning_parts)[:MAX_REASONING_CHARS],
+            "trace": trace,
             "stats_snapshot": stats_ctx,
         }
 
@@ -804,7 +1124,8 @@ def parse_screenshot_config(
         raise ValueError("仅支持 PNG / JPEG / WEBP 格式的 Base64 截图")
 
     conf = dict(cfg) if cfg is not None else load_config()
-    if not str(conf.get("api_key") or "").strip() and transport is None:
+    has_key = bool(str(conf.get("api_key") or "").strip())
+    if not has_key and transport is None:
         raise ValueError("尚未配置本地 LLM API Key，请先在「🔔 预警/源 → 本地 LLM 设置」中填写并测试连通")
     base_url = validate_local_base_url(str(conf.get("base_url") or ""))
     vision_model = str(conf.get("vision_model") or conf.get("model") or DEFAULT_MODEL).strip()
@@ -845,7 +1166,7 @@ def parse_screenshot_config(
         f"{base_url}/chat/completions",
         _build_auth_headers(conf),
         req_body,
-        max(60.0, float(conf.get("timeout_sec") or DEFAULT_TIMEOUT_SEC)),
+        max(5.0, min(MAX_TIMEOUT_SEC, float(conf.get("timeout_sec") or DEFAULT_TIMEOUT_SEC))),
     )
     if status == 401:
         raise ValueError("内网模型认证失败（HTTP 401），请检查 API Key")
