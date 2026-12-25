@@ -7,12 +7,18 @@
 China A-Share AI Quant Dashboard powered by **Kronos K-Line Foundation Model**, **TradingView Lightweight Charts**, **Qlib Factors**, **HRP Portfolio Optimization**, **QuantStats**, **DuckDB/SQLite**, and **Local Sim Portfolio**
 
 <p>
+  <a href="https://freetrymyleft.github.io/ashare-ai-quant/"><img alt="Live Demo" src="https://img.shields.io/badge/%F0%9F%9A%80_Live_Demo-%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-FF5A4E?style=for-the-badge" /></a>
+</p>
+
+<p>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white" />
   <img alt="Dependencies" src="https://img.shields.io/badge/Core_Deps-Stdlib_%2B_NumPy-0A9396" />
   <img alt="Kronos" src="https://img.shields.io/badge/Kronos-MPS_%2F_CUDA_%2F_CPU-F59E0B" />
   <img alt="Tests" src="https://img.shields.io/badge/Unit_Tests-334_Passing-22C55E" />
   <img alt="Privacy" src="https://img.shields.io/badge/Mode-Local--First_%26_No_Broker-6366F1" />
 </p>
+
+<sub>在线体验基于脱敏公开市场快照，零登录直接交互（持仓与模拟仓均为虚构演示数据，不连实盘）。</sub>
 
 <p>
   <a href="#为什么选择-ashare-ai-quant">核心亮点</a> ·
