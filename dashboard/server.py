@@ -530,7 +530,56 @@ def handle_ladder(_params: dict[str, list[str]], refresh: bool) -> Any:
 
 def handle_hot(params: dict[str, list[str]], refresh: bool) -> Any:
     limit = validate_int(params.get("limit", [None])[0], default=50, min_val=1, max_val=100)
-    return run_cli(["special", "hot-stock", "--limit", str(limit)], ttl=20, refresh=refresh)
+    raw = run_cli(["special", "hot-stock", "--limit", str(limit)], ttl=20, refresh=refresh)
+    result = dict(raw or {})
+    items = [dict(x) for x in (result.get("item") or []) if isinstance(x, dict)]
+    codes = [str(x.get("thscode") or "").strip().upper() for x in items if x.get("thscode")]
+
+    flows: dict[str, dict[str, Any]] = {}
+    if codes:
+        try:
+            flows = market_intel.fetch_fund_flows_batch(codes, refresh=refresh)
+        except Exception:
+            flows = {}
+
+    main_total = 0.0
+    dark_total = 0.0
+    matched = 0
+    both_in = 0
+    dark_absorb = 0
+    both_out = 0
+    for row in items:
+        code = str(row.get("thscode") or "").strip().upper()
+        fl = flows.get(code)
+        if fl:
+            row.update(fl)
+            matched += 1
+            if fl.get("main_net") is not None:
+                main_total += float(fl["main_net"])
+            if fl.get("dark_net") is not None:
+                dark_total += float(fl["dark_net"])
+            sig = fl.get("flow_signal")
+            if sig == "明暗共振流入":
+                both_in += 1
+            elif sig == "明出暗吸":
+                dark_absorb += 1
+            elif sig == "明暗共振流出":
+                both_out += 1
+        else:
+            row.setdefault("flow_signal", "待刷新")
+            row.setdefault("flow_tone", "flat")
+
+    result["item"] = items
+    result["flow_summary"] = {
+        "matched_count": matched,
+        "main_net_total": round(main_total, 2),
+        "dark_net_total": round(dark_total, 2),
+        "both_in_count": both_in,
+        "dark_absorb_count": dark_absorb,
+        "both_out_count": both_out,
+    }
+    result["dark_flow_note"] = market_intel.DARK_FLOW_NOTE
+    return result
 
 
 def handle_dragon_tiger(params: dict[str, list[str]], refresh: bool) -> Any:
@@ -575,10 +624,10 @@ def handle_dragon_tiger(params: dict[str, list[str]], refresh: bool) -> Any:
 
 
 if __package__:
-    from . import analytics, brief_scheduler, daily_brief, kronos_forecast, local_warehouse, market_intel, market_overview, perf_metrics, portfolio_opt, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
+    from . import analytics, brief_scheduler, daily_brief, kronos_forecast, llm_assistant, local_warehouse, market_intel, market_overview, perf_metrics, portfolio_opt, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
     from .daily_picks import handle as handle_daily_picks
 else:
-    import analytics, brief_scheduler, daily_brief, kronos_forecast, local_warehouse, market_intel, market_overview, perf_metrics, portfolio_opt, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
+    import analytics, brief_scheduler, daily_brief, kronos_forecast, llm_assistant, local_warehouse, market_intel, market_overview, perf_metrics, portfolio_opt, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
     from daily_picks import handle as handle_daily_picks
 
 
@@ -1121,6 +1170,87 @@ def handle_warehouse_status(_params, _refresh):
     return local_warehouse.get_warehouse_status()
 
 
+def handle_llm_config(_params, _refresh):
+    return llm_assistant.get_public_config()
+
+
+def _collect_site_stats_for_chat(payload: dict[str, Any]) -> dict[str, Any]:
+    client_positions = payload.get("client_positions")
+    if isinstance(client_positions, list) and client_positions:
+        positions = client_positions
+    else:
+        try:
+            positions = (handle_holdings({}, False) or {}).get("positions") or []
+        except Exception:
+            positions = []
+
+    watchlist = payload.get("client_watchlist") if isinstance(payload.get("client_watchlist"), list) else []
+    risk_plans = payload.get("risk_plans") if isinstance(payload.get("risk_plans"), dict) else {}
+
+    pos_codes = [str(p.get("thscode") or "").strip().upper() for p in positions if isinstance(p, dict) and p.get("thscode")]
+    cur_code = str(payload.get("current_code") or "").strip().upper()
+    quote_codes = list(dict.fromkeys([c for c in pos_codes + ([cur_code] if cur_code else []) if c]))
+    quote_map: dict[str, dict[str, Any]] = {}
+    if quote_codes:
+        try:
+            quote_map = _fetch_fast_quotes(quote_codes, ttl=5.0, refresh=False) or {}
+        except Exception:
+            quote_map = {}
+
+    sim_view = None
+    sim_perf = None
+    try:
+        sim_view = handle_sim_account({}, False)
+        sim_perf = perf_metrics.build_sim_performance(sim_view, cli=run_cli)
+    except Exception:
+        pass
+
+    mkt_ov = None
+    try:
+        mkt_ov = handle_market_overview({}, False)
+    except Exception:
+        pass
+
+    hot_data = None
+    try:
+        hot_data = handle_hot({"limit": ["50"]}, False)
+    except Exception:
+        pass
+
+    km = kronos_forecast.load_latest_market_snapshot()
+    kh = kronos_forecast.load_latest_snapshot()
+    wh = None
+    try:
+        wh = local_warehouse.get_warehouse_status()
+    except Exception:
+        pass
+
+    current_stock = None
+    if cur_code:
+        q = quote_map.get(cur_code) or {}
+        current_stock = {
+            "thscode": cur_code,
+            "name": q.get("name") or cur_code,
+            "last_price": q.get("last_price"),
+            "pct_change": q.get("price_change_ratio_pct"),
+        }
+
+    return llm_assistant.build_site_stats_context(
+        positions=positions,
+        quote_map=quote_map,
+        risk_plans=risk_plans,
+        watchlist=watchlist,
+        sim_view=sim_view,
+        sim_perf=sim_perf,
+        market_overview=mkt_ov,
+        hot_data=hot_data,
+        kronos_market=km,
+        kronos_holdings=kh,
+        warehouse_status=wh,
+        current_stock=current_stock,
+    )
+
+
 def handle_kronos_status(_params: dict[str, list[str]], _refresh: bool) -> Any:
     return kronos_forecast.kronos_status()
 
@@ -1286,6 +1416,7 @@ API_ROUTES = {
     "/api/sim/performance": handle_sim_performance,
     "/api/scheduler/config": handle_scheduler_config,
     "/api/warehouse/status": handle_warehouse_status,
+    "/api/llm/config": handle_llm_config,
     "/api/kronos/status": handle_kronos_status,
     "/api/kronos/latest": handle_kronos_latest,
     "/api/kronos/market": handle_kronos_market,
@@ -1367,7 +1498,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if (path in ("/api/local-holdings", "/api/daily-brief", "/api/analytics/summary", "/api/scheduler/config", "/api/warehouse/status", "/api/kronos/latest") or path.startswith("/api/review")) and not self._private_view():
+        if (path in ("/api/local-holdings", "/api/daily-brief", "/api/analytics/summary", "/api/scheduler/config", "/api/warehouse/status", "/api/kronos/latest", "/api/llm/config") or path.startswith("/api/review")) and not self._private_view():
             self.send_json(403, {"ok": False, "error": "仅限本机私人看盘页"})
             return
         if (path in ("/api/daily-picks", "/api/strong-picks", "/api/pick-score", "/api/pick-ai-analysis", "/api/market-radar") or path.startswith("/api/sim/") or path.startswith("/api/alerts/") or path.startswith("/api/intel/") or path.startswith("/api/kronos/") or path == "/api/quotes/source") and self._is_cross_site_request():
@@ -1867,6 +1998,70 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             res = analytics.clear_usage()
             self.send_json(200, {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
+            return
+        if parsed.path == "/api/llm/config":
+            if not self._private_view():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
+                return
+            payload = self._parse_local_post_json(8192)
+            if payload is None:
+                return
+            try:
+                cfg = llm_assistant.save_config(payload)
+                self.send_json(200, {"ok": True, "data": cfg, "error": None, "fetched_at": now_sh_iso()})
+            except ValueError as exc:
+                self.send_json(400, {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()})
+            return
+        if parsed.path == "/api/llm/test":
+            if not self._private_view():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
+                return
+            payload = self._parse_local_post_json(4096)
+            if payload is None:
+                return
+            cfg = llm_assistant.load_config()
+            if isinstance(payload, dict):
+                if payload.get("base_url"):
+                    cfg["base_url"] = str(payload["base_url"]).strip()
+                if payload.get("api_key"):
+                    cfg["api_key"] = str(payload["api_key"]).strip()
+            res = llm_assistant.test_connection(cfg)
+            self.send_json(200, {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
+            return
+        if parsed.path == "/api/llm/chat":
+            if not self._private_view():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
+                return
+            payload = self._parse_local_post_json(131072)
+            if payload is None:
+                return
+            if not isinstance(payload, dict):
+                self.send_json(400, {"ok": False, "data": None, "error": "请求体必须为 JSON 对象", "fetched_at": now_sh_iso()})
+                return
+            messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+            stats_ctx = _collect_site_stats_for_chat(payload)
+            res = llm_assistant.chat_with_stats(messages, stats_ctx)
+            self.send_json(200, {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
+            return
+        if parsed.path == "/api/llm/parse-screenshot":
+            if not self._private_view():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
+                return
+            payload = self._parse_local_post_json(10 * 1024 * 1024)
+            if payload is None:
+                return
+            if not isinstance(payload, dict):
+                self.send_json(400, {"ok": False, "data": None, "error": "请求体必须为 JSON 对象", "fetched_at": now_sh_iso()})
+                return
+            img = str(payload.get("image") or "")
+            target = str(payload.get("target") or "auto")
+            try:
+                res = llm_assistant.parse_screenshot_config(img, target=target)
+                self.send_json(200, {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
+            except ValueError as exc:
+                self.send_json(400, {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()})
+            except Exception as exc:
+                self.send_json(502, {"ok": False, "data": None, "error": f"截图识别失败: {exc}", "fetched_at": now_sh_iso()})
             return
         if parsed.path == "/api/kronos/batch":
             if not self._private_view():

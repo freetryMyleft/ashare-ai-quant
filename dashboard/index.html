@@ -1174,6 +1174,96 @@
       flex-wrap: wrap;
       gap: 4px 10px;
     }
+    .ai-drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 1200;
+      background: rgba(2, 6, 23, 0.55);
+      display: flex;
+      justify-content: flex-end;
+    }
+    .ai-drawer {
+      width: min(460px, 100vw);
+      height: 100%;
+      background: var(--bg-card);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      box-shadow: -8px 0 32px rgba(0, 0, 0, 0.35);
+    }
+    .ai-drawer-head {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .ai-drawer-chips {
+      padding: 8px 14px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    .ai-drawer-messages {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .ai-msg {
+      padding: 9px 12px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-width: 94%;
+    }
+    .ai-msg.user {
+      align-self: flex-end;
+      background: var(--accent);
+      color: #0b0f19;
+      font-weight: 500;
+    }
+    .ai-msg.assistant {
+      align-self: flex-start;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .ai-msg-meta {
+      font-size: 10.5px;
+      color: var(--text-dim);
+      margin-bottom: 4px;
+    }
+    .ai-drawer-foot {
+      padding: 10px 14px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      background: var(--bg-elev);
+    }
+    .ai-input-row {
+      display: flex;
+      gap: 6px;
+      align-items: flex-end;
+    }
+    .ai-shot-preview {
+      margin-top: 6px;
+      padding: 8px;
+      border: 1px dashed var(--accent);
+      border-radius: 6px;
+      background: var(--bg-card);
+      font-size: 11.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
 
     .canvas-wrap {
       position: relative;
@@ -2982,6 +3072,7 @@
           <option value="30">自动: 30秒</option>
         </select>
         <button id="cmdPaletteBtn" class="btn sm num" type="button" title="打开快捷命令面板 (⌘K / Ctrl+K)">⌘K</button>
+        <button id="openAiDrawerBtn" class="btn sm primary" type="button" title="全站数据统计分析对话与截图识图配置">🤖 AI 助手</button>
         <button id="openAlertSettingsBtn" class="btn sm" type="button" title="配置行情数据源与止损止盈提醒">🔔 预警/源</button>
         <button id="openAnalyticsBtn" class="btn sm" type="button" title="查看各功能使用热度统计（本地埋点）">📊 统计</button>
         <button id="refreshBtn" class="btn primary" type="button">刷新当前页</button>
@@ -3171,10 +3262,30 @@
     <!-- 4. 热股榜 -->
     <section id="tab-hot" class="tab-panel">
       <div id="hotError"></div>
+      <div id="hotSummary" class="summary-row"></div>
       <div class="card">
         <div class="card-header">
-          <strong>同花顺全市场热股榜 Top 50</strong>
+          <div>
+            <strong>实时热点股票 · 热力值与明暗资金流 Top 50</strong>
+            <div id="hotFlowNote" class="brand-sub" style="margin-top:3px;">融合同花顺实时热力值与东方财富明盘主力（超大单+大单）/ 暗盘（中单拆单代理）资金流</div>
+          </div>
           <span id="hotTime" class="status-pill num">时间: --</span>
+        </div>
+        <div class="filter-bar" style="flex-wrap:wrap;gap:8px;">
+          <input id="hotFilterInput" class="filter-input" type="text" placeholder="筛选股票名称或代码..." style="max-width:200px;" />
+          <select id="hotSortSelect" class="kronos-select" title="排序字段">
+            <option value="rank" selected>按热力值排序</option>
+            <option value="main_in">按明盘净流入降序</option>
+            <option value="main_out">按明盘净流出排序</option>
+            <option value="dark_in">按暗盘净流入降序</option>
+            <option value="dark_out">按暗盘净流出排序</option>
+          </select>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn sm active hot-sig-btn" data-hot-sig="ALL">全部</button>
+            <button type="button" class="btn sm hot-sig-btn" data-hot-sig="明暗共振流入">明暗共振流入</button>
+            <button type="button" class="btn sm hot-sig-btn" data-hot-sig="明出暗吸">明出暗吸</button>
+            <button type="button" class="btn sm hot-sig-btn" data-hot-sig="明暗共振流出">明暗共振流出</button>
+          </div>
         </div>
         <div class="table-wrap">
           <table>
@@ -3183,7 +3294,11 @@
                 <th>排名</th>
                 <th>趋势</th>
                 <th>股票</th>
-                <th>热度值</th>
+                <th>实时热力值</th>
+                <th>现价 / 涨跌</th>
+                <th>明盘主力流入流出</th>
+                <th>暗盘/隐性流入流出</th>
+                <th>资金信号</th>
               </tr>
             </thead>
             <tbody id="hotBody"></tbody>
@@ -3331,6 +3446,7 @@
               <option value="Kronos-base">Base</option>
             </select>
             <button id="watchKronosBtn" class="btn sm primary" type="button">Kronos 自选预测</button>
+            <button id="watchShotImportBtn" class="btn sm" type="button" title="上传或粘贴自选股截图自动识别导入">📷 截图导入</button>
             <button id="toggleImportBtn" class="btn sm primary" type="button">批量导入</button>
             <button id="copyWatchBtn" class="btn sm" type="button">复制代码</button>
             <span id="watchTime" class="status-pill num">时间: --</span>
@@ -3482,6 +3598,7 @@
               <option value="Kronos-base">Base</option>
             </select>
             <button id="posKronosBtn" class="btn sm primary" type="button">Kronos 持仓预测</button>
+            <button id="posShotImportBtn" class="btn sm" type="button" title="上传或粘贴券商持仓截图自动识别导入">📷 截图导入</button>
             <button id="syncArchivePosBtn" class="btn sm primary" type="button">同步本机档案</button>
             <button id="exportPosBtn" class="btn sm" type="button">导出 JSON 备份</button>
             <button id="importPosBtn" class="btn sm" type="button">导入 JSON 恢复</button>
@@ -4256,6 +4373,21 @@
           </div>
           <div id="schedStatus" class="alert-stats-bar num">正在读取定时任务状态...</div>
         </div>
+        <div class="alert-setting-section" style="border-top:1px solid var(--border);padding-top:10px;margin-top:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <strong>本地 / 内网 LLM 与截图识别设置</strong>
+            <button id="llmTestBtn" class="btn sm" type="button">测试连通并拉取模型</button>
+          </div>
+          <div class="brand-sub" style="margin-bottom:8px;">仅允许本机或内网私网地址（默认 <code>http://172.18.8.12:51120/v1</code>）；API Key 保存在本机且脱敏不回显。</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <label class="form-field"><span>Base URL</span><input id="llmBaseUrlInput" class="form-input num" type="text" placeholder="http://172.18.8.12:51120/v1" /></label>
+            <label class="form-field"><span>API Key（留空保持不变）</span><input id="llmApiKeyInput" class="form-input num" type="password" placeholder="sk-..." autocomplete="off" /></label>
+            <label class="form-field"><span>对话模型</span><input id="llmModelInput" class="form-input num" list="llmModelsDatalist" type="text" placeholder="Qwen4-35B-A3B" /></label>
+            <label class="form-field"><span>识图模型（留空复用对话模型）</span><input id="llmVisionModelInput" class="form-input num" list="llmModelsDatalist" type="text" placeholder="留空复用对话模型" /></label>
+          </div>
+          <datalist id="llmModelsDatalist"></datalist>
+          <div id="llmStatusText" class="alert-stats-bar num" style="margin-top:6px;">未检测</div>
+        </div>
         <div id="alertSettingsMsg" class="brand-sub" style="min-height:18px;"></div>
 
         <div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;">
@@ -4267,6 +4399,40 @@
   </div>
 
   <div id="alertToastStack" class="alert-toast-stack" aria-live="polite"></div>
+
+  <div id="aiChatDrawerBackdrop" class="ai-drawer-backdrop" hidden>
+    <aside class="ai-drawer" role="dialog" aria-label="AI 全站统计与截图配置助手">
+      <div class="ai-drawer-head">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong>🤖 AI 统计与识图助手</strong>
+          <span id="aiDrawerModelBadge" class="kronos-badge">检测中</span>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button id="aiDrawerConfigBtn" class="btn sm" type="button">LLM设置</button>
+          <button id="aiDrawerClearBtn" class="btn sm" type="button">清空</button>
+          <button id="aiDrawerCloseBtn" class="btn sm" type="button">关闭</button>
+        </div>
+      </div>
+      <div class="ai-drawer-chips">
+        <button type="button" class="btn sm ai-quick-btn" data-ai-q="请统计分析我当前的本地持仓总成本、总市值、浮盈、集中度和防守位覆盖情况">持仓盈亏统计</button>
+        <button type="button" class="btn sm ai-quick-btn" data-ai-q="请分析 AI 模拟仓的资产、仓位占比、胜率以及 QuantStats 夏普和最大回撤">模拟仓绩效分析</button>
+        <button type="button" class="btn sm ai-quick-btn" data-ai-q="请结合今日大盘指数、涨跌家数、热股明暗资金流和 Kronos 大盘预演做客观汇总">大盘与资金流汇总</button>
+        <button type="button" class="btn sm ai-quick-btn" data-ai-q="请排查我持仓中未设防守位或已经跌破防守位的标的，做客观风控统计">持仓风控体检</button>
+      </div>
+      <div id="aiDrawerMessages" class="ai-drawer-messages">
+        <div class="ai-msg assistant">你可以直接问我任何全站数据统计问题（持仓、模拟仓、绩效、大盘、热股明暗资金流、Kronos 预演、SQL 数仓）。<br/>也可以直接点击下方「📷 传截图」或按 <strong>Ctrl/Cmd+V</strong> 粘贴券商持仓/自选截图，识别核对后一键导入配置。</div>
+      </div>
+      <div class="ai-drawer-foot">
+        <div id="aiShotTargetHint" class="brand-sub" hidden></div>
+        <div class="ai-input-row">
+          <input id="aiShotFileInput" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+          <button id="aiShotUploadBtn" class="btn sm" type="button" title="上传截图识别持仓/自选/设置">📷 传截图</button>
+          <textarea id="aiChatInput" class="form-input" rows="2" placeholder="输入统计问题，或直接 Ctrl/Cmd+V 粘贴持仓/自选截图..." style="flex:1;resize:none;font-size:12.5px;"></textarea>
+          <button id="aiChatSendBtn" class="btn sm primary" type="button">发送</button>
+        </div>
+      </div>
+    </aside>
+  </div>
 
   <div id="cmdPaletteModal" class="ai-modal-backdrop" hidden>
     <div class="ai-modal-card" role="dialog" aria-modal="true" aria-label="快捷命令面板">
@@ -5803,7 +5969,115 @@
       });
     }
 
-    // ---------- 4. 热股榜 ----------
+    // ---------- 4. 热股榜（热力值 + 明盘主力流 + 暗盘中单代理流） ----------
+    let hotItemsCache = [];
+    let hotSortMode = "rank";
+    let hotSignalFilter = "ALL";
+
+    function fmtSignedFlow(val) {
+      if (val === null || val === undefined || !Number.isFinite(Number(val))) return { text: "--", cls: "" };
+      const n = Number(val);
+      const abs = Math.abs(n);
+      const sign = n > 0 ? "+" : n < 0 ? "-" : "";
+      const cls = n > 0 ? "up" : n < 0 ? "down" : "";
+      if (abs >= 1e8) return { text: `${sign}${(abs / 1e8).toFixed(2)}亿`, cls };
+      if (abs >= 1e4) return { text: `${sign}${(abs / 1e4).toFixed(0)}万`, cls };
+      return { text: `${sign}${abs.toFixed(0)}`, cls };
+    }
+
+    function renderHotTable() {
+      const tbody = document.getElementById("hotBody");
+      if (!tbody) return;
+      const kw = (document.getElementById("hotFilterInput")?.value || "").trim().toLowerCase();
+      let list = hotItemsCache.slice();
+      if (kw) {
+        list = list.filter((x) =>
+          String(x.name || "").toLowerCase().includes(kw) ||
+          String(x.thscode || "").toLowerCase().includes(kw)
+        );
+      }
+      if (hotSignalFilter !== "ALL") {
+        list = list.filter((x) => x.flow_signal === hotSignalFilter);
+      }
+      const numOr = (v, fallback) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Number(v) : fallback);
+      if (hotSortMode === "main_in") list.sort((a, b) => numOr(b.main_net, -1e18) - numOr(a.main_net, -1e18));
+      else if (hotSortMode === "main_out") list.sort((a, b) => numOr(a.main_net, 1e18) - numOr(b.main_net, 1e18));
+      else if (hotSortMode === "dark_in") list.sort((a, b) => numOr(b.dark_net, -1e18) - numOr(a.dark_net, -1e18));
+      else if (hotSortMode === "dark_out") list.sort((a, b) => numOr(a.dark_net, 1e18) - numOr(b.dark_net, 1e18));
+      else list.sort((a, b) => numOr(a.rank, 9999) - numOr(b.rank, 9999));
+
+      if (!list.length) {
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-box">当前筛选条件下暂无热点股票</td></tr>`;
+        return;
+      }
+      const maxHeat = Math.max(1, ...hotItemsCache.map((x) => Number(x.heat || 0) || 0));
+      tbody.innerHTML = list
+        .map((x) => {
+          let trend = `<span class="badge">持平</span>`;
+          if (x.rank_trend === "up" || Number(x.rank_change) > 0) {
+            trend = `<span class="badge up num">↑ ${esc(Math.abs(Number(x.rank_change || 0)))}</span>`;
+          } else if (x.rank_trend === "down" || Number(x.rank_change) < 0) {
+            trend = `<span class="badge down num">↓ ${esc(Math.abs(Number(x.rank_change || 0)))}</span>`;
+          }
+          const heatVal = Number(x.heat || 0);
+          const heatPct = heatVal > 0 ? Math.max(4, Math.min(100, (heatVal / maxHeat) * 100)) : 0;
+          const heatText = heatVal >= 10000 ? `${(heatVal / 10000).toFixed(1)}万` : (x.heat || "--");
+          const pxCls = colorClass(x.pct_change);
+          const mainF = fmtSignedFlow(x.main_net);
+          const darkF = fmtSignedFlow(x.dark_net);
+          const mainPct = x.main_net_pct !== null && x.main_net_pct !== undefined ? `${Number(x.main_net_pct) > 0 ? "+" : ""}${Number(x.main_net_pct).toFixed(1)}%` : "--";
+          const darkPct = x.dark_net_pct !== null && x.dark_net_pct !== undefined ? `${Number(x.dark_net_pct) > 0 ? "+" : ""}${Number(x.dark_net_pct).toFixed(1)}%` : "--";
+          const tone = x.flow_tone || "flat";
+          const sigCls = tone === "bull" ? "bull" : tone === "bear" ? "bear" : "neutral";
+          const superText = x.super_net !== null && x.super_net !== undefined ? `超大 ${fmtSignedFlow(x.super_net).text}` : "";
+          const bigText = x.big_net !== null && x.big_net !== undefined ? `大 ${fmtSignedFlow(x.big_net).text}` : "";
+          const subMain = [superText, bigText].filter(Boolean).join(" / ");
+          return `
+            <tr class="clickable" data-code="${esc(x.thscode)}" data-name="${esc(x.name)}">
+              <td class="num"><strong>#${esc(x.rank)}</strong></td>
+              <td>${trend}</td>
+              <td><strong>${esc(x.name)}</strong> <span class="stock-code num">${esc(x.thscode)}</span></td>
+              <td class="num" style="min-width:118px;">
+                <div>${esc(heatText)}</div>
+                <div style="height:4px;background:var(--bg-elev);border-radius:99px;overflow:hidden;margin-top:4px;">
+                  <div style="width:${heatPct.toFixed(1)}%;height:100%;background:linear-gradient(90deg,var(--accent),var(--up));"></div>
+                </div>
+              </td>
+              <td class="num">
+                <div>${x.last_price !== undefined && x.last_price !== null ? fmtPrice(x.last_price, x.thscode) : "--"}</div>
+                <div class="${pxCls}" style="font-size:11.5px;">${x.pct_change !== undefined && x.pct_change !== null ? signPrefix(x.pct_change) + fmtNum(x.pct_change, 2) + "%" : "--"}</div>
+              </td>
+              <td class="num">
+                <div class="${mainF.cls}"><strong>${esc(mainF.text)}</strong> <span style="font-size:11px;opacity:0.85;">(${esc(mainPct)})</span></div>
+                ${subMain ? `<div class="brand-sub" style="font-size:10.5px;">${esc(subMain)}</div>` : ""}
+              </td>
+              <td class="num">
+                <div class="${darkF.cls}"><strong>${esc(darkF.text)}</strong> <span style="font-size:11px;opacity:0.85;">(${esc(darkPct)})</span></div>
+                <div class="brand-sub" style="font-size:10.5px;">中单拆单代理</div>
+              </td>
+              <td><span class="kronos-action-pill ${sigCls}">${esc(x.flow_signal || "待刷新")}</span></td>
+            </tr>`;
+        })
+        .join("");
+      tbody.querySelectorAll("tr.clickable").forEach((tr) => {
+        tr.addEventListener("click", () => openStock(tr.dataset.code, tr.dataset.name));
+      });
+    }
+
+    document.getElementById("hotFilterInput")?.addEventListener("input", renderHotTable);
+    document.getElementById("hotSortSelect")?.addEventListener("change", (e) => {
+      hotSortMode = e.target.value || "rank";
+      renderHotTable();
+    });
+    document.querySelectorAll(".hot-sig-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".hot-sig-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        hotSignalFilter = btn.dataset.hotSig || "ALL";
+        renderHotTable();
+      });
+    });
+
     async function loadHot(refresh = false, opts = {}) {
       const silent = Boolean(opts && opts.silent);
       if (!silent) showError("hotError", null);
@@ -5811,32 +6085,24 @@
         const data = await apiGet(`/api/hot?limit=50${refresh ? "&refresh=1" : ""}`, { silent });
         state.loadedTabs.add("hot");
         document.getElementById("hotTime").textContent = `时间: ${fmtTs(data.timestamp)}`;
-        const items = data.item || [];
-        const tbody = document.getElementById("hotBody");
-        if (!items.length) {
-          tbody.innerHTML = `<tr><td colspan="4" class="empty-box">暂无热股数据</td></tr>`;
-          return;
+        if (data.dark_flow_note) {
+          const noteEl = document.getElementById("hotFlowNote");
+          if (noteEl) noteEl.textContent = data.dark_flow_note;
         }
-        tbody.innerHTML = items
-          .map((x) => {
-            let trend = `<span class="badge">持平</span>`;
-            if (x.rank_trend === "up" || Number(x.rank_change) > 0) {
-              trend = `<span class="badge up num">↑ ${esc(Math.abs(Number(x.rank_change || 0)))}</span>`;
-            } else if (x.rank_trend === "down" || Number(x.rank_change) < 0) {
-              trend = `<span class="badge down num">↓ ${esc(Math.abs(Number(x.rank_change || 0)))}</span>`;
-            }
-            return `
-              <tr class="clickable" data-code="${esc(x.thscode)}" data-name="${esc(x.name)}">
-                <td class="num"><strong>#${esc(x.rank)}</strong></td>
-                <td>${trend}</td>
-                <td><strong>${esc(x.name)}</strong> <span class="stock-code num">${esc(x.thscode)}</span></td>
-                <td class="num">${esc(x.heat || "--")}</td>
-              </tr>`;
-          })
-          .join("");
-        tbody.querySelectorAll("tr.clickable").forEach((tr) => {
-          tr.addEventListener("click", () => openStock(tr.dataset.code, tr.dataset.name));
-        });
+        const fs = data.flow_summary || {};
+        const mainTot = fmtSignedFlow(fs.main_net_total);
+        const darkTot = fmtSignedFlow(fs.dark_net_total);
+        const sumEl = document.getElementById("hotSummary");
+        if (sumEl) {
+          sumEl.innerHTML = `
+            <div class="summary-card"><div class="label">热股明盘主力净流（${fs.matched_count ?? 0} 只）</div><div class="value num ${mainTot.cls}">${esc(mainTot.text)}</div></div>
+            <div class="summary-card"><div class="label">热股暗盘/中单净流</div><div class="value num ${darkTot.cls}">${esc(darkTot.text)}</div></div>
+            <div class="summary-card"><div class="label">明暗共振流入</div><div class="value num up">${fs.both_in_count ?? 0} 家</div></div>
+            <div class="summary-card"><div class="label">明出暗吸（留意异动）</div><div class="value num" style="color:var(--warn);">${fs.dark_absorb_count ?? 0} 家</div></div>
+          `;
+        }
+        hotItemsCache = Array.isArray(data.item) ? data.item : [];
+        renderHotTable();
       } catch (err) {
         showError("hotError", err);
       }
@@ -15348,6 +15614,327 @@
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) loadMarketMood();
     });
+
+    // ---------- 本地/内网 LLM 全站统计对话 & 截图识图配置 ----------
+    let aiChatHistory = [];
+    let aiChatBusy = false;
+    let aiShotTarget = "auto";
+    let aiPendingConfig = null;
+
+    const aiBackdrop = document.getElementById("aiChatDrawerBackdrop");
+    const aiMsgsEl = document.getElementById("aiDrawerMessages");
+    const aiInputEl = document.getElementById("aiChatInput");
+    const aiBadgeEl = document.getElementById("aiDrawerModelBadge");
+    const aiShotHintEl = document.getElementById("aiShotTargetHint");
+
+    function appendAiMsg(role, text, metaText) {
+      if (!aiMsgsEl) return null;
+      const div = document.createElement("div");
+      div.className = `ai-msg ${role}`;
+      if (metaText) {
+        const m = document.createElement("div");
+        m.className = "ai-msg-meta num";
+        m.textContent = metaText;
+        div.append(m);
+      }
+      const body = document.createElement("div");
+      body.textContent = text;
+      div.append(body);
+      aiMsgsEl.append(div);
+      aiMsgsEl.scrollTop = aiMsgsEl.scrollHeight;
+      return div;
+    }
+
+    function appendShotPreviewCard(parsed) {
+      if (!aiMsgsEl || !parsed) return;
+      aiPendingConfig = parsed;
+      const card = document.createElement("div");
+      card.className = "ai-msg assistant";
+      const posList = Array.isArray(parsed.positions) ? parsed.positions : [];
+      const wlList = Array.isArray(parsed.watchlist) ? parsed.watchlist : [];
+      const stObj = parsed.settings || {};
+      const lines = [];
+      lines.push(`识别类型：${parsed.detected_type || "mixed"}（${parsed.model || "vision"} · ${parsed.elapsed_ms || 0}ms）`);
+      if (posList.length) {
+        lines.push(`识别到持仓 ${posList.length} 笔：`);
+        posList.forEach((p) => lines.push(`  - ${p.name || p.thscode} (${p.thscode}) ${p.shares}股 @ ${p.cost}${p.defense ? ` 防守 ${p.defense}` : ""}`));
+      }
+      if (wlList.length) lines.push(`识别到自选 ${wlList.length} 只：${wlList.join(", ")}`);
+      const stPairs = [];
+      if (stObj.initial_cash) stPairs.push(`初始资金 ${stObj.initial_cash}`);
+      if (stObj.auto_refresh_sec !== null && stObj.auto_refresh_sec !== undefined) stPairs.push(`刷新 ${stObj.auto_refresh_sec}s`);
+      if (stObj.theme) stPairs.push(`主题 ${stObj.theme}`);
+      if (stObj.defense_plans && Object.keys(stObj.defense_plans).length) stPairs.push(`防守位 ${Object.keys(stObj.defense_plans).length} 项`);
+      if (stPairs.length) lines.push(`识别到设置：${stPairs.join(" / ")}`);
+      if (parsed.notes) lines.push(`说明：${parsed.notes}`);
+      if (!posList.length && !wlList.length && !stPairs.length) {
+        lines.push("未提取到有效结构化条目，请换一张更清晰的截图重试。");
+      }
+
+      const txt = document.createElement("div");
+      txt.textContent = lines.join("\n");
+      card.append(txt);
+
+      const actRow = document.createElement("div");
+      actRow.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;";
+      if (posList.length) {
+        const bPos = document.createElement("button");
+        bPos.type = "button";
+        bPos.className = "btn sm primary";
+        bPos.textContent = `写入本地持仓 (${posList.length}笔)`;
+        bPos.onclick = () => {
+          const map = new Map((state.positions || []).map((p) => [String(p.thscode).toUpperCase(), { ...p }]));
+          for (const p of posList) {
+            const code = String(p.thscode).toUpperCase();
+            map.set(code, { thscode: code, name: p.name || code, shares: Number(p.shares), cost: Number(p.cost), note: p.note || "截图导入", updatedAt: Date.now() });
+            if (p.defense && Number(p.defense) > 0) setRiskPlan(code, Number(p.defense));
+          }
+          state.positions = Array.from(map.values());
+          savePositions();
+          loadPositionsView(true);
+          appendAiMsg("assistant", `已将 ${posList.length} 笔识别结果合并写入「本地持仓」。`);
+        };
+        actRow.append(bPos);
+      }
+      if (wlList.length) {
+        const bWl = document.createElement("button");
+        bWl.type = "button";
+        bWl.className = "btn sm primary";
+        bWl.textContent = `合并加入自选 (${wlList.length}只)`;
+        bWl.onclick = () => {
+          let added = 0;
+          for (const c of wlList) {
+            if (!state.watchlist.includes(c)) {
+              state.watchlist.push(c);
+              added += 1;
+            }
+          }
+          saveWatchlist();
+          loadWatchlist(false);
+          appendAiMsg("assistant", `已新增 ${added} 只自选股（跳过重复 ${wlList.length - added} 只）。`);
+        };
+        actRow.append(bWl);
+      }
+      if (stPairs.length) {
+        const bSt = document.createElement("button");
+        bSt.type = "button";
+        bSt.className = "btn sm";
+        bSt.textContent = "应用识别设置";
+        bSt.onclick = () => {
+          if (stObj.theme && typeof applyDashboardTheme === "function") applyDashboardTheme(stObj.theme);
+          if (stObj.auto_refresh_sec !== null && stObj.auto_refresh_sec !== undefined) {
+            const arSel = document.getElementById("autoRefreshSelect");
+            if (arSel) { arSel.value = String(stObj.auto_refresh_sec); arSel.dispatchEvent(new Event("change")); }
+          }
+          if (stObj.defense_plans) {
+            for (const [k, v] of Object.entries(stObj.defense_plans)) setRiskPlan(k, Number(v));
+          }
+          appendAiMsg("assistant", `已应用识别设置：${stPairs.join(" / ")}。`);
+        };
+        actRow.append(bSt);
+      }
+      if (actRow.childNodes.length) card.append(actRow);
+      aiMsgsEl.append(card);
+      aiMsgsEl.scrollTop = aiMsgsEl.scrollHeight;
+    }
+
+    async function loadLlmConfigUi() {
+      if (REVIEW_MODE) return;
+      try {
+        const res = await fetch("/api/llm/config", { headers: { "X-Dashboard-View": "private" }, cache: "no-store" });
+        if (!res.ok) return;
+        const body = await res.json().catch(() => null);
+        const cfg = body && body.ok ? body.data : null;
+        if (!cfg) return;
+        const u = document.getElementById("llmBaseUrlInput");
+        const k = document.getElementById("llmApiKeyInput");
+        const m = document.getElementById("llmModelInput");
+        const vm = document.getElementById("llmVisionModelInput");
+        const st = document.getElementById("llmStatusText");
+        if (u) u.value = cfg.base_url || "http://172.18.8.12:51120/v1";
+        if (k) k.placeholder = cfg.has_api_key ? `已绑定 ${cfg.api_key_masked}（留空保持不变）` : "请填写 API Key";
+        if (m) m.value = cfg.model || "Qwen4-35B-A3B";
+        if (vm) vm.value = cfg.vision_model || "";
+        if (st) st.textContent = cfg.has_api_key ? `已配置 Key（${cfg.api_key_masked}）· ${cfg.base_url}` : `尚未配置 API Key（对话自动降级本地统计报告）`;
+        if (aiBadgeEl) aiBadgeEl.textContent = cfg.has_api_key ? `${cfg.model}` : "本地统计模式";
+      } catch {}
+    }
+
+    function openAiDrawer(target = "auto") {
+      if (REVIEW_MODE || !aiBackdrop) return;
+      aiShotTarget = target;
+      aiBackdrop.hidden = false;
+      if (aiShotHintEl) {
+        if (target === "positions") {
+          aiShotHintEl.hidden = false;
+          aiShotHintEl.textContent = "当前识图目标：本地持仓（上传或 Ctrl/Cmd+V 粘贴券商持仓截图）";
+        } else if (target === "watchlist") {
+          aiShotHintEl.hidden = false;
+          aiShotHintEl.textContent = "当前识图目标：自选股（上传或 Ctrl/Cmd+V 粘贴自选列表截图）";
+        } else {
+          aiShotHintEl.hidden = true;
+        }
+      }
+      loadLlmConfigUi();
+      aiInputEl?.focus();
+    }
+
+    document.getElementById("openAiDrawerBtn")?.addEventListener("click", () => openAiDrawer("auto"));
+    document.getElementById("posShotImportBtn")?.addEventListener("click", () => openAiDrawer("positions"));
+    document.getElementById("watchShotImportBtn")?.addEventListener("click", () => openAiDrawer("watchlist"));
+    document.getElementById("aiDrawerCloseBtn")?.addEventListener("click", () => { if (aiBackdrop) aiBackdrop.hidden = true; });
+    aiBackdrop?.addEventListener("click", (e) => { if (e.target === aiBackdrop) aiBackdrop.hidden = true; });
+    document.getElementById("aiDrawerConfigBtn")?.addEventListener("click", () => {
+      if (aiBackdrop) aiBackdrop.hidden = true;
+      document.getElementById("openAlertSettingsBtn")?.click();
+    });
+    document.getElementById("aiDrawerClearBtn")?.addEventListener("click", () => {
+      aiChatHistory = [];
+      if (aiMsgsEl) aiMsgsEl.innerHTML = `<div class="ai-msg assistant">对话已清空。可以直接提问全站数据统计，或上传/粘贴截图识别配置。</div>`;
+    });
+
+    async function sendAiChat(question) {
+      const q = String(question || "").trim();
+      if (!q || aiChatBusy) return;
+      aiChatBusy = true;
+      const sendBtn = document.getElementById("aiChatSendBtn");
+      if (sendBtn) { sendBtn.disabled = true; sendBtn.textContent = "分析中..."; }
+      appendAiMsg("user", q);
+      aiChatHistory.push({ role: "user", content: q });
+      if (aiInputEl) aiInputEl.value = "";
+      try {
+        const res = await privateApiPostJson("/api/llm/chat", {
+          messages: aiChatHistory.slice(-12),
+          current_code: state.currentCode || "",
+          client_positions: state.positions || [],
+          client_watchlist: state.watchlist || [],
+          risk_plans: state.riskPlans || {},
+        });
+        const reply = (res && res.reply) || "未返回内容";
+        aiChatHistory.push({ role: "assistant", content: reply });
+        const meta = `${res?.mode === "llm" ? res.model : "本地统计引擎"} · ${res?.elapsed_ms ?? 0}ms`;
+        appendAiMsg("assistant", reply, meta);
+        if (aiBadgeEl) aiBadgeEl.textContent = res?.mode === "llm" ? (res.model || "LLM") : "本地统计模式";
+      } catch (err) {
+        appendAiMsg("assistant", `请求失败：${err.message || err}`);
+      } finally {
+        aiChatBusy = false;
+        if (sendBtn) { sendBtn.disabled = false; sendBtn.textContent = "发送"; }
+      }
+    }
+
+    document.getElementById("aiChatSendBtn")?.addEventListener("click", () => sendAiChat(aiInputEl?.value));
+    aiInputEl?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendAiChat(aiInputEl.value);
+      }
+    });
+    document.querySelectorAll(".ai-quick-btn").forEach((btn) => {
+      btn.addEventListener("click", () => sendAiChat(btn.dataset.aiQ));
+    });
+
+    async function handleShotFile(file) {
+      if (!file || aiChatBusy) return;
+      if (!/^image\/(png|jpeg|webp)$/i.test(file.type)) {
+        appendAiMsg("assistant", "仅支持 PNG / JPEG / WEBP 图片。");
+        return;
+      }
+      if (file.size > 6 * 1024 * 1024) {
+        appendAiMsg("assistant", "图片超过 6 MB，请压缩后再试。");
+        return;
+      }
+      aiChatBusy = true;
+      appendAiMsg("user", `[已提交截图识别：${file.name || "粘贴图片"} · 目标 ${aiShotTarget}]`);
+      try {
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("读取图片失败"));
+          reader.readAsDataURL(file);
+        });
+        const res = await privateApiPostJson("/api/llm/parse-screenshot", {
+          image: dataUrl,
+          target: aiShotTarget,
+        });
+        appendShotPreviewCard(res);
+      } catch (err) {
+        appendAiMsg("assistant", `截图识别失败：${err.message || err}`);
+      } finally {
+        aiChatBusy = false;
+      }
+    }
+
+    document.getElementById("aiShotUploadBtn")?.addEventListener("click", () => {
+      document.getElementById("aiShotFileInput")?.click();
+    });
+    document.getElementById("aiShotFileInput")?.addEventListener("change", (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (f) handleShotFile(f);
+      e.target.value = "";
+    });
+    aiInputEl?.addEventListener("paste", (e) => {
+      const items = (e.clipboardData && e.clipboardData.items) || [];
+      for (const it of items) {
+        if (it.type && it.type.startsWith("image/")) {
+          e.preventDefault();
+          const f = it.getAsFile();
+          if (f) handleShotFile(f);
+          return;
+        }
+      }
+    });
+
+    document.getElementById("llmTestBtn")?.addEventListener("click", async () => {
+      const st = document.getElementById("llmStatusText");
+      const base_url = (document.getElementById("llmBaseUrlInput")?.value || "").trim();
+      const api_key = (document.getElementById("llmApiKeyInput")?.value || "").trim();
+      if (st) st.textContent = "正在测试连通...";
+      try {
+        const res = await privateApiPostJson("/api/llm/test", { base_url, api_key });
+        if (res && res.ok) {
+          const models = Array.isArray(res.models) ? res.models : [];
+          const dl = document.getElementById("llmModelsDatalist");
+          if (dl) dl.innerHTML = models.map((m) => `<option value="${esc(m)}"></option>`).join("");
+          if (st) st.textContent = `连通成功（${res.latency_ms}ms），可用模型 ${models.length} 个：${models.slice(0, 4).join(", ")}`;
+        } else if (st) {
+          st.textContent = `连通失败：${(res && res.error) || "未知错误"}`;
+        }
+      } catch (err) {
+        if (st) st.textContent = `连通失败：${err.message || err}`;
+      }
+    });
+
+    document.getElementById("openAlertSettingsBtn")?.addEventListener("click", () => {
+      loadLlmConfigUi();
+    });
+    document.getElementById("saveAlertSettingsBtn")?.addEventListener("click", async () => {
+      if (REVIEW_MODE) return;
+      const base_url = (document.getElementById("llmBaseUrlInput")?.value || "").trim();
+      const api_key = (document.getElementById("llmApiKeyInput")?.value || "").trim();
+      const model = (document.getElementById("llmModelInput")?.value || "").trim();
+      const vision_model = (document.getElementById("llmVisionModelInput")?.value || "").trim();
+      if (!base_url) return;
+      const patch = { base_url };
+      if (model) patch.model = model;
+      patch.vision_model = vision_model;
+      if (api_key) patch.api_key = api_key;
+      try {
+        await privateApiPostJson("/api/llm/config", patch);
+        const keyInp = document.getElementById("llmApiKeyInput");
+        if (keyInp) keyInp.value = "";
+        loadLlmConfigUi();
+      } catch {}
+    });
+
+    if (REVIEW_MODE) {
+      ["openAiDrawerBtn", "posShotImportBtn", "watchShotImportBtn"].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.hidden = true;
+      });
+    } else {
+      loadLlmConfigUi();
+    }
     })();
     }
   </script>

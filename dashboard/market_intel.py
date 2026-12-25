@@ -388,3 +388,162 @@ def fetch_stock_intel(
         "timeline": timeline,
         "fetched_at": _now_sh_iso(),
     }
+
+
+DARK_FLOW_NOTE = (
+    "A 股无独立暗盘交易所，此处「暗盘/隐性流」采用东方财富实时中单（拆单吸筹/派发代理）净额估算，"
+    "与明盘主力（超大单+大单）对照参考。"
+)
+_FUND_FLOW_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_FUND_FLOW_CACHE_TTL = 15.0
+_EM_FLOW_URL = "https://push2.eastmoney.com/api/qt/ulist.np/get"
+
+
+def _thscode_to_em_secid(code: str) -> str | None:
+    raw = str(code or "").strip().upper()
+    if "." not in raw:
+        return None
+    sym, ex = raw.split(".", 1)
+    if not sym.isdigit() or len(sym) != 6:
+        return None
+    if ex == "SH":
+        return f"1.{sym}"
+    if ex in ("SZ", "BJ"):
+        return f"0.{sym}"
+    return None
+
+
+def _em_secid_to_thscode(market: Any, ticker: Any) -> str:
+    tk = str(ticker or "").strip()
+    if str(market) == "1":
+        return f"{tk}.SH"
+    if tk.startswith(("4", "8", "92")):
+        return f"{tk}.BJ"
+    return f"{tk}.SZ"
+
+
+def classify_flow_signal(main_net: float | None, dark_net: float | None) -> tuple[str, str]:
+    """根据明盘主力净额与暗盘（中单代理）净额归类资金信号。"""
+    if main_net is None or dark_net is None:
+        return ("待刷新", "flat")
+    if main_net > 0 and dark_net > 0:
+        return ("明暗共振流入", "bull")
+    if main_net < 0 and dark_net > 0:
+        return ("明出暗吸", "warn")
+    if main_net > 0 and dark_net < 0:
+        return ("明拉暗出", "neutral")
+    if main_net < 0 and dark_net < 0:
+        return ("明暗共振流出", "bear")
+    return ("资金均衡", "flat")
+
+
+def _default_em_flow_fetch(secids: list[str], timeout: float = 8.0) -> list[dict[str, Any]]:
+    import json as _json
+    import urllib.request as _req
+
+    url = (
+        f"{_EM_FLOW_URL}?fltt=2&invt=2"
+        f"&fields=f12,f13,f14,f2,f3,f6,f62,f184,f66,f72,f78,f81,f84,f87"
+        f"&secids={','.join(secids)}"
+    )
+    request = _req.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Referer": "https://data.eastmoney.com/",
+        },
+    )
+    with _req.urlopen(request, timeout=timeout) as resp:
+        payload = _json.loads(resp.read().decode("utf-8"))
+    diff = (payload.get("data") or {}).get("diff") or []
+    return diff if isinstance(diff, list) else []
+
+
+def _to_float_or_none(val: Any) -> float | None:
+    if val is None or val == "" or val == "-":
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if (num == num and abs(num) != float("inf")) else None
+
+
+def fetch_fund_flows_batch(
+    thscodes: list[str],
+    refresh: bool = False,
+    fetcher: Any | None = None,
+) -> dict[str, dict[str, Any]]:
+    """批量拉取 A 股实时明盘主力（超大单+大单）与暗盘（中单代理）资金流，15 秒内存缓存。"""
+    import time as _time
+
+    now_mono = _time.monotonic()
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for c in thscodes or []:
+        code = str(c or "").strip().upper()
+        if not code or code in seen:
+            continue
+        if _thscode_to_em_secid(code) is None:
+            continue
+        seen.add(code)
+        ordered.append(code)
+
+    if not ordered:
+        return {}
+
+    out: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    use_cache = fetcher is None and not refresh
+    if use_cache:
+        for code in ordered:
+            hit = _FUND_FLOW_CACHE.get(code)
+            if hit and hit[0] > now_mono:
+                out[code] = hit[1]
+            else:
+                missing.append(code)
+    else:
+        missing = ordered
+
+    if missing:
+        fetch_fn = fetcher or _default_em_flow_fetch
+        for i in range(0, len(missing), 40):
+            chunk = missing[i : i + 40]
+            secids = [_thscode_to_em_secid(c) for c in chunk]
+            secids = [s for s in secids if s]
+            if not secids:
+                continue
+            try:
+                rows = fetch_fn(secids)
+            except Exception:
+                rows = []
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                code = _em_secid_to_thscode(row.get("f13"), row.get("f12"))
+                main_net = _to_float_or_none(row.get("f62"))
+                super_net = _to_float_or_none(row.get("f66"))
+                big_net = _to_float_or_none(row.get("f72"))
+                dark_net = _to_float_or_none(row.get("f78"))
+                small_net = _to_float_or_none(row.get("f84"))
+                sig_label, sig_tone = classify_flow_signal(main_net, dark_net)
+                entry = {
+                    "last_price": _to_float_or_none(row.get("f2")),
+                    "pct_change": _to_float_or_none(row.get("f3")),
+                    "turnover": _to_float_or_none(row.get("f6")),
+                    "main_net": main_net,
+                    "main_net_pct": _to_float_or_none(row.get("f184")),
+                    "super_net": super_net,
+                    "big_net": big_net,
+                    "dark_net": dark_net,
+                    "dark_net_pct": _to_float_or_none(row.get("f81")),
+                    "small_net": small_net,
+                    "small_net_pct": _to_float_or_none(row.get("f87")),
+                    "flow_signal": sig_label,
+                    "flow_tone": sig_tone,
+                }
+                out[code] = entry
+                if fetcher is None:
+                    _FUND_FLOW_CACHE[code] = (now_mono + _FUND_FLOW_CACHE_TTL, entry)
+
+    return out

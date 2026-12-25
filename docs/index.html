@@ -3172,10 +3172,30 @@
     <!-- 4. 热股榜 -->
     <section id="tab-hot" class="tab-panel">
       <div id="hotError"></div>
+      <div id="hotSummary" class="summary-row"></div>
       <div class="card">
         <div class="card-header">
-          <strong>同花顺全市场热股榜 Top 50</strong>
+          <div>
+            <strong>实时热点股票 · 热力值与明暗资金流 Top 50</strong>
+            <div id="hotFlowNote" class="brand-sub" style="margin-top:3px;">融合同花顺实时热力值与东方财富明盘主力（超大单+大单）/ 暗盘（中单拆单代理）资金流</div>
+          </div>
           <span id="hotTime" class="status-pill num">时间: --</span>
+        </div>
+        <div class="filter-bar" style="flex-wrap:wrap;gap:8px;">
+          <input id="hotFilterInput" class="filter-input" type="text" placeholder="筛选股票名称或代码..." style="max-width:200px;" />
+          <select id="hotSortSelect" class="kronos-select" title="排序字段">
+            <option value="rank" selected>按热力值排序</option>
+            <option value="main_in">按明盘净流入降序</option>
+            <option value="main_out">按明盘净流出排序</option>
+            <option value="dark_in">按暗盘净流入降序</option>
+            <option value="dark_out">按暗盘净流出排序</option>
+          </select>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn sm active hot-sig-btn" data-hot-sig="ALL">全部</button>
+            <button type="button" class="btn sm hot-sig-btn" data-hot-sig="明暗共振流入">明暗共振流入</button>
+            <button type="button" class="btn sm hot-sig-btn" data-hot-sig="明出暗吸">明出暗吸</button>
+            <button type="button" class="btn sm hot-sig-btn" data-hot-sig="明暗共振流出">明暗共振流出</button>
+          </div>
         </div>
         <div class="table-wrap">
           <table>
@@ -3184,7 +3204,11 @@
                 <th>排名</th>
                 <th>趋势</th>
                 <th>股票</th>
-                <th>热度值</th>
+                <th>实时热力值</th>
+                <th>现价 / 涨跌</th>
+                <th>明盘主力流入流出</th>
+                <th>暗盘/隐性流入流出</th>
+                <th>资金信号</th>
               </tr>
             </thead>
             <tbody id="hotBody"></tbody>
@@ -4161,7 +4185,7 @@
   <footer class="footer">
     <span>数据源：同花顺金融数据服务（通过本地 CLI 登录态代理，无任何交易下单接口）</span>
     <span>页面仅用于行情数据观察与研究，不构成任何投资建议</span>
-    <a id="reviewModeLink" href="/?review=1">打开只读看盘</a>
+    <a id="reviewModeLink" href="?review=1">打开只读看盘</a>
   </footer>
 
   <div id="aiBookModal" class="ai-modal-backdrop" hidden>
@@ -5798,7 +5822,115 @@
       });
     }
 
-    // ---------- 4. 热股榜 ----------
+    // ---------- 4. 热股榜（热力值 + 明盘主力流 + 暗盘中单代理流） ----------
+    let hotItemsCache = [];
+    let hotSortMode = "rank";
+    let hotSignalFilter = "ALL";
+
+    function fmtSignedFlow(val) {
+      if (val === null || val === undefined || !Number.isFinite(Number(val))) return { text: "--", cls: "" };
+      const n = Number(val);
+      const abs = Math.abs(n);
+      const sign = n > 0 ? "+" : n < 0 ? "-" : "";
+      const cls = n > 0 ? "up" : n < 0 ? "down" : "";
+      if (abs >= 1e8) return { text: `${sign}${(abs / 1e8).toFixed(2)}亿`, cls };
+      if (abs >= 1e4) return { text: `${sign}${(abs / 1e4).toFixed(0)}万`, cls };
+      return { text: `${sign}${abs.toFixed(0)}`, cls };
+    }
+
+    function renderHotTable() {
+      const tbody = document.getElementById("hotBody");
+      if (!tbody) return;
+      const kw = (document.getElementById("hotFilterInput")?.value || "").trim().toLowerCase();
+      let list = hotItemsCache.slice();
+      if (kw) {
+        list = list.filter((x) =>
+          String(x.name || "").toLowerCase().includes(kw) ||
+          String(x.thscode || "").toLowerCase().includes(kw)
+        );
+      }
+      if (hotSignalFilter !== "ALL") {
+        list = list.filter((x) => x.flow_signal === hotSignalFilter);
+      }
+      const numOr = (v, fallback) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Number(v) : fallback);
+      if (hotSortMode === "main_in") list.sort((a, b) => numOr(b.main_net, -1e18) - numOr(a.main_net, -1e18));
+      else if (hotSortMode === "main_out") list.sort((a, b) => numOr(a.main_net, 1e18) - numOr(b.main_net, 1e18));
+      else if (hotSortMode === "dark_in") list.sort((a, b) => numOr(b.dark_net, -1e18) - numOr(a.dark_net, -1e18));
+      else if (hotSortMode === "dark_out") list.sort((a, b) => numOr(a.dark_net, 1e18) - numOr(b.dark_net, 1e18));
+      else list.sort((a, b) => numOr(a.rank, 9999) - numOr(b.rank, 9999));
+
+      if (!list.length) {
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-box">当前筛选条件下暂无热点股票</td></tr>`;
+        return;
+      }
+      const maxHeat = Math.max(1, ...hotItemsCache.map((x) => Number(x.heat || 0) || 0));
+      tbody.innerHTML = list
+        .map((x) => {
+          let trend = `<span class="badge">持平</span>`;
+          if (x.rank_trend === "up" || Number(x.rank_change) > 0) {
+            trend = `<span class="badge up num">↑ ${esc(Math.abs(Number(x.rank_change || 0)))}</span>`;
+          } else if (x.rank_trend === "down" || Number(x.rank_change) < 0) {
+            trend = `<span class="badge down num">↓ ${esc(Math.abs(Number(x.rank_change || 0)))}</span>`;
+          }
+          const heatVal = Number(x.heat || 0);
+          const heatPct = heatVal > 0 ? Math.max(4, Math.min(100, (heatVal / maxHeat) * 100)) : 0;
+          const heatText = heatVal >= 10000 ? `${(heatVal / 10000).toFixed(1)}万` : (x.heat || "--");
+          const pxCls = colorClass(x.pct_change);
+          const mainF = fmtSignedFlow(x.main_net);
+          const darkF = fmtSignedFlow(x.dark_net);
+          const mainPct = x.main_net_pct !== null && x.main_net_pct !== undefined ? `${Number(x.main_net_pct) > 0 ? "+" : ""}${Number(x.main_net_pct).toFixed(1)}%` : "--";
+          const darkPct = x.dark_net_pct !== null && x.dark_net_pct !== undefined ? `${Number(x.dark_net_pct) > 0 ? "+" : ""}${Number(x.dark_net_pct).toFixed(1)}%` : "--";
+          const tone = x.flow_tone || "flat";
+          const sigCls = tone === "bull" ? "bull" : tone === "bear" ? "bear" : "neutral";
+          const superText = x.super_net !== null && x.super_net !== undefined ? `超大 ${fmtSignedFlow(x.super_net).text}` : "";
+          const bigText = x.big_net !== null && x.big_net !== undefined ? `大 ${fmtSignedFlow(x.big_net).text}` : "";
+          const subMain = [superText, bigText].filter(Boolean).join(" / ");
+          return `
+            <tr class="clickable" data-code="${esc(x.thscode)}" data-name="${esc(x.name)}">
+              <td class="num"><strong>#${esc(x.rank)}</strong></td>
+              <td>${trend}</td>
+              <td><strong>${esc(x.name)}</strong> <span class="stock-code num">${esc(x.thscode)}</span></td>
+              <td class="num" style="min-width:118px;">
+                <div>${esc(heatText)}</div>
+                <div style="height:4px;background:var(--bg-elev);border-radius:99px;overflow:hidden;margin-top:4px;">
+                  <div style="width:${heatPct.toFixed(1)}%;height:100%;background:linear-gradient(90deg,var(--accent),var(--up));"></div>
+                </div>
+              </td>
+              <td class="num">
+                <div>${x.last_price !== undefined && x.last_price !== null ? fmtPrice(x.last_price, x.thscode) : "--"}</div>
+                <div class="${pxCls}" style="font-size:11.5px;">${x.pct_change !== undefined && x.pct_change !== null ? signPrefix(x.pct_change) + fmtNum(x.pct_change, 2) + "%" : "--"}</div>
+              </td>
+              <td class="num">
+                <div class="${mainF.cls}"><strong>${esc(mainF.text)}</strong> <span style="font-size:11px;opacity:0.85;">(${esc(mainPct)})</span></div>
+                ${subMain ? `<div class="brand-sub" style="font-size:10.5px;">${esc(subMain)}</div>` : ""}
+              </td>
+              <td class="num">
+                <div class="${darkF.cls}"><strong>${esc(darkF.text)}</strong> <span style="font-size:11px;opacity:0.85;">(${esc(darkPct)})</span></div>
+                <div class="brand-sub" style="font-size:10.5px;">中单拆单代理</div>
+              </td>
+              <td><span class="kronos-action-pill ${sigCls}">${esc(x.flow_signal || "待刷新")}</span></td>
+            </tr>`;
+        })
+        .join("");
+      tbody.querySelectorAll("tr.clickable").forEach((tr) => {
+        tr.addEventListener("click", () => openStock(tr.dataset.code, tr.dataset.name));
+      });
+    }
+
+    document.getElementById("hotFilterInput")?.addEventListener("input", renderHotTable);
+    document.getElementById("hotSortSelect")?.addEventListener("change", (e) => {
+      hotSortMode = e.target.value || "rank";
+      renderHotTable();
+    });
+    document.querySelectorAll(".hot-sig-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".hot-sig-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        hotSignalFilter = btn.dataset.hotSig || "ALL";
+        renderHotTable();
+      });
+    });
+
     async function loadHot(refresh = false, opts = {}) {
       const silent = Boolean(opts && opts.silent);
       if (!silent) showError("hotError", null);
@@ -5806,32 +5938,24 @@
         const data = await apiGet(`/api/hot?limit=50${refresh ? "&refresh=1" : ""}`, { silent });
         state.loadedTabs.add("hot");
         document.getElementById("hotTime").textContent = `时间: ${fmtTs(data.timestamp)}`;
-        const items = data.item || [];
-        const tbody = document.getElementById("hotBody");
-        if (!items.length) {
-          tbody.innerHTML = `<tr><td colspan="4" class="empty-box">暂无热股数据</td></tr>`;
-          return;
+        if (data.dark_flow_note) {
+          const noteEl = document.getElementById("hotFlowNote");
+          if (noteEl) noteEl.textContent = data.dark_flow_note;
         }
-        tbody.innerHTML = items
-          .map((x) => {
-            let trend = `<span class="badge">持平</span>`;
-            if (x.rank_trend === "up" || Number(x.rank_change) > 0) {
-              trend = `<span class="badge up num">↑ ${esc(Math.abs(Number(x.rank_change || 0)))}</span>`;
-            } else if (x.rank_trend === "down" || Number(x.rank_change) < 0) {
-              trend = `<span class="badge down num">↓ ${esc(Math.abs(Number(x.rank_change || 0)))}</span>`;
-            }
-            return `
-              <tr class="clickable" data-code="${esc(x.thscode)}" data-name="${esc(x.name)}">
-                <td class="num"><strong>#${esc(x.rank)}</strong></td>
-                <td>${trend}</td>
-                <td><strong>${esc(x.name)}</strong> <span class="stock-code num">${esc(x.thscode)}</span></td>
-                <td class="num">${esc(x.heat || "--")}</td>
-              </tr>`;
-          })
-          .join("");
-        tbody.querySelectorAll("tr.clickable").forEach((tr) => {
-          tr.addEventListener("click", () => openStock(tr.dataset.code, tr.dataset.name));
-        });
+        const fs = data.flow_summary || {};
+        const mainTot = fmtSignedFlow(fs.main_net_total);
+        const darkTot = fmtSignedFlow(fs.dark_net_total);
+        const sumEl = document.getElementById("hotSummary");
+        if (sumEl) {
+          sumEl.innerHTML = `
+            <div class="summary-card"><div class="label">热股明盘主力净流（${fs.matched_count ?? 0} 只）</div><div class="value num ${mainTot.cls}">${esc(mainTot.text)}</div></div>
+            <div class="summary-card"><div class="label">热股暗盘/中单净流</div><div class="value num ${darkTot.cls}">${esc(darkTot.text)}</div></div>
+            <div class="summary-card"><div class="label">明暗共振流入</div><div class="value num up">${fs.both_in_count ?? 0} 家</div></div>
+            <div class="summary-card"><div class="label">明出暗吸（留意异动）</div><div class="value num" style="color:var(--warn);">${fs.dark_absorb_count ?? 0} 家</div></div>
+          `;
+        }
+        hotItemsCache = Array.isArray(data.item) ? data.item : [];
+        renderHotTable();
       } catch (err) {
         showError("hotError", err);
       }

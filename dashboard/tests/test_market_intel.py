@@ -101,6 +101,35 @@ class TestMarketIntel(unittest.TestCase):
         self.assertIn("现金流偏弱", labels)
         self.assertEqual(len(res["timeline"]), 1)
 
+    def test_fund_flow_signal_and_batch_parse(self) -> None:
+        self.assertEqual(market_intel.classify_flow_signal(100.0, 50.0), ("明暗共振流入", "bull"))
+        self.assertEqual(market_intel.classify_flow_signal(-100.0, 50.0), ("明出暗吸", "warn"))
+        self.assertEqual(market_intel.classify_flow_signal(100.0, -50.0), ("明拉暗出", "neutral"))
+        self.assertEqual(market_intel.classify_flow_signal(-100.0, -50.0), ("明暗共振流出", "bear"))
+        self.assertEqual(market_intel.classify_flow_signal(None, 50.0), ("待刷新", "flat"))
+
+        def fake_fetcher(secids):
+            self.assertIn("1.600519", secids)
+            self.assertIn("0.002086", secids)
+            return [
+                {"f12": "600519", "f13": 1, "f2": 1530.0, "f3": 0.5, "f6": 1e9, "f62": -2e7, "f184": -2.0, "f66": -3e7, "f72": 1e7, "f78": 2.5e7, "f81": 2.5, "f84": -5e6, "f87": -0.5},
+                {"f12": "002086", "f13": 0, "f2": 7.1, "f3": -6.0, "f6": 3e9, "f62": -4e8, "f184": -13.0, "f66": -3.5e8, "f72": -5e7, "f78": -1e8, "f81": -3.3, "f84": 5e8, "f87": 16.0},
+            ]
+
+        res = market_intel.fetch_fund_flows_batch(["600519.SH", "002086.SZ"], refresh=True, fetcher=fake_fetcher)
+        self.assertEqual(res["600519.SH"]["flow_signal"], "明出暗吸")
+        self.assertEqual(res["600519.SH"]["dark_net"], 2.5e7)
+        self.assertEqual(res["002086.SZ"]["flow_signal"], "明暗共振流出")
+
+        # 网络异常时应优雅返回空字典
+        def broken_fetcher(_secids):
+            raise RuntimeError("network down")
+
+        self.assertEqual(
+            market_intel.fetch_fund_flows_batch(["600519.SH"], refresh=True, fetcher=broken_fetcher),
+            {},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

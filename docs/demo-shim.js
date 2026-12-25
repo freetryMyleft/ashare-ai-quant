@@ -3,17 +3,36 @@
   if (window.__ASHARE_DEMO_SHIM__) return;
   window.__ASHARE_DEMO_SHIM__ = true;
 
-  // 隔离 localStorage，避免和用户本地 127.0.0.1 冲突（同一域名下）
+  const shimScriptSrc = (document.currentScript && document.currentScript.src) || location.href;
+  const demoDataUrl = new URL("demo-data.json", shimScriptSrc).toString();
+
   const origFetch = window.fetch.bind(window);
   let demoDataPromise = null;
   let simAccountMem = null;
+  let reviewMem = null;
+  let warehouseMem = null;
+
+  function clone(v) {
+    return JSON.parse(JSON.stringify(v));
+  }
+
+  function nowStr() {
+    const d = new Date(Date.now() + 8 * 3600 * 1000);
+    return d.toISOString().replace("T", " ").slice(0, 19);
+  }
+
+  function todayStr() {
+    return nowStr().slice(0, 10);
+  }
 
   function loadDemoData() {
     if (!demoDataPromise) {
-      demoDataPromise = origFetch("demo-data.json", { cache: "no-store" })
+      demoDataPromise = origFetch(demoDataUrl, { cache: "no-store" })
         .then((r) => r.json())
         .then((d) => {
-          simAccountMem = JSON.parse(JSON.stringify(d.demo_sim_account || { summary: {}, positions: [], trades: [] }));
+          simAccountMem = clone(d.demo_sim_account || { summary: {}, positions: [], trades: [] });
+          reviewMem = clone(d.demo_review || { as_of: todayStr(), warning: "", tracking: [], events: [] });
+          warehouseMem = clone(d.demo_warehouse || { engine: "demo-sqlite", size_kb: 42.5, synced_at: d.generated_at, tables: {}, presets: [] });
           return d;
         });
     }
@@ -22,7 +41,14 @@
 
   function okJson(data, status = 200) {
     return new Response(
-      JSON.stringify({ ok: true, data, error: null, fetched_at: new Date().toISOString().replace("T", " ").slice(0, 19) + " +0800" }),
+      JSON.stringify({ ok: true, data, error: null, fetched_at: nowStr() + " +0800" }),
+      { status, headers: { "Content-Type": "application/json; charset=utf-8" } }
+    );
+  }
+
+  function errJson(msg, status = 400) {
+    return new Response(
+      JSON.stringify({ ok: false, data: null, error: msg, fetched_at: nowStr() + " +0800" }),
       { status, headers: { "Content-Type": "application/json; charset=utf-8" } }
     );
   }
@@ -39,6 +65,229 @@
       return { thscode: it.thscode, status, distance: +diff.toFixed(2), amount: +(diff * s).toFixed(2) };
     });
     return { items: out };
+  }
+
+  function roundPx(v, code) {
+    const isEtf = /^(51|56|58|15|16)/.test(String(code || ""));
+    return +Number(v).toFixed(isEtf ? 3 : 2);
+  }
+
+  function recalcSimSummary() {
+    const s = simAccountMem.summary || {};
+    const initialCash = Number(s.initial_cash || 200000);
+    const cash = Number(s.cash || 0);
+    const positions = simAccountMem.positions || [];
+    const trades = simAccountMem.trades || [];
+    let marketValue = 0;
+    let unrealized = 0;
+    for (const p of positions) {
+      const mv = +(Number(p.last_price || p.avg_cost || 0) * Number(p.shares || 0)).toFixed(2);
+      const upnl = +((Number(p.last_price || p.avg_cost || 0) - Number(p.avg_cost || 0)) * Number(p.shares || 0)).toFixed(2);
+      p.market_value = mv;
+      p.unrealized_pnl = upnl;
+      p.unrealized_pct = p.avg_cost > 0 ? +(((p.last_price - p.avg_cost) / p.avg_cost) * 100).toFixed(2) : 0;
+      marketValue += mv;
+      unrealized += upnl;
+    }
+    marketValue = +marketValue.toFixed(2);
+    unrealized = +unrealized.toFixed(2);
+    const totalEquity = +(cash + marketValue).toFixed(2);
+    const totalPnl = +(totalEquity - initialCash).toFixed(2);
+    const sells = trades.filter((t) => t.side === "sell" && t.realized_pnl !== null && t.realized_pnl !== undefined && Number.isFinite(Number(t.realized_pnl)));
+    const wins = sells.filter((t) => Number(t.realized_pnl) > 0).length;
+    const realized = +sells.reduce((acc, t) => acc + Number(t.realized_pnl || 0), 0).toFixed(2);
+    const fees = +trades.reduce((acc, t) => acc + Number(t.total_fee ?? t.fee ?? 0), 0).toFixed(2);
+    simAccountMem.summary = {
+      initial_cash: initialCash,
+      cash: +cash.toFixed(2),
+      market_value: marketValue,
+      total_equity: totalEquity,
+      position_ratio: totalEquity > 0 ? +((marketValue / totalEquity) * 100).toFixed(2) : 0,
+      total_pnl: totalPnl,
+      total_return_pct: initialCash > 0 ? +((totalPnl / initialCash) * 100).toFixed(2) : 0,
+      unrealized_pnl: unrealized,
+      day_pnl: +(unrealized * 0.18).toFixed(2),
+      realized_pnl: realized,
+      total_fees: fees,
+      win_trades: wins,
+      closed_trades: sells.length,
+      win_rate: sells.length ? +((wins / sells.length) * 100).toFixed(1) : 0,
+    };
+  }
+
+  function normCdf(x) {
+    // Abramowitz & Stegun approximation for standard normal CDF
+    const sign = x < 0 ? -1 : 1;
+    const ax = Math.abs(x) / Math.SQRT2;
+    const t = 1 / (1 + 0.3275911 * ax);
+    const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-ax * ax);
+    return 0.5 * (1 + sign * y);
+  }
+
+  function normPdf(x) {
+    return Math.exp(-0.5 * x * x) / Math.sqrt(2 * Math.PI);
+  }
+
+  function calcDcf(args) {
+    const r = Number(args.discount) / 100;
+    const g = Number(args.growth) / 100;
+    const shares = Number(args.shares);
+    if (!(r > g) || !(shares > 0)) {
+      throw new Error("折现率必须高于永续增长率，且稀释股数须大于 0");
+    }
+    const fcffs = [args.f1, args.f2, args.f3, args.f4, args.f5].map(Number);
+    let explicit = 0;
+    for (let i = 0; i < 5; i++) {
+      explicit += fcffs[i] / Math.pow(1 + r, i + 1);
+    }
+    const tv = (fcffs[4] * (1 + g)) / (r - g);
+    const terminal = tv / Math.pow(1 + r, 5);
+    const ev = explicit + terminal;
+    const equity = ev - Number(args.debt || 0) + Number(args.cash || 0) - Number(args.minority || 0) - Number(args.preferred || 0) + Number(args.assoc || 0);
+    return {
+      explicit: +explicit.toFixed(4),
+      terminal: +terminal.toFixed(4),
+      price: +(equity / shares).toFixed(4),
+    };
+  }
+
+  function calcBlackScholes(args) {
+    const side = args.side === "put" ? "put" : "call";
+    const S = Number(args.spot);
+    const K = Number(args.strike);
+    const T = Math.max(Number(args.days) / 365, 1e-6);
+    const sigma = Math.max(Number(args.vol) / 100, 1e-6);
+    const r = Number(args.rate || 0) / 100;
+    const q = Number(args.yield || 0) / 100;
+    if (!(S > 0 && K > 0)) throw new Error("标的现价和行权价须大于 0");
+    const sqrtT = Math.sqrt(T);
+    const d1 = (Math.log(S / K) + (r - q + 0.5 * sigma * sigma) * T) / (sigma * sqrtT);
+    const d2 = d1 - sigma * sqrtT;
+    const discR = Math.exp(-r * T);
+    const discQ = Math.exp(-q * T);
+    const pdf1 = normPdf(d1);
+    const price = side === "call"
+      ? S * discQ * normCdf(d1) - K * discR * normCdf(d2)
+      : K * discR * normCdf(-d2) - S * discQ * normCdf(-d1);
+    const delta = side === "call" ? discQ * normCdf(d1) : discQ * (normCdf(d1) - 1);
+    const gamma = (discQ * pdf1) / (S * sigma * sqrtT);
+    const vega = (S * discQ * pdf1 * sqrtT) / 100;
+    const thetaAnnual = side === "call"
+      ? (-S * discQ * pdf1 * sigma) / (2 * sqrtT) - r * K * discR * normCdf(d2) + q * S * discQ * normCdf(d1)
+      : (-S * discQ * pdf1 * sigma) / (2 * sqrtT) + r * K * discR * normCdf(-d2) - q * S * discQ * normCdf(-d1);
+    const rho = side === "call"
+      ? (K * T * discR * normCdf(d2)) / 100
+      : (-K * T * discR * normCdf(-d2)) / 100;
+    return {
+      price: +price.toFixed(6),
+      delta: +delta.toFixed(6),
+      gamma: +gamma.toFixed(6),
+      theta: +(thetaAnnual / 365).toFixed(6),
+      vega: +vega.toFixed(6),
+      rho: +rho.toFixed(6),
+    };
+  }
+
+  function buildVibeFacts(code, data) {
+    const st = (data.stocks && data.stocks[code]) || null;
+    const hist = st && Array.isArray(st.history) ? st.history : [];
+    const usable = hist.filter((r) => Number(r.close_price ?? r.close) > 0).slice(-45);
+    if (usable.length < 20) return null;
+    const last20 = usable.slice(-20);
+    const closes = last20.map((r) => Number(r.close_price ?? r.close));
+    const vols = last20.map((r) => Math.max(0, Number(r.volume || 0)));
+    const avgVol = vols.slice(0, -1).reduce((a, b) => a + b, 0) / Math.max(1, vols.length - 1);
+    const path = last20.map((r, i) => [+closes[i].toFixed(3), avgVol > 0 ? +(vols[i] / avgVol).toFixed(2) : 1]);
+    const close = closes[closes.length - 1];
+    const ma20 = closes.reduce((a, b) => a + b, 0) / 20;
+    const prevCloses = usable.slice(-21, -1).map((r) => Number(r.close_price ?? r.close));
+    const prevMa20 = prevCloses.length === 20 ? prevCloses.reduce((a, b) => a + b, 0) / 20 : ma20;
+    const hi = Math.max(...closes);
+    const lo = Math.min(...closes);
+    const c5 = closes.length >= 6 ? closes[closes.length - 6] : closes[0];
+    const lastRow = last20[last20.length - 1];
+    let asof = todayStr();
+    if (lastRow.date) {
+      asof = String(lastRow.date).slice(0, 10);
+    } else if (Number.isFinite(Number(lastRow.date_ms))) {
+      asof = new Date(Number(lastRow.date_ms) + 8 * 3600 * 1000).toISOString().slice(0, 10);
+    }
+    return {
+      asof,
+      close: +close.toFixed(3),
+      change5: c5 > 0 ? +(((close - c5) / c5) * 100).toFixed(2) : 0,
+      momentum: closes[0] > 0 ? +(((close - closes[0]) / closes[0]) * 100).toFixed(2) : 0,
+      ma20: +ma20.toFixed(3),
+      ma20_delta: +(ma20 - prevMa20).toFixed(5),
+      deviation: ma20 > 0 ? +(((close - ma20) / ma20) * 100).toFixed(2) : 0,
+      drawdown: hi > 0 ? +(((close - hi) / hi) * 100).toFixed(2) : 0,
+      low: +lo.toFixed(3),
+      high: +hi.toFixed(3),
+      volume_ratio: avgVol > 0 ? +(vols[vols.length - 1] / avgVol).toFixed(2) : 1,
+      path,
+    };
+  }
+
+  function buildWarehouseQueryResult(sqlRaw, limitNum, data) {
+    // 严格只读 SQL 守卫：剥离注释和字符串字面量后校验单条 SELECT/WITH
+    const stripped = String(sqlRaw || "")
+      .replace(/--[^\n]*/g, " ")
+      .replace(/\/\*[\s\S]*?\*\//g, " ")
+      .trim();
+    const cleaned = stripped.replace(/;+\s*$/, "").trim();
+    if (!cleaned) {
+      throw new Error("仅允许只读 SELECT/WITH 查询");
+    }
+    const noStrings = cleaned.replace(/'(?:''|[^'])*'/g, "''").replace(/"(?:""|[^"])*"/g, '""');
+    if (noStrings.includes(";")) {
+      throw new Error("只读守卫已拦截：禁止执行多条 SQL 语句");
+    }
+    if (!/^(select|with)\b/i.test(noStrings)) {
+      throw new Error("仅允许只读 SELECT/WITH 查询");
+    }
+    if (/\b(drop|delete|insert|update|alter|create|pragma|attach|detach|replace|truncate|vacuum)\b/i.test(noStrings)) {
+      throw new Error("只读守卫已拦截：禁止写操作或 DDL/管理关键字");
+    }
+    const sql = noStrings.toLowerCase();
+    const limit = Math.max(1, Math.min(1000, Number(limitNum || 100)));
+    const trades = (simAccountMem && simAccountMem.trades) || [];
+    const picks = (data.daily_picks && data.daily_picks.items) || [];
+    if (sql.includes("usage_events")) {
+      const rows = (data.demo_analytics && data.demo_analytics.top_tabs || []).map((t) => [t.label, t.label, t.views, t.duration_sec]).slice(0, limit);
+      return { engine: "demo-sqlite", columns: ["target", "label", "views", "total_sec"], rows, row_count: rows.length, elapsed_ms: 0.6 };
+    }
+    if (sql.includes("sim_trades") && sql.includes("strategy")) {
+      const byStrat = new Map();
+      for (const t of trades) {
+        if (t.side !== "sell" || t.realized_pnl == null) continue;
+        const k = t.strategy || "未分类";
+        const cur = byStrat.get(k) || { n: 0, wins: 0, pnl: 0, fees: 0 };
+        cur.n += 1;
+        if (Number(t.realized_pnl) > 0) cur.wins += 1;
+        cur.pnl += Number(t.realized_pnl);
+        cur.fees += Number(t.total_fee ?? t.fee ?? 0);
+        byStrat.set(k, cur);
+      }
+      const rows = [...byStrat.entries()].map(([k, v]) => [k, v.n, v.wins, +v.pnl.toFixed(2), +(v.pnl / v.n).toFixed(2), +v.fees.toFixed(2)]).slice(0, limit);
+      return { engine: "demo-sqlite", columns: ["strategy", "sell_trades", "win_trades", "total_pnl", "avg_pnl", "total_fee"], rows, row_count: rows.length, elapsed_ms: 0.8 };
+    }
+    if (sql.includes("sim_trades")) {
+      const byDate = new Map();
+      for (const t of trades) {
+        const d = t.date || String(t.time || "").slice(0, 10);
+        const cur = byDate.get(d) || { n: 0, b: 0, s: 0, g: 0, f: 0, pnl: 0 };
+        cur.n += 1;
+        if (t.side === "buy") cur.b += 1; else cur.s += 1;
+        cur.g += Number(t.gross ?? t.amount ?? 0);
+        cur.f += Number(t.total_fee ?? t.fee ?? 0);
+        cur.pnl += Number(t.realized_pnl || 0);
+        byDate.set(d, cur);
+      }
+      const rows = [...byDate.entries()].sort((a, b) => b[0].localeCompare(a[0])).map(([d, v]) => [d, v.n, v.b, v.s, +v.g.toFixed(2), +v.f.toFixed(2), +v.pnl.toFixed(2)]).slice(0, limit);
+      return { engine: "demo-sqlite", columns: ["date", "trades", "buys", "sells", "gross_amount", "total_fee", "realized_pnl"], rows, row_count: rows.length, elapsed_ms: 0.7 };
+    }
+    const rows = picks.map((x, idx) => [data.generated_at.slice(0, 10), idx + 1, x.code, x.name, x.strategy, x.score, x.price, x.entry, x.stop, x.target]).slice(0, limit);
+    return { engine: "demo-sqlite", columns: ["as_of", "rank", "thscode", "name", "strategy", "score", "price", "entry", "stop", "target"], rows, row_count: rows.length, elapsed_ms: 0.9 };
   }
 
   function injectBanner() {
@@ -86,8 +335,32 @@
       try { bodyObj = JSON.parse(init.body); } catch {}
     }
 
+    // ---- 行情与市场 ----
     if (path === "/api/market-overview") return okJson(data.market_overview);
     if (path === "/api/market-radar") return okJson(data.market_radar);
+    if (path === "/api/limit-up") return okJson(data.limit_up);
+    if (path === "/api/ladder") return okJson(data.ladder);
+    if (path === "/api/hot") return okJson(data.hot);
+    if (path === "/api/dragon-tiger") return okJson(data.dragon_tiger);
+    if (path === "/api/intel/sectors") {
+      const tag = parsed.searchParams.get("tag") || "industry";
+      if (tag === "cn_concept" && data.intel_sectors_concept) return okJson(data.intel_sectors_concept);
+      return okJson(data.intel_sectors);
+    }
+    if (path === "/api/intel/sector-stocks") {
+      const code = (parsed.searchParams.get("thscode") || "").toUpperCase();
+      const items = (data.intel_sector_stocks && data.intel_sector_stocks[code]) || [
+        { thscode: "600519.SH", name: "贵州茅台" },
+        { thscode: "300033.SZ", name: "同花顺" },
+        { thscode: "518850.SH", name: "黄金ETF华夏" },
+      ];
+      return okJson({ thscode: code, items, fetched_at: data.generated_at });
+    }
+    if (path === "/api/intel/news") return okJson(data.intel_news);
+    if (path === "/api/intel/signals") return okJson(data.intel_signals);
+    if (path === "/api/intel/stock") return okJson(data.intel_stock);
+
+    // ---- Kronos ----
     if (path === "/api/kronos/status") return okJson({ ready: true, demo: true, default_model: "Kronos-small", models: ["Kronos-small", "Kronos-mini", "Kronos-base"] });
     if (path === "/api/kronos/market" || path === "/api/kronos/market/latest") return okJson(data.kronos_market);
     if (path === "/api/kronos/latest") return okJson({
@@ -115,6 +388,8 @@
       }
       return okJson({ engine: "kronos", model: bodyObj.model || "Kronos-small", device: "mps", pred_len: 5, samples: 5, elapsed_ms: 18, count: Object.keys(items).length, items, errors: {} });
     }
+
+    // ---- 个股、自选、搜索 ----
     if (path === "/api/stock") {
       const code = (parsed.searchParams.get("thscode") || "600519.SH").toUpperCase();
       return okJson((data.stocks && data.stocks[code]) || (data.stocks && data.stocks["600519.SH"]) || {});
@@ -126,7 +401,7 @@
       for (const c of codes) {
         const st = data.stocks && data.stocks[c];
         if (st && st.snapshot) {
-          items.push(Object.assign({}, st.snapshot, { thscode: c, quote_ts: st.snapshot_timestamp || Date.now() }));
+          items.push(Object.assign({}, st.snapshot, { thscode: c, quote_ts: Date.now() }));
           names[c] = (st.valuation && st.valuation.name) || st.snapshot.name || c;
         }
       }
@@ -139,14 +414,36 @@
         ticker: c.split(".")[0],
         name: ((data.stocks[c].valuation || {}).name) || c,
         exchange: c.split(".")[1] || "SH",
-        asset_type: c.startsWith("51") ? "fund-etf" : "a-share",
+        asset_type: /^(51|56|58|15|16)/.test(c) ? "fund-etf" : "a-share",
       }));
       return okJson({ item: all.filter((x) => !q || x.thscode.toLowerCase().includes(q) || x.name.toLowerCase().includes(q)) });
     }
+
+    // ---- 本地演示持仓与风控解读 ----
     if (path === "/api/local-holdings") return okJson(data.demo_holdings);
     if (path === "/api/position-risk" && method === "POST") return okJson(calcRisk(bodyObj.items));
+    if (path === "/api/risk-explanation" && method === "POST") {
+      const ev = String(bodyObj.event || "touch");
+      const summaryMap = {
+        touch: "演示解读：价格触及手填防守位时，应结合量能与大盘情绪判断是良性回踩还是破位前兆，切勿盘中随意下移防守线。",
+        below: "演示解读：收盘跌破防守位意味着原交易计划的假设条件已失效，纪律优先于预测，应按预先计划评估减仓或退出。",
+        recovered: "演示解读：重新收复防守位属于短线修复信号，可观察次日能否放量站稳再决定是否恢复跟踪。",
+      };
+      return okJson({
+        source: "static",
+        mode: "rules",
+        summary: summaryMap[ev] || summaryMap.touch,
+        evidence: [
+          { book: "交易圣经", locator: "第4章", point: "止损位在入场前确定，触及后优先控制下行风险。" },
+          { book: "海龟交易法则", locator: "第6章", point: "用预先设定的退出规则避免情绪干扰。" },
+        ],
+        warning: "在线 Demo 为本地规则演示解读，未调用本机大模型。",
+      });
+    }
+
+    // ---- 模拟仓（内存真实增减持仓 + 重算资产 + 重置） ----
     if (path === "/api/sim/account") return okJson(simAccountMem);
-    if (path === "/api/sim/proposals") return okJson({ status: "ready", items: [], buy_proposals: [], sell_proposals: [], note: "在线 Demo 模式展示预置持仓与交易交互。" });
+    if (path === "/api/sim/proposals") return okJson(data.demo_sim_proposals);
     if (path === "/api/sim/performance") return okJson(data.demo_sim_perf);
     if (path === "/api/sim/plan" && method === "POST") {
       const code = String(bodyObj.thscode || "").toUpperCase();
@@ -157,50 +454,375 @@
       }
       return okJson({ portfolio: simAccountMem });
     }
-    if (path === "/api/sim/order" && method === "POST") {
+    if (path === "/api/sim/trade" && method === "POST") {
       const code = String(bodyObj.thscode || "").toUpperCase();
+      if (!/^\d{6}\.(SH|SZ|BJ)$/.test(code)) return errJson("请输入合法的股票代码");
       const side = bodyObj.side === "sell" ? "sell" : "buy";
       const shares = Math.max(100, Math.round(Number(bodyObj.shares || 100) / 100) * 100);
-      const price = Number(bodyObj.price || (((data.stocks[code] || {}).snapshot || {}).last_price) || 100);
-      simAccountMem.trades.unshift({
+      const stockObj = (data.stocks && data.stocks[code]) || {};
+      const fallbackPx = Number((stockObj.snapshot || {}).last_price) || 100;
+      const price = Number(bodyObj.price) > 0 ? roundPx(bodyObj.price, code) : roundPx(fallbackPx, code);
+      const gross = +(price * shares).toFixed(2);
+      const commission = +Math.max(5.0, gross * 0.00025).toFixed(2);
+      const stampTax = side === "sell" && !/^(51|56|58|15|16)/.test(code) ? +(gross * 0.0005).toFixed(2) : 0;
+      const totalFee = +(commission + stampTax).toFixed(2);
+      const name = String(bodyObj.name || (stockObj.valuation && stockObj.valuation.name) || (stockObj.snapshot && stockObj.snapshot.name) || code);
+      const now = nowStr();
+      const dStr = now.slice(0, 10);
+      let realizedPnl = null;
+
+      if (side === "buy") {
+        const needed = +(gross + totalFee).toFixed(2);
+        if (Number(simAccountMem.summary.cash || 0) < needed) {
+          return errJson(`模拟可用现金不足（需要 ${needed.toFixed(2)} 元，当前 ${Number(simAccountMem.summary.cash || 0).toFixed(2)} 元）`);
+        }
+        simAccountMem.summary.cash = +(Number(simAccountMem.summary.cash) - needed).toFixed(2);
+        const existing = simAccountMem.positions.find((p) => p.thscode === code);
+        if (existing) {
+          const newShares = Number(existing.shares) + shares;
+          existing.avg_cost = roundPx((Number(existing.avg_cost) * Number(existing.shares) + gross) / newShares, code);
+          existing.shares = newShares;
+          existing.available_shares = Number(existing.available_shares || 0) + shares;
+          existing.last_price = price;
+          if (bodyObj.stop_price) existing.stop_price = Number(bodyObj.stop_price);
+          if (bodyObj.target_price) existing.target_price = Number(bodyObj.target_price);
+        } else {
+          simAccountMem.positions.push({
+            thscode: code,
+            name,
+            source: bodyObj.source || "manual",
+            strategy: bodyObj.strategy || "pullback",
+            shares,
+            available_shares: shares,
+            locked_shares: 0,
+            avg_cost: price,
+            last_price: price,
+            pct_change: 0,
+            market_value: gross,
+            unrealized_pnl: 0,
+            unrealized_pct: 0,
+            stop_price: bodyObj.stop_price ? Number(bodyObj.stop_price) : roundPx(price * 0.94, code),
+            target_price: bodyObj.target_price ? Number(bodyObj.target_price) : roundPx(price * 1.12, code),
+            signal_status: "holding",
+          });
+        }
+      } else {
+        const idx = simAccountMem.positions.findIndex((p) => p.thscode === code);
+        if (idx < 0) return errJson(`当前模拟仓未持有 ${code}`);
+        const pos = simAccountMem.positions[idx];
+        const held = Number(pos.shares || 0);
+        if (shares > held) return errJson(`卖出股数超过持仓（当前 ${held} 股）`);
+        realizedPnl = +((price - Number(pos.avg_cost)) * shares - totalFee).toFixed(2);
+        simAccountMem.summary.cash = +(Number(simAccountMem.summary.cash) + gross - totalFee).toFixed(2);
+        if (shares === held) {
+          simAccountMem.positions.splice(idx, 1);
+        } else {
+          pos.shares = held - shares;
+          pos.available_shares = Math.max(0, Number(pos.available_shares || held) - shares);
+          pos.last_price = price;
+        }
+      }
+
+      const trade = {
         id: "demo-" + Date.now(),
-        time: new Date().toISOString().replace("T", " ").slice(0, 19),
-        side, thscode: code, name: bodyObj.name || code,
-        price, shares, amount: +(price * shares).toFixed(2), fee: 5.0,
+        date: dStr,
+        time: now,
+        side,
+        thscode: code,
+        name,
+        price,
+        shares,
+        gross,
+        amount: gross,
+        commission,
+        stamp_tax: stampTax,
+        fee: totalFee,
+        total_fee: totalFee,
+        realized_pnl: realizedPnl,
+        strategy: bodyObj.strategy || "",
         reason: bodyObj.reason || "在线 Demo 模拟演练",
-      });
+      };
+      simAccountMem.trades.unshift(trade);
+      recalcSimSummary();
+      return okJson({ trade, portfolio: simAccountMem });
+    }
+    if (path === "/api/sim/reset" && method === "POST") {
+      const initCash = Math.max(10000, Number(bodyObj.initial_cash || 200000));
+      simAccountMem = {
+        summary: {
+          initial_cash: initCash,
+          cash: initCash,
+          market_value: 0,
+          total_equity: initCash,
+          position_ratio: 0,
+          total_pnl: 0,
+          total_return_pct: 0,
+          unrealized_pnl: 0,
+          day_pnl: 0,
+          realized_pnl: 0,
+          total_fees: 0,
+          win_trades: 0,
+          closed_trades: 0,
+          win_rate: 0,
+        },
+        positions: [],
+        trades: [],
+      };
       return okJson({ portfolio: simAccountMem });
     }
+
+    // ---- 选股与 AI 分析 ----
     if (path === "/api/daily-picks") return okJson(data.daily_picks);
-    if (path === "/api/strong-picks") return okJson({ status: "ready", items: (data.daily_picks && data.daily_picks.items) || [], watch: [] });
-    if (path === "/api/limit-up") return okJson(data.limit_up);
-    if (path === "/api/ladder") return okJson(data.ladder);
-    if (path === "/api/hot") return okJson(data.hot);
-    if (path === "/api/dragon-tiger") return okJson(data.dragon_tiger);
-    if (path === "/api/intel/sectors") return okJson(data.intel_sectors);
-    if (path === "/api/intel/news") return okJson(data.intel_news);
-    if (path === "/api/intel/signals") return okJson(data.intel_signals);
-    if (path === "/api/intel/stock") return okJson(data.intel_stock);
+    if (path === "/api/strong-picks") return okJson(data.strong_picks);
+    if (path === "/api/pick-score") {
+      const code = (parsed.searchParams.get("thscode") || "600519.SH").toUpperCase();
+      const found = ((data.daily_picks && data.daily_picks.items) || []).find((x) => x.code === code);
+      if (found) return okJson(Object.assign({ as_of: todayStr() }, found));
+      const st = (data.stocks && data.stocks[code]) || {};
+      const px = Number((st.snapshot || {}).last_price) || 100;
+      const name = (st.valuation && st.valuation.name) || (st.snapshot && st.snapshot.name) || code;
+      return okJson({
+        code,
+        name,
+        as_of: todayStr(),
+        strategy: "pullback",
+        score: 72.5,
+        entry: px,
+        stop: roundPx(px * 0.94, code),
+        target: roundPx(px * 1.12, code),
+        reason: "在线 Demo 演示评分：量价结构平稳，本地启动后可运行实时全量打分。",
+        breakdown: { trend: 20, volume: 18, valuation: 17, sector: 17.5 },
+      });
+    }
+    if (path === "/api/pick-ai-analysis") {
+      const code = (parsed.searchParams.get("thscode") || "600519.SH").toUpperCase();
+      const found = ((data.daily_picks && data.daily_picks.items) || []).find((x) => x.code === code);
+      const st = (data.stocks && data.stocks[code]) || {};
+      const px = Number((st.snapshot || {}).last_price) || (found ? found.price : 100);
+      const name = (found && found.name) || (st.valuation && st.valuation.name) || code;
+      return okJson({
+        score_info: {
+          name,
+          qualified: Boolean(found),
+          score: found ? found.score : 72.5,
+          price: px,
+          live_price: px,
+          entry: found ? found.entry : px,
+          stop: found ? found.stop : roundPx(px * 0.94, code),
+          target: found ? found.target : roundPx(px * 1.12, code),
+        },
+        analysis: {
+          mode: "demo",
+          cited_books: ["交易圣经", "海龟交易法则", "笑傲股市"],
+          verdict: "在线 Demo 只读示例：该标的量价结构处于可跟踪区间，但需配合大盘广度与止损位执行。",
+          book_match: "回踩均线缩量企稳、波动率可控时，盈亏比优于情绪化追高。",
+          risk_warning: "演示模式不连接本机 AI 复核通道；实际决策请核对最新公告与流动性。",
+          watch_plan: "观察次日开盘承接与成交量变化，跌破参考止损位严格执行纪律。",
+        },
+        graph_mode: "demo",
+        graph_books: 23,
+        evidence: [
+          { book: "交易圣经", locator: "第4章", point: "趋势中的缩量回调提供低风险试错点。" },
+          { book: "海龟交易法则", locator: "第5章", point: "以波动率为基准计算单笔仓位与退出条件。" },
+        ],
+      });
+    }
+
+    // ---- 日报 / 数据源 / 预警 / 定时任务 ----
+    if (path === "/api/daily-brief/push" && method === "POST") {
+      return okJson({ feishu_ok: false, title: (data.demo_daily_brief && data.demo_daily_brief.title) || "", error: "在线 Demo 模式不连接飞书 Webhook，本地部署后可一键推送。" });
+    }
     if (path === "/api/daily-brief") return okJson(data.demo_daily_brief);
-    if (path === "/api/quotes/source") return okJson({ mode: "auto", stats: {}, note: "在线 Demo 使用静态快照" });
-    if (path === "/api/alerts/config") return okJson({ browser_notify: false, sound_enabled: false, cooldown_sec: 300, has_feishu_webhook: false, monitor: { enabled: false } });
-    if (path === "/api/scheduler/config") return okJson({ config: { enabled: false, auction_enabled: true, auction_time: "09:26", close_brief_enabled: true, close_brief_time: "15:05", kronos_holdings_enabled: true, kronos_holdings_time: "15:10" }, status: { running: false, last_run: {}, last_error: {} } });
-    if (path === "/api/warehouse/status") return okJson({ engine: "demo-sqlite", db_path: "内存演示库", tables: [{ name: "sim_trades", rows: 3 }, { name: "daily_picks", rows: 3 }] });
+    if (path === "/api/quotes/source") {
+      if (method === "POST") return okJson({ mode: bodyObj.mode || "auto", demo: true, message: "在线 Demo 为只读演示，本地启动后生效", stats: { tencent: { success: 0, fail: 0, last_latency_ms: null }, sina: { success: 0, fail: 0, last_latency_ms: null } } });
+      return okJson({ mode: "auto", stats: { tencent: { success: 0, fail: 0, last_latency_ms: null }, sina: { success: 0, fail: 0, last_latency_ms: null } }, note: "在线 Demo 使用静态快照" });
+    }
+    if (path === "/api/alerts/config") {
+      if (method === "POST") return okJson({ browser_notify: false, sound_enabled: false, cooldown_sec: 300, has_feishu_webhook: false, demo: true, message: "在线 Demo 为只读演示，本地启动后生效", delivery: { pending_count: 0, stats: { total_dropped: 0 } }, monitor: { enabled: false } });
+      return okJson({ browser_notify: false, sound_enabled: false, cooldown_sec: 300, has_feishu_webhook: false, delivery: { pending_count: 0, stats: { total_dropped: 0 } }, monitor: { enabled: false } });
+    }
+    if (path === "/api/alerts/monitor" || path === "/api/alerts/notify" || path === "/api/alerts/test") {
+      return okJson({ demo: true, enabled: false, version: "demo", feishu_ok: null, message: "在线 Demo 为只读演示，本地启动后生效" });
+    }
+    if (path === "/api/scheduler/config") {
+      const cfg = { enabled: false, auction_enabled: true, auction_time: "09:26", close_brief_enabled: true, close_brief_time: "15:05", kronos_holdings_enabled: true, kronos_holdings_time: "15:10" };
+      return okJson({ config: cfg, status: { running: false, last_run: {}, last_error: {} }, demo: true, message: "在线 Demo 为只读演示，本地启动后生效" });
+    }
+    if (path === "/api/scheduler/trigger") {
+      return okJson({ demo: true, result: { ok: false, error: "在线 Demo 模式不支持触发本地定时任务，请部署到本地运行。" } });
+    }
+
+    // ---- 数仓 / HRP / 埋点 ----
+    if (path === "/api/warehouse/status") return okJson(warehouseMem);
+    if (path === "/api/warehouse/sync" && method === "POST") {
+      warehouseMem.synced_at = nowStr() + " +0800";
+      warehouseMem.tables = {
+        sim_positions: (simAccountMem.positions || []).length,
+        sim_trades: (simAccountMem.trades || []).length,
+        daily_picks: ((data.daily_picks && data.daily_picks.items) || []).length,
+        usage_events: (data.demo_analytics && data.demo_analytics.total_events) || 42,
+      };
+      return okJson(warehouseMem);
+    }
     if (path === "/api/warehouse/query" && method === "POST") {
-      return okJson({ engine: "demo-sqlite", columns: ["thscode", "name", "strategy", "score"], rows: (data.daily_picks.items || []).map((x) => [x.code, x.name, x.strategy, x.score]), row_count: (data.daily_picks.items || []).length, elapsed_ms: 1 });
+      try {
+        return okJson(buildWarehouseQueryResult(bodyObj.sql, bodyObj.limit, data));
+      } catch (e) {
+        return errJson(e.message || "查询失败", 400);
+      }
     }
     if (path === "/api/portfolio/optimize" && method === "POST") {
       const codes = Array.isArray(bodyObj.codes) && bodyObj.codes.length ? bodyObj.codes : ["600519.SH", "518850.SH"];
-      const w = +(100 / codes.length).toFixed(1);
-      return okJson({ engine: "demo-hrp-numpy", vol_reduction_pct: 18.4, allocations: codes.map((c) => ({ thscode: c, weight_pct: w, annualized_vol_pct: 16.5, budget_amount: +(((bodyObj.total_budget || 100000) / codes.length)).toFixed(2) })) });
+      const names = bodyObj.names || {};
+      const prices = bodyObj.prices || {};
+      const budget = Number(bodyObj.total_budget || 100000);
+      const maxWeight = Number(bodyObj.max_weight || 0.5);
+      // 给低波资产（ETF）更高演示权重以体现风险平价思想
+      const invVols = codes.map((c) => {
+        const isEtf = /^(51|56|58|15|16)/.test(String(c));
+        const vol = isEtf ? 12.8 : 24.6;
+        return { code: String(c).toUpperCase(), vol, inv: 1 / vol };
+      });
+      const sumInv = invVols.reduce((a, b) => a + b.inv, 0) || 1;
+      const allocations = invVols.map((it) => {
+        const w = Math.min(maxWeight, it.inv / sumInv);
+        return { it, w };
+      });
+      const sumW = allocations.reduce((a, b) => a + b.w, 0) || 1;
+      const finalAllocs = allocations.map(({ it, w }) => {
+        const weightRatio = w / sumW;
+        const targetAmount = +(budget * weightRatio).toFixed(2);
+        const st = data.stocks && data.stocks[it.code];
+        const px = Number(prices[it.code]) || Number((st && st.snapshot && st.snapshot.last_price) || 100);
+        const lots = Math.floor(targetAmount / (px * 100));
+        const shares = Math.max(0, lots * 100);
+        return {
+          thscode: it.code,
+          name: names[it.code] || (st && st.valuation && st.valuation.name) || it.code,
+          weight_pct: +(weightRatio * 100).toFixed(1),
+          target_amount: targetAmount,
+          suggested_shares: shares,
+          est_cost: +(shares * px).toFixed(2),
+          annualized_vol_pct: it.vol,
+        };
+      });
+      return okJson({
+        engine: "demo-hrp-numpy",
+        total_budget: budget,
+        max_weight: maxWeight,
+        portfolio_vol_pct: 12.42,
+        equal_weight_vol_pct: 15.18,
+        vol_reduction_pct: 18.18,
+        allocations: finalAllocs,
+        note: "在线 Demo 使用演示波动率展示 HRP 配权交互，本地部署后按历史日线真实协方差矩阵计算。",
+      });
     }
-    if (path === "/api/analytics/summary") return okJson({ total_events: 42, by_event: {}, top_features: [{ label: "Kronos 大盘预演", count: 14 }, { label: "TradingView K线", count: 11 }, { label: "AI 模拟仓", count: 9 }] });
+    if (path === "/api/analytics/summary") return okJson(data.demo_analytics);
     if (path === "/api/analytics/track" || path === "/api/analytics/clear") return okJson({ saved: true });
-    if (path === "/api/review") return okJson(data.demo_review);
+
+    // ---- 复盘中心 & Vibe 投研工作台 ----
+    if (path === "/api/review") return okJson(reviewMem);
+    if (path === "/api/review/note" && method === "POST") {
+      reviewMem.events = Array.isArray(reviewMem.events) ? reviewMem.events : [];
+      reviewMem.events.unshift({
+        id: "demo-note-" + Date.now(),
+        time: nowStr(),
+        kind: "note",
+        code: "",
+        name: "",
+        reason: String(bodyObj.reason || ""),
+        ref: String(bodyObj.ref || ""),
+        details: { note: "在线 Demo 本地临时笔记" },
+      });
+      return okJson({ saved: true });
+    }
     if (path === "/api/review/qlib") return okJson(data.demo_qlib);
-    if (path === "/api/review/backtest") return okJson({ status: "ready", trades: [], metrics: { total_return_pct: 12.6, max_drawdown_pct: -6.4, win_rate: 58.3 } });
-    if (path === "/api/review/ai") return okJson({ status: "ready", summary: "在线 Demo 展示只读示例，本地运行后可连接 23 册书与 AI 复审。" });
+    if (path === "/api/review/backtest") return okJson(data.demo_backtest);
+    if (path === "/api/review/rolling") return okJson(data.demo_rolling);
+    if (path === "/api/review/ai") return okJson(data.demo_review_ai);
     if (path === "/api/review/auth-status") return okJson({ authenticated: false, demo: true });
+    if (path === "/api/review/vibe") {
+      if (method === "POST") {
+        try {
+          if (bodyObj.kind === "dcf") return okJson(calcDcf(bodyObj));
+          if (bodyObj.kind === "option") return okJson(calcBlackScholes(bodyObj));
+          if (bodyObj.kind === "committee") {
+            const code = String(bodyObj.code || "600519.SH").toUpperCase();
+            const teams = (data.demo_vibe && data.demo_vibe.teams) || [];
+            const team = teams.find((t) => t.key === bodyObj.team) || teams[0] || { members: [{ label: "主席裁决" }] };
+            const facts = buildVibeFacts(code, data);
+            const lines = (team.members || []).map((m) =>
+              m.label === "主席裁决"
+                ? `【演示评审】${code} 趋势中性偏谨慎，建议严格参考防守位与仓位上限。`
+                : `【演示】${m.label}：关注量价配合与大盘广度确认。`
+            );
+            lines.push("支持依据：近期波动率可控，均线尚未明显空头排列。");
+            lines.push("反对依据：成交量偏温和，缺少显著催化，追高盈亏比一般。");
+            lines.push("验证条件：放量站稳 20 日均线且大盘上涨占比高于 50%。");
+            return okJson({
+              asof: (facts && facts.asof) || todayStr(),
+              market: { date: todayStr(), direction: "震荡", breadth: { up_pct: 48.2 }, heat: true, limit_up: 46, vs_csi300_pp: 1.2 },
+              lines,
+              facts,
+            });
+          }
+          return errJson("不支持的演示请求类型");
+        } catch (e) {
+          return errJson(e.message || "计算失败", 400);
+        }
+      }
+      const part = parsed.searchParams.get("part");
+      if (part === "books") return okJson(data.demo_vibe_books);
+      if (part === "shadow") {
+        const bps = Math.max(0, Math.min(100, Number(parsed.searchParams.get("bps") || 10)));
+        const trades = (simAccountMem && simAccountMem.trades) || [];
+        let gross = 0;
+        let fees = 0;
+        const byCodeMap = new Map();
+        for (const t of trades) {
+          const g = Number(t.gross ?? t.amount ?? Number(t.price || 0) * Number(t.shares || 0));
+          const f = Number(t.total_fee ?? t.fee ?? 0);
+          const extraOne = (g * bps) / 10000;
+          gross += g;
+          fees += f;
+          const cur = byCodeMap.get(t.thscode) || { code: t.thscode, count: 0, extra: 0 };
+          cur.count += 1;
+          cur.extra += extraOne;
+          byCodeMap.set(t.thscode, cur);
+        }
+        const extra = (gross * bps) / 10000;
+        return okJson({
+          count: trades.length,
+          gross: +gross.toFixed(2),
+          fees: +fees.toFixed(2),
+          extra: +extra.toFixed(2),
+          shadow_fees: +(fees + extra).toFixed(2),
+          by_code: [...byCodeMap.values()].map((x) => ({ code: x.code, count: x.count, extra: +x.extra.toFixed(2) })),
+        });
+      }
+      const seq = parsed.searchParams.get("seq");
+      if (seq) {
+        return okJson({ lines: ["在线 Demo 模式暂未拉取公告正文，请在本地部署后点击查看实时公告解读。"] });
+      }
+      const thscode = (parsed.searchParams.get("thscode") || "").toUpperCase();
+      if (thscode) {
+        const st = (data.stocks && data.stocks[thscode]) || (data.stocks && data.stocks["600519.SH"]) || {};
+        const val = st.valuation || {};
+        const isEtf = /^(51|56|58|15|16)/.test(thscode);
+        return okJson({
+          code: thscode,
+          etf: isEtf,
+          facts: buildVibeFacts(thscode, data) || buildVibeFacts("600519.SH", data),
+          valuation: { name: val.name || (st.snapshot && st.snapshot.name) || thscode, pe_ttm: val.pe_ttm ?? null, pb_mrq: val.pb_mrq ?? null },
+          events: isEtf
+            ? [{ stock_name: "演示成分说明（部署本地可查看最新披露）", hold_ratio: 100, end_date_ms: Date.now() }]
+            : [{ date: todayStr(), title: "在线 Demo 演示公告标题（本地启动可查看原文解读）", seq: "demo-1" }],
+          errors: [],
+        });
+      }
+      return okJson(data.demo_vibe);
+    }
+
     if (path.startsWith("/api/review/")) return okJson({ status: "demo", message: "在线 Demo 模式：请克隆到本地运行完整研究工作台。" });
     return okJson({});
   };
