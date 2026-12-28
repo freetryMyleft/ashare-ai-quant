@@ -8,6 +8,7 @@ China A-Share AI Quant Dashboard powered by **Kronos K-Line Foundation Model**, 
 
 <p>
   <a href="https://freetrymyleft.github.io/ashare-ai-quant/"><img alt="Live Demo" src="https://img.shields.io/badge/%F0%9F%9A%80_Live_Demo-%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-FF5A4E?style=for-the-badge" /></a>
+  <a href="https://freetrymyleft.github.io/ashare-ai-quant/media/ashare-ai-quant-walkthrough-2x-sub.mp4"><img alt="Video Demo" src="https://img.shields.io/badge/%F0%9F%8E%AC_2x_Video-%E5%85%A8%E5%8A%9F%E8%83%BD%E6%BC%94%E7%A4%BA-0EA5E9?style=for-the-badge" /></a>
 </p>
 
 <p>
@@ -75,6 +76,12 @@ flowchart LR
 | **四维复盘、Qlib 因子与本地数仓** | 整合 Qlib 低乖离反转 RankIC 体检与 Vibe 投研工作台；本地数仓支持只读 SQL 秒查（优先 DuckDB，未装回退 SQLite WAL）；附带纯本地隐私友好功能热度埋点 | [qlib_factors.py](dashboard/qlib_factors.py)、[auto_review.py](dashboard/auto_review.py)、[vibe](dashboard/vibe/README.md)、[local_warehouse.py](dashboard/local_warehouse.py)、[analytics.py](dashboard/analytics.py) |
 
 ## 界面预览
+
+### 🎬 全功能 2 倍速操作演示（2 分 05 秒 · 中文字幕）
+
+- **在线直接播放（GitHub Pages）**：https://freetrymyleft.github.io/ashare-ai-quant/media/ashare-ai-quant-walkthrough-2x-sub.mp4
+- **仓库原文件**：[docs/media/ashare-ai-quant-walkthrough-2x-sub.mp4](docs/media/ashare-ai-quant-walkthrough-2x-sub.mp4)（`1440×900` · 2x 加速 · 内嵌中文字幕）
+- 覆盖大盘与 Kronos 6 指数预演、个股 K 线与搜索推荐诊断、热点资金流、AI 选股/模拟仓/交割单复盘、悬浮窗 AI 助手等核心流程。
 
 ### 1. 今日大盘 + Kronos 6 指数预演（随大盘下跌自动切换赛博朋克主题）
 ![今日大盘与Kronos 6指数预演](docs/screenshots/05-market-kronos-cyberpunk.png)
