@@ -79,6 +79,7 @@ _PUBLIC_READ_ROUTES = frozenset(
         "/api/dragontiger",
         "/api/daily-picks",
         "/api/strong-picks",
+        "/api/pick-score",
         "/api/kronos/status",
     }
 )

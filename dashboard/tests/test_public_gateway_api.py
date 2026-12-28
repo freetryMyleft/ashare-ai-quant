@@ -308,6 +308,54 @@ class PublicGatewayApiTest(unittest.TestCase):
             self.assertIn("query_warehouse_sql", tools)
             self.assertIn("get_kronos_eval", tools)
 
+    def test_pick_score_read_allowed_without_consuming_quota(self) -> None:
+        mock_payload = {
+            "qualified": True,
+            "code": "600519.SH",
+            "name": "贵州茅台",
+            "strategy": "pullback",
+            "price": 1528.0,
+            "live_price": 1528.0,
+            "entry": 1532.0,
+            "stop": 1460.0,
+            "target": 1676.0,
+            "score": 78.5,
+            "as_of": "2026-12-28",
+            "reasons": [],
+            "reason": "趋势缩量回踩测试数据",
+        }
+        mock_handler = mock.Mock(return_value=mock_payload)
+        with mock.patch.dict(srv.API_ROUTES, {"/api/pick-score": mock_handler}):
+            st_no_code, _, body_no_code = self._request(
+                "GET",
+                "/api/pick-score?thscode=600519.SH",
+                headers={"Origin": "https://freetrymyleft.github.io"},
+            )
+            self.assertEqual(st_no_code, 401)
+            self.assertFalse(body_no_code["ok"])
+            mock_handler.assert_not_called()
+
+            st_ok, headers, body_ok = self._request(
+                "GET",
+                "/api/pick-score?thscode=600519.SH",
+                headers={
+                    "X-Demo-Code": self.valid_code,
+                    "Origin": "https://freetrymyleft.github.io",
+                },
+            )
+
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(headers.get("access-control-allow-origin"), "https://freetrymyleft.github.io")
+        self.assertTrue(body_ok["ok"])
+        self.assertEqual(body_ok["data"]["code"], "600519.SH")
+        self.assertEqual(body_ok["data"]["score"], 78.5)
+        mock_handler.assert_called_once()
+
+        # 只读接口不得扣减算力配额
+        _, info, _ = public_gateway.verify_code(self.valid_code, consume=False, path=self.codes_path)
+        self.assertEqual(info["used_calls"], 0)
+        self.assertEqual(info["remaining_calls"], 5)
+
     def test_audit_endpoint_records_and_enforces_private_view(self) -> None:
         audit_path = Path(self._tmpdir.name) / "demo_access_audit.jsonl"
         with mock.patch.object(srv.public_gateway, "DEFAULT_AUDIT_PATH", audit_path):

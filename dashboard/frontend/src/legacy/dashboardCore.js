@@ -586,8 +586,17 @@ export function initDashboardCore() {
     }
 
     function openStock(code, name = "") {
+      const nextCode = String(code || "").trim().toUpperCase();
       state.currentCode = code;
       if (name) state.currentName = name;
+      if (state.kronosForecast && String(state.kronosForecast.thscode || "").toUpperCase() !== nextCode) {
+        state.kronosForecast = null;
+      }
+      window.dispatchEvent(
+        new CustomEvent("ashare:stock-changed", {
+          detail: { code: nextCode, name: name || "" },
+        })
+      );
       switchTab("stock", false);
       loadStock(false);
     }
@@ -657,6 +666,14 @@ export function initDashboardCore() {
       if (state.kronosForecast && state.kronosForecast.thscode !== String(data.thscode || "").toUpperCase()) {
         state.kronosForecast = null;
       }
+      window.dispatchEvent(
+        new CustomEvent("ashare:stock-changed", {
+          detail: {
+            code: String(data.thscode || "").trim().toUpperCase(),
+            name: displayName || "",
+          },
+        })
+      );
       renderKronosSummary();
       state.hoverIdx = -1;
       drawKline();
@@ -8687,25 +8704,35 @@ export function initDashboardCore() {
       }
     });
 
+    function emitKronosUpdated(detail) {
+      window.dispatchEvent(new CustomEvent("ashare:kronos-updated", { detail }));
+    }
+
     function renderKronosSummary(errMsg) {
       const bar = document.getElementById("kronosSummaryBar");
       const clearBtn = document.getElementById("kronosClearBtn");
-      if (!bar) return;
+      const activeCode = String(state.currentCode || "").toUpperCase();
       if (errMsg) {
-        bar.hidden = false;
-        bar.innerHTML = `<span class="kronos-badge fallback">Kronos 预测失败</span><span>${esc(errMsg)}</span>`;
+        if (bar) {
+          bar.hidden = false;
+          bar.innerHTML = `<span class="kronos-badge fallback">Kronos 预测失败</span><span>${esc(errMsg)}</span>`;
+        }
         if (clearBtn) clearBtn.hidden = true;
+        emitKronosUpdated({ code: activeCode, loading: false, forecast: null, error: String(errMsg) });
         return;
       }
       const kf = state.kronosForecast;
-      if (!kf || String(kf.thscode || "").toUpperCase() !== String(state.currentCode || "").toUpperCase()) {
-        bar.hidden = true;
-        bar.innerHTML = "";
+      if (!kf || String(kf.thscode || "").toUpperCase() !== activeCode) {
+        if (bar) {
+          bar.hidden = true;
+          bar.innerHTML = "";
+        }
         if (clearBtn) clearBtn.hidden = true;
+        emitKronosUpdated({ code: activeCode, loading: false, forecast: null, error: null });
         return;
       }
       if (clearBtn) clearBtn.hidden = false;
-      bar.hidden = false;
+      if (bar) bar.hidden = false;
       const sm = kf.summary || {};
       const ret = Number(sm.expected_return_pct || 0);
       const retCls = ret > 0 ? "up" : ret < 0 ? "down" : "";
@@ -8726,16 +8753,19 @@ export function initDashboardCore() {
           ${pl.clamped ? `<span class="brand-sub" title="模型原始极端波动已按 A 股风控区间夹逼">已风控夹逼</span>` : ""}
           <div class="kronos-plan-hint">持仓操作建议：${esc(pl.position_hint || "")}</div>
         </div>` : "";
-      bar.innerHTML = `
-        <span class="kronos-badge ${isFallback ? "fallback" : ""}">${esc(badgeText)}${cacheTag}</span>
-        <span>未来 <strong>${esc(kf.pred_len)}</strong> 日末价: <strong>${esc(fmtPrice(sm.pred_close, kf.thscode))}</strong></span>
-        <span>预期涨跌: <strong class="${retCls}">${ret >= 0 ? "+" : ""}${ret.toFixed(2)}%</strong></span>
-        <span>区间: <strong class="down">${Number(sm.max_downside_pct || 0).toFixed(2)}%</strong> ~ <strong class="up">+${Number(sm.max_upside_pct || 0).toFixed(2)}%</strong></span>
-        <span>看涨概率: <strong>${Number(sm.up_prob_pct || 0).toFixed(1)}%</strong> (${esc(sm.direction || "震荡")})</span>
-        <span>耗时: ${esc(kf.elapsed_ms || 0)}ms${reasonHtml}</span>
-        ${planHtml}
-        <div class="kronos-disclaimer">${esc(sm.disclaimer || "仅基于历史量价推演，不构成投资建议。")}</div>
-      `;
+      if (bar) {
+        bar.innerHTML = `
+          <span class="kronos-badge ${isFallback ? "fallback" : ""}">${esc(badgeText)}${cacheTag}</span>
+          <span>未来 <strong>${esc(kf.pred_len)}</strong> 日末价: <strong>${esc(fmtPrice(sm.pred_close, kf.thscode))}</strong></span>
+          <span>预期涨跌: <strong class="${retCls}">${ret >= 0 ? "+" : ""}${ret.toFixed(2)}%</strong></span>
+          <span>区间: <strong class="down">${Number(sm.max_downside_pct || 0).toFixed(2)}%</strong> ~ <strong class="up">+${Number(sm.max_upside_pct || 0).toFixed(2)}%</strong></span>
+          <span>看涨概率: <strong>${Number(sm.up_prob_pct || 0).toFixed(1)}%</strong> (${esc(sm.direction || "震荡")})</span>
+          <span>耗时: ${esc(kf.elapsed_ms || 0)}ms${reasonHtml}</span>
+          ${planHtml}
+          <div class="kronos-disclaimer">${esc(sm.disclaimer || "仅基于历史量价推演，不构成投资建议。")}</div>
+        `;
+      }
+      emitKronosUpdated({ code: String(kf.thscode || activeCode).toUpperCase(), loading: false, forecast: kf, error: null });
     }
 
     function clearKronosForecast() {
@@ -8764,6 +8794,7 @@ export function initDashboardCore() {
         bar.hidden = false;
         bar.innerHTML = `<span class="kronos-badge">${esc(model)}</span><span>正在推演未来 ${days} 个交易日 K 线路径（首次加载需下载权重，请稍候）...</span>`;
       }
+      emitKronosUpdated({ code, loading: true, forecast: null, error: null, days, model });
       try {
         if (typeof trackEvent === "function") {
           trackEvent("kronos_forecast", code, `${model}:${days}d`);

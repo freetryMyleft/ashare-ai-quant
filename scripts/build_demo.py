@@ -1146,6 +1146,7 @@ DEMO_SHIM_JS = r"""/* GitHub Pages 在线 Demo 拦截层：纯静态读取 demo-
     "/api/dragontiger",
     "/api/daily-picks",
     "/api/strong-picks",
+    "/api/pick-score",
     "/api/kronos/status",
     "/api/kronos/forecast",
     "/api/kronos/market",
@@ -2174,23 +2175,72 @@ DEMO_SHIM_JS = r"""/* GitHub Pages 在线 Demo 拦截层：纯静态读取 demo-
     if (path === "/api/daily-picks") return okJson(data.daily_picks);
     if (path === "/api/strong-picks") return okJson(data.strong_picks);
     if (path === "/api/pick-score") {
-      const code = (parsed.searchParams.get("thscode") || "600519.SH").toUpperCase();
-      const found = ((data.daily_picks && data.daily_picks.items) || []).find((x) => x.code === code);
-      if (found) return okJson(Object.assign({ as_of: todayStr() }, found));
-      const st = (data.stocks && data.stocks[code]) || {};
-      const px = Number((st.snapshot || {}).last_price) || 100;
-      const name = (st.valuation && st.valuation.name) || (st.snapshot && st.snapshot.name) || code;
+      const rawQuery = String(parsed.searchParams.get("thscode") || "600519.SH").trim();
+      const query = rawQuery || "600519.SH";
+      const upper = query.toUpperCase();
+      const pickLists = [
+        ...((data.daily_picks && Array.isArray(data.daily_picks.items) && data.daily_picks.items) || []),
+        ...((data.strong_picks && Array.isArray(data.strong_picks.items) && data.strong_picks.items) || []),
+      ];
+      const matchPick = (x) => {
+        if (!x) return false;
+        const c = String(x.code || "").toUpperCase();
+        const n = String(x.name || "").trim();
+        return c === upper || (upper.length === 6 && c.startsWith(upper + ".")) || (n && n.toUpperCase() === upper);
+      };
+      const found = pickLists.find(matchPick);
+      if (found) {
+        const px = Number(found.price ?? found.entry);
+        return okJson(Object.assign(
+          { as_of: todayStr(), qualified: true, reasons: [] },
+          found,
+          Number.isFinite(px) && px > 0 ? { live_price: px } : {}
+        ));
+      }
+      const stockEntries = Object.entries((data.stocks && typeof data.stocks === "object") ? data.stocks : {});
+      const matchedStock = stockEntries.find(([k, v]) => {
+        const ku = String(k || "").toUpperCase();
+        const nameA = String((v && v.valuation && v.valuation.name) || "").trim().toUpperCase();
+        const nameB = String((v && v.snapshot && v.snapshot.name) || "").trim().toUpperCase();
+        return ku === upper || (upper.length === 6 && ku.startsWith(upper + ".")) || (nameA && nameA === upper) || (nameB && nameB === upper);
+      });
+      if (matchedStock) {
+        const [stockCode, st] = matchedStock;
+        const rawPx = Number((st && st.snapshot && st.snapshot.last_price) || 0);
+        const name = (st && st.valuation && st.valuation.name) || (st && st.snapshot && st.snapshot.name) || stockCode;
+        if (Number.isFinite(rawPx) && rawPx > 0) {
+          return okJson({
+            qualified: false,
+            code: stockCode,
+            name,
+            as_of: todayStr(),
+            strategy: "pullback",
+            score: 72.5,
+            price: rawPx,
+            live_price: rawPx,
+            entry: rawPx,
+            stop: roundPx(rawPx * 0.94, stockCode),
+            target: roundPx(rawPx * 1.12, stockCode),
+            reasons: ["当前未连真机，以上为基于公开演示快照估算的参考分"],
+            reason: "在线 Demo 演示估算分（未连真机）：基于公开快照生成参考评分，输入授权码连接真机或本地启动后可运行实时 90 日前复权打分。",
+            breakdown: { trend: 20, volume: 18, valuation: 17, sector: 17.5 },
+          });
+        }
+      }
       return okJson({
-        code,
-        name,
+        qualified: false,
+        code: upper,
+        name: query,
         as_of: todayStr(),
-        strategy: "pullback",
-        score: 72.5,
-        entry: px,
-        stop: roundPx(px * 0.94, code),
-        target: roundPx(px * 1.12, code),
-        reason: "在线 Demo 演示评分：量价结构平稳，本地启动后可运行实时全量打分。",
-        breakdown: { trend: 20, volume: 18, valuation: 17, sector: 17.5 },
+        strategy: null,
+        score: 0,
+        price: null,
+        entry: null,
+        stop: null,
+        target: null,
+        reasons: ["离线演示快照未收录该标的近 90 日前复权日线（未连真机）"],
+        reason: "当前未连真机，离线演示快照未收录该标的行情，无法计算真实量价评分。请点击右上角「输入授权码连真机模型」或在本地启动看板后重试。",
+        breakdown: { trend: 0, volume: 0, valuation: 0, sector: 0 },
       });
     }
     if (path === "/api/pick-ai-analysis") {

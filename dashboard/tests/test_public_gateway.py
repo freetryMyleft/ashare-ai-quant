@@ -296,6 +296,8 @@ class TestPublicGatewayCodes(unittest.TestCase):
             "/api/dragontiger",
             "/api/daily-picks",
             "/api/strong-picks",
+            "/api/pick-score",
+            "/api/pick-score?thscode=600519.SH",
             "/api/intel/news",
             "/api/intel/sectors/hot",
             "/api/kronos/status",
