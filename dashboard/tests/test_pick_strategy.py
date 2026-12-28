@@ -258,6 +258,11 @@ class TestPickStrategy(unittest.TestCase):
         self.assertFalse(s_shallow["qualified"])
         self.assertFalse(s_deep["qualified"])
         self.assertGreater(s_shallow["score"], s_deep["score"])
+        self.assertEqual(len(s_shallow.get("breakdown") or []), 5)
+        for item in s_shallow["breakdown"]:
+            self.assertIn("score", item)
+            self.assertIn("max", item)
+            self.assertTrue(item.get("detail"))
 
 
 if __name__ == "__main__":

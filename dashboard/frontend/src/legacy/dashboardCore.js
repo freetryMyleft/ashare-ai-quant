@@ -8738,6 +8738,17 @@ export function initDashboardCore() {
       window.dispatchEvent(new CustomEvent("ashare:kronos-updated", { detail }));
     }
 
+    window.addEventListener("ashare:kronos-hydrate", (ev) => {
+      const detail = (ev && ev.detail) || {};
+      const code = String(detail.code || "").toUpperCase();
+      const kf = detail.forecast;
+      if (!code || !kf || code !== String(state.currentCode || "").toUpperCase()) return;
+      if (state.kronosLoading || state.kronosForecast) return;
+      state.kronosForecast = kf;
+      renderKronosSummary();
+      drawKline();
+    });
+
     function renderKronosSummary(errMsg) {
       const bar = document.getElementById("kronosSummaryBar");
       const clearBtn = document.getElementById("kronosClearBtn");

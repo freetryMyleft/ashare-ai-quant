@@ -808,6 +808,12 @@ def handle_pick_score(params: dict[str, list[str]], refresh: bool) -> Any:
         sim_summary=sim_sum,
         is_public_demo=is_pub,
     )
+    try:
+        cached_kf = kronos_forecast.find_cached_forecast(code)
+        if cached_kf is not None:
+            result["cached_kronos"] = cached_kf
+    except Exception:
+        pass
     return result
 
 

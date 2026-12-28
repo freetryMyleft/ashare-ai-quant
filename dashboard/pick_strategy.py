@@ -508,64 +508,114 @@ def score_stock(code: str, name: str, bars: Sequence[dict[str, Any]]) -> dict[st
 
     score = 7.0
     reasons: list[str] = []
+    breakdown: list[dict[str, Any]] = []
+
+    low_20d = min(b["low_price"] for b in cleaned[-20:])
+    dist_low_20d = (close_now - low_20d) / low_20d if low_20d > 0 else 0.0
+    ma10_vs_ma20 = (ma10 - ma20) / ma20 if ma20 > 0 else 0.0
+    ma20_slope = (ma20 - ma20_prev5) / ma20_prev5 if ma20_prev5 > 0 else 0.0
 
     # 1. 趋势分（0~14）：MA10 与 MA20 多头斜率连续打分
     trend_up = ma10 > ma20 and ma20 > ma20_prev5
     if trend_up:
-        score += 14.0
+        trend_pts = 14.0
     else:
-        ma10_vs_ma20 = (ma10 - ma20) / ma20 if ma20 > 0 else 0.0
-        ma20_slope = (ma20 - ma20_prev5) / ma20_prev5 if ma20_prev5 > 0 else 0.0
-        score += _lerp(ma10_vs_ma20, -0.08, 0.02, 0.0, 8.0)
-        score += _lerp(ma20_slope, -0.04, 0.02, 0.0, 6.0)
-        reasons.append("MA10 与 MA20 尚未形成明确多头向上趋势")
+        trend_pts = _lerp(ma10_vs_ma20, -0.08, 0.02, 0.0, 8.0) + _lerp(ma20_slope, -0.04, 0.02, 0.0, 6.0)
+        reasons.append(
+            f"MA10({_round_price(ma10)}) 与 MA20({_round_price(ma20)}) 尚未多头向上"
+            f"（差值 {ma10_vs_ma20 * 100:+.1f}%，5日斜率 {ma20_slope * 100:+.1f}%）"
+        )
+    score += trend_pts
+    breakdown.append({
+        "key": "trend",
+        "label": "趋势斜率",
+        "score": round(trend_pts, 1),
+        "max": 14.0,
+        "detail": f"MA10 {_round_price(ma10)} / MA20 {_round_price(ma20)}（{ma10_vs_ma20 * 100:+.1f}%）",
+    })
 
     # 2. 均线位置分（0~12）：相对 MA20 位置连续打分
     ma20_bias = (close_now - ma20) / ma20 if ma20 > 0 else 0.0
-    score += _lerp(ma20_bias, -0.12, 0.03, 0.0, 12.0)
+    ma20_pts = _lerp(ma20_bias, -0.12, 0.03, 0.0, 12.0)
+    score += ma20_pts
     if close_now < ma20 * 0.99:
-        reasons.append("现价位于 20 日均线下方，偏弱")
+        reasons.append(
+            f"现价 {_round_price(close_now)} 低于 MA20({_round_price(ma20)}) {abs(ma20_bias) * 100:.1f}%"
+            f"，距20日低点 {_round_price(low_20d)} 空间 {dist_low_20d * 100:+.1f}%"
+        )
+    breakdown.append({
+        "key": "ma20",
+        "label": "均线位置",
+        "score": round(ma20_pts, 1),
+        "max": 12.0,
+        "detail": f"偏离MA20 {ma20_bias * 100:+.1f}% · 距低点 {dist_low_20d * 100:+.1f}%",
+    })
 
     # 3. 防追高/乖离分（0~8）
     ret_5d = (close_now - closes[-6]) / closes[-6] if closes[-6] > 0 else 0.0
     if ret_5d <= _MAX_5D_RETURN_RATIO and ma20_bias <= _MAX_MA20_BIAS_RATIO:
-        score += 8.0
+        bias_pts = 8.0
     else:
         over_5d = max(0.0, ret_5d - _MAX_5D_RETURN_RATIO)
         over_bias = max(0.0, ma20_bias - _MAX_MA20_BIAS_RATIO)
         penalty = _lerp(max(over_5d, over_bias), 0.0, 0.15, 0.0, 6.0)
-        score += 8.0 - penalty
-        reasons.append(f"短期偏热（近5日 {ret_5d * 100:.1f}% / 相对MA20乖离 {ma20_bias * 100:.1f}%）")
+        bias_pts = 8.0 - penalty
+        reasons.append(f"短期偏热（近5日 {ret_5d * 100:+.1f}% / 相对MA20乖离 {ma20_bias * 100:+.1f}%）")
+    score += bias_pts
+    breakdown.append({
+        "key": "bias",
+        "label": "防追高",
+        "score": round(bias_pts, 1),
+        "max": 8.0,
+        "detail": f"近5日 {ret_5d * 100:+.1f}%",
+    })
 
     # 4. 回撤健康度分（0~10）
     recent_high = max(b["high_price"] for b in cleaned[-20:])
     pullback_depth = (recent_high - close_now) / recent_high if recent_high > 0 else 0.0
     if pullback_depth < 0.03:
-        score += 8.0
-        reasons.append("距近20日高点回撤不足3%，且未构成放量突破平台形态")
+        pb_pts = 8.0
+        reasons.append(f"距近20日高点({_round_price(recent_high)})回撤仅 {pullback_depth * 100:.1f}%，但尚未放量突破平台")
     elif pullback_depth > 0.12:
-        score += _lerp(pullback_depth, 0.12, 0.28, 10.0, 0.0)
-        reasons.append(f"距近20日高点回撤已达 {pullback_depth * 100:.1f}%（超过12%温和回踩上限）")
+        pb_pts = _lerp(pullback_depth, 0.12, 0.28, 10.0, 0.0)
+        reasons.append(f"距近20日高点({_round_price(recent_high)})回撤 {pullback_depth * 100:.1f}%（超12%温和回踩上限）")
     else:
-        score += 10.0
+        pb_pts = 10.0
+    score += pb_pts
+    breakdown.append({
+        "key": "pullback",
+        "label": "回撤健康",
+        "score": round(pb_pts, 1),
+        "max": 10.0,
+        "detail": f"距高点 -{pullback_depth * 100:.1f}%（高 {_round_price(recent_high)}）",
+    })
 
     # 5. 量价配合分（0~8）
     vol_ratio = (vols[-1] / vol_ma20) if vol_ma20 > 0 else 1.0
     is_bull_bar = close_now >= cleaned[-1]["open_price"]
     if vols[-1] <= 0:
+        vol_pts = 0.0
         reasons.append("最新交易日无有效成交量")
     elif is_bull_bar and vol_ratio >= 1.2:
-        score += _lerp(vol_ratio, 1.2, 2.0, 6.0, 8.0)
+        vol_pts = _lerp(vol_ratio, 1.2, 2.0, 6.0, 8.0)
     elif is_bull_bar and vol_ratio <= 0.85:
-        score += _lerp(vol_ratio, 0.4, 0.85, 7.0, 5.5)
+        vol_pts = _lerp(vol_ratio, 0.4, 0.85, 7.0, 5.5)
     elif not is_bull_bar and vol_ratio >= 1.2:
-        score += _lerp(vol_ratio, 1.2, 2.2, 3.0, 1.0)
+        vol_pts = _lerp(vol_ratio, 1.2, 2.2, 3.0, 1.0)
     elif not is_bull_bar and vol_ratio <= 0.8:
-        score += _lerp(vol_ratio, 0.4, 0.8, 6.0, 4.5)
+        vol_pts = _lerp(vol_ratio, 0.4, 0.8, 6.0, 4.5)
     else:
-        score += 5.0 if is_bull_bar else 4.0
+        vol_pts = 5.0 if is_bull_bar else 4.0
         if 0.80 < vol_ratio < 1.50:
             reasons.append(f"量能处于中性区间（20日均量的 {vol_ratio:.2f} 倍），既未明显放量突破也未缩量回踩")
+    score += vol_pts
+    breakdown.append({
+        "key": "volume",
+        "label": "量价配合",
+        "score": round(vol_pts, 1),
+        "max": 8.0,
+        "detail": f"{'阳线' if is_bull_bar else '阴线'} · 量比 {vol_ratio:.2f}x",
+    })
 
     # 给出客观参考支撑止损与 2:1 止盈参考位
     low_5d = min(b["low_price"] for b in cleaned[-5:])
@@ -590,4 +640,5 @@ def score_stock(code: str, name: str, bars: Sequence[dict[str, Any]]) -> dict[st
         "score": final_score,
         "reasons": reasons,
         "reason": summary,
+        "breakdown": breakdown,
     }

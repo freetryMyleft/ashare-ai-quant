@@ -889,6 +889,48 @@ def load_latest_snapshot(path: Path | None = None) -> dict[str, Any] | None:
     return out
 
 
+def find_cached_forecast(thscode: str) -> dict[str, Any] | None:
+    """只读查找某只股票最新的本地 Kronos 预测缓存（先查定时快照，再扫缓存目录）。"""
+    code = str(thscode or "").strip().upper()
+    if not code:
+        return None
+    try:
+        latest = load_latest_snapshot()
+        items = (latest or {}).get("items") or {}
+        hit = items.get(code)
+        if isinstance(hit, dict) and hit.get("summary") and hit.get("forecast"):
+            out = _ensure_plan(dict(hit))
+            out["cached"] = True
+            return out
+    except Exception:
+        pass
+
+    try:
+        if CACHE_DIR.is_dir():
+            files = sorted(
+                CACHE_DIR.glob("*.json"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )[:80]
+            for f in files:
+                try:
+                    obj = json.loads(f.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if (
+                    isinstance(obj, dict)
+                    and str(obj.get("thscode") or "").upper() == code
+                    and obj.get("summary")
+                    and obj.get("forecast")
+                ):
+                    out = _ensure_plan(dict(obj))
+                    out["cached"] = True
+                    return out
+    except Exception:
+        pass
+    return None
+
+
 LATEST_MARKET_SNAPSHOT_PATH = BASE_DIR / ".sim-portfolio" / "kronos_market_latest.json"
 
 

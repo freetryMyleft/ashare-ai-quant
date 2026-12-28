@@ -14,6 +14,14 @@ interface EntryGatesResult {
   gates?: EntryGateItem[];
 }
 
+interface ScoreBreakdownItem {
+  key?: string;
+  label?: string;
+  score?: number;
+  max?: number;
+  detail?: string;
+}
+
 interface PickScoreData {
   qualified?: boolean;
   code?: string;
@@ -29,6 +37,8 @@ interface PickScoreData {
   reason?: string;
   as_of?: string;
   entry_gates?: EntryGatesResult | null;
+  breakdown?: ScoreBreakdownItem[];
+  cached_kronos?: KronosForecastPayload | null;
 }
 
 interface KronosPlan {
@@ -267,6 +277,7 @@ export function initStockInsightPanel(bridge: DashboardBridge): void {
   let pickLoading = false;
   let kronosLoading = false;
   let kronosLoadingDays: number | null = null;
+  let kronosLoadedCode = "";
 
   function updateSymbolHeader(): void {
     if (!activeCode) {
@@ -422,6 +433,32 @@ export function initStockInsightPanel(bridge: DashboardBridge): void {
       pickBody.appendChild(kpiGrid);
     }
 
+    // 5 项量化子分拆解条
+    const bdItems = Array.isArray(data.breakdown) ? data.breakdown : [];
+    if (bdItems.length > 0) {
+      const bdGrid = el("div", "sinsight-breakdown");
+      for (const item of bdItems) {
+        const sc = toNum(item.score) ?? 0;
+        const mx = Math.max(1, toNum(item.max) ?? 10);
+        const pct = Math.max(0, Math.min(100, (sc / mx) * 100));
+        const row = el("div", "sinsight-bd-item");
+        const top = el("div", "sinsight-bd-top");
+        top.appendChild(el("span", "sinsight-bd-label", String(item.label || item.key || "")));
+        top.appendChild(el("span", "sinsight-bd-score num", `${sc.toFixed(1)}/${mx.toFixed(0)}`));
+        const bar = el("div", "sinsight-bd-bar");
+        const fillEl = el("div", `sinsight-bd-fill ${pct >= 70 ? "is-high" : pct >= 45 ? "is-mid" : "is-low"}`);
+        fillEl.style.width = `${pct.toFixed(0)}%`;
+        bar.appendChild(fillEl);
+        row.appendChild(top);
+        row.appendChild(bar);
+        if (item.detail) {
+          row.appendChild(el("div", "sinsight-bd-detail", String(item.detail)));
+        }
+        bdGrid.appendChild(row);
+      }
+      pickBody.appendChild(bdGrid);
+    }
+
     // 命中依据或未命中原因
     const reasons = Array.isArray(data.reasons)
       ? data.reasons.map((item) => String(item || "").trim()).filter(Boolean)
@@ -437,6 +474,16 @@ export function initStockInsightPanel(bridge: DashboardBridge): void {
       pickBody.appendChild(list);
     } else if (data.reason) {
       pickBody.appendChild(el("div", "sinsight-reason-box", String(data.reason)));
+    }
+
+    // 若后端命中了本地 Kronos 缓存且右栏尚未推演/加载当前股票，自动秒填充并同步 K 线图
+    if (data.cached_kronos && !kronosLoading && kronosLoadedCode !== code) {
+      renderKronosForecast(data.cached_kronos);
+      window.dispatchEvent(
+        new CustomEvent("ashare:kronos-hydrate", {
+          detail: { code, forecast: data.cached_kronos },
+        }),
+      );
     }
   }
 
@@ -479,6 +526,7 @@ export function initStockInsightPanel(bridge: DashboardBridge): void {
   function renderKronosEmpty(): void {
     kronosLoading = false;
     kronosLoadingDays = null;
+    kronosLoadedCode = "";
     syncKronosButtons(null);
     kronosBadge.className = "sinsight-badge";
     kronosBadge.textContent = activeCode ? "待推演" : "未选择";
@@ -534,6 +582,7 @@ export function initStockInsightPanel(bridge: DashboardBridge): void {
     syncKronosButtons(predLen);
 
     const code = normCode(kf.thscode) || activeCode;
+    kronosLoadedCode = code;
     const sm = kf.summary || {};
     const pl = kf.plan || null;
     const isFallback = kf.engine !== "kronos";

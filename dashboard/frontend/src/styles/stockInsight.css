@@ -387,6 +387,53 @@
   color: var(--accent);
 }
 
+/* 5 项量化子分拆解条 */
+.sinsight-breakdown {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 1px);
+  background: var(--bg-card);
+}
+.sinsight-bd-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.sinsight-bd-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+}
+.sinsight-bd-label { color: var(--text); font-weight: 600; }
+.sinsight-bd-score { color: var(--text-dim); }
+.sinsight-bd-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--bg-elev);
+  overflow: hidden;
+}
+.sinsight-bd-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--warn);
+}
+.sinsight-bd-fill.is-high { background: var(--up); }
+.sinsight-bd-fill.is-mid { background: var(--warn); }
+.sinsight-bd-fill.is-low { background: var(--down); }
+.sinsight-bd-detail {
+  font-size: 10.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .sinsight-reasons {
   margin: 0;
   padding-left: 16px;
