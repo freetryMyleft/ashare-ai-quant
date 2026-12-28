@@ -265,7 +265,7 @@ export async function streamLlmChat(
       throw new Error(streamError);
     }
     if (!finalResult) {
-      throw new Error("流式连接提前结束，未收到最终报告");
+      throw new Error("流式连接提前结束，未收到最终报告（可能因网络波动、服务重启或模型等待超时，请重试）");
     }
     return finalResult;
   } finally {

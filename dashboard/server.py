@@ -163,10 +163,16 @@ def resolve_thscode(raw_input: str, refresh: bool = False) -> str:
     return validate_thscode(str(pick["thscode"])).upper()
 
 
-def validate_int(raw: str | None, default: int, min_val: int, max_val: int) -> int:
-    if raw is None or not raw.strip():
+def validate_int(raw: str | int | None, default: int, min_val: int, max_val: int) -> int:
+    if raw is None or isinstance(raw, bool):
         return default
-    val = int(raw.strip())
+    if isinstance(raw, int):
+        val = raw
+    else:
+        text = str(raw).strip()
+        if not text:
+            return default
+        val = int(text)
     if val < min_val or val > max_val:
         raise ValueError(f"整数参数超出范围 [{min_val}, {max_val}]: {val}")
     return val
@@ -1622,6 +1628,23 @@ def handle_public_ping(_params: dict[str, list[str]], _refresh: bool) -> Any:
     }
 
 
+def handle_public_audit(params: dict[str, list[str]], _refresh: bool) -> Any:
+    """本机私有接口：查看公网授权码列表及各授权码操作审计日志。"""
+    label = (params.get("label", [""])[0] or "").strip()
+    code = (params.get("code", [""])[0] or "").strip()
+    kind = (params.get("kind", [""])[0] or "").strip()
+    limit = validate_int(params.get("limit", [None])[0], default=100, min_val=1, max_val=500)
+    return {
+        "codes": public_gateway.list_codes(),
+        "audit": public_gateway.get_audit_log(
+            label=label,
+            code=code,
+            kind=kind,
+            limit=limit,
+        ),
+    }
+
+
 def handle_kronos_status(_params: dict[str, list[str]], _refresh: bool) -> Any:
     return kronos_forecast.kronos_status()
 
@@ -1986,6 +2009,7 @@ def handle_kronos_forecast(params: dict[str, list[str]], refresh: bool) -> Any:
 
 API_ROUTES = {
     "/api/public/ping": handle_public_ping,
+    "/api/public/audit": handle_public_audit,
     "/api/market-overview": handle_market_overview,
     "/api/market-radar": handle_market_radar,
     "/api/daily-brief": handle_daily_brief,
@@ -2062,57 +2086,113 @@ class DashboardHandler(BaseHTTPRequestHandler):
         lower = (reason or "").lower()
         return 429 if ("次数" in reason or "quota" in lower) else 401
 
+    def _extract_audit_query_detail(self) -> str:
+        raw_q = urlparse(self.path).query
+        if not raw_q:
+            return ""
+        qs = parse_qs(raw_q)
+        parts: list[str] = []
+        for k in ("thscode", "thscodes", "codes", "q", "code", "date", "days", "tag", "scope"):
+            vals = qs.get(k)
+            if vals and vals[0]:
+                parts.append(f"{k}={vals[0]}")
+        return ", ".join(parts)[:160]
+
+    def _set_audit_detail(self, detail: str) -> None:
+        meta = getattr(self, "_public_audit_meta", None)
+        if isinstance(meta, dict) and detail:
+            meta["detail"] = str(detail)[:160]
+
     def _run_with_public_guard(self, method: str, path: str, action: Any) -> None:
-        """在 PUBLIC_DEMO_SERVER=1 时统一执行路由白名单、Origin、限流、并发槽位与授权码守卫。"""
+        """在 PUBLIC_DEMO_SERVER=1 时统一执行路由白名单、Origin、限流、并发槽位、审计日志与授权码守卫。"""
         if not public_gateway.is_public_demo_mode():
             action()
             return
 
-        origin = (self.headers.get("Origin") or "").strip()
-        if origin and not public_gateway.is_allowed_origin(origin):
-            self.send_json(403, {"ok": False, "error": "不允许的 Origin"})
-            return
-
-        allowed, kind = public_gateway.is_public_route_allowed(method, path)
-        if not allowed:
-            self.send_json(403, {"ok": False, "error": "公网沙盒模式已禁绝此私人或写接口"})
-            return
-
-        if kind in ("public", "verify"):
-            action()
-            return
-
+        t0 = time.monotonic()
         code = (self.headers.get("X-Demo-Code") or "").strip()
-        if kind == "read":
-            ok, _info, reason = public_gateway.verify_code(code, kind="read", consume=False)
-            if not ok:
-                status = self._verify_demo_code_error_status(reason)
-                self.send_json(status, {"ok": False, "error": reason or "授权码无效"})
-                return
-            action()
-            return
+        audit_meta: dict[str, Any] = {
+            "code": code,
+            "label": "",
+            "kind": "",
+            "status": 0,
+            "detail": self._extract_audit_query_detail(),
+            "client_ip": self._get_client_ip(),
+        }
+        self._public_audit_meta = audit_meta
+        should_audit = path.startswith("/api/") and path != "/api/public/ping"
 
-        if kind in ("kronos", "llm"):
-            rl_ok, retry_after = public_gateway.check_rate_limit(self._get_client_ip(), kind=kind)
-            if not rl_ok:
-                self.send_json(
-                    429,
-                    {"ok": False, "error": f"请求过于频繁，请在 {retry_after} 秒后再试"},
-                )
+        try:
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin and not public_gateway.is_allowed_origin(origin):
+                audit_meta["kind"] = "blocked"
+                audit_meta["detail"] = f"origin={origin}"[:160]
+                self.send_json(403, {"ok": False, "error": "不允许的 Origin"})
                 return
-            with public_gateway.acquire_compute_slot(kind) as acquired:
-                if not acquired:
-                    self.send_json(429, {"ok": False, "error": "当前算力并发已满，请稍后再试"})
-                    return
-                ok, _info, reason = public_gateway.verify_code(code, kind=kind, consume=True)
+
+            allowed, kind = public_gateway.is_public_route_allowed(method, path)
+            audit_meta["kind"] = kind
+            if not allowed:
+                self.send_json(403, {"ok": False, "error": "公网沙盒模式已禁绝此私人或写接口"})
+                return
+
+            if kind in ("public", "verify"):
+                action()
+                return
+
+            if kind == "read":
+                ok, info, reason = public_gateway.verify_code(code, kind="read", consume=False)
+                if info:
+                    audit_meta["label"] = str(info.get("label") or "")
                 if not ok:
                     status = self._verify_demo_code_error_status(reason)
+                    audit_meta["detail"] = reason or "授权码无效"
                     self.send_json(status, {"ok": False, "error": reason or "授权码无效"})
                     return
                 action()
-            return
+                return
 
-        self.send_json(403, {"ok": False, "error": "公网沙盒模式已禁绝此私人或写接口"})
+            if kind in ("kronos", "llm"):
+                rl_ok, retry_after = public_gateway.check_rate_limit(audit_meta["client_ip"], kind=kind)
+                if not rl_ok:
+                    audit_meta["detail"] = f"rate_limit retry_after={retry_after}s"
+                    self.send_json(
+                        429,
+                        {"ok": False, "error": f"请求过于频繁，请在 {retry_after} 秒后再试"},
+                    )
+                    return
+                with public_gateway.acquire_compute_slot(kind) as acquired:
+                    if not acquired:
+                        audit_meta["detail"] = "compute_slot_full"
+                        self.send_json(429, {"ok": False, "error": "当前算力并发已满，请稍后再试"})
+                        return
+                    ok, info, reason = public_gateway.verify_code(code, kind=kind, consume=True)
+                    if info:
+                        audit_meta["label"] = str(info.get("label") or "")
+                    if not ok:
+                        status = self._verify_demo_code_error_status(reason)
+                        audit_meta["detail"] = reason or "授权码无效"
+                        self.send_json(status, {"ok": False, "error": reason or "授权码无效"})
+                        return
+                    action()
+                return
+
+            self.send_json(403, {"ok": False, "error": "公网沙盒模式已禁绝此私人或写接口"})
+        finally:
+            if should_audit:
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                public_gateway.record_audit_event(
+                    code=str(audit_meta.get("code") or ""),
+                    label=str(audit_meta.get("label") or ""),
+                    method=method,
+                    path=path,
+                    kind=str(audit_meta.get("kind") or ""),
+                    status=int(audit_meta.get("status") or 0),
+                    client_ip=str(audit_meta.get("client_ip") or ""),
+                    detail=str(audit_meta.get("detail") or ""),
+                    elapsed_ms=elapsed_ms,
+                )
+            self._public_audit_meta = None
 
     def do_OPTIONS(self) -> None:
         if not public_gateway.is_public_demo_mode():
@@ -2132,6 +2212,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def send_json(self, status: int, body: dict[str, Any]) -> None:
+        meta = getattr(self, "_public_audit_meta", None)
+        if isinstance(meta, dict):
+            meta["status"] = int(status)
+            if status >= 400 and not meta.get("detail") and isinstance(body, dict) and body.get("error"):
+                meta["detail"] = str(body.get("error"))[:160]
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -2204,7 +2289,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if not public_demo:
-            if (path in ("/api/local-holdings", "/api/daily-brief", "/api/analytics/summary", "/api/scheduler/config", "/api/warehouse/status", "/api/kronos/latest", "/api/kronos/eval", "/api/llm/config") or path.startswith("/api/review") or path.startswith("/api/delivery/")) and not self._private_view():
+            if (path in ("/api/local-holdings", "/api/daily-brief", "/api/analytics/summary", "/api/scheduler/config", "/api/warehouse/status", "/api/kronos/latest", "/api/kronos/eval", "/api/llm/config", "/api/public/audit") or path.startswith("/api/review") or path.startswith("/api/delivery/")) and not self._private_view():
                 self.send_json(403, {"ok": False, "error": "仅限本机私人看盘页"})
                 return
             if (path in ("/api/daily-picks", "/api/strong-picks", "/api/pick-score", "/api/pick-ai-analysis", "/api/market-radar") or path.startswith("/api/sim/") or path.startswith("/api/alerts/") or path.startswith("/api/intel/") or path.startswith("/api/kronos/") or path == "/api/quotes/source") and self._is_cross_site_request():
@@ -2679,6 +2764,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     if isinstance(payload, dict):
                         code = str(payload.get("code") or "").strip()
         ok, info, reason = public_gateway.verify_code(code, consume=False)
+        meta = getattr(self, "_public_audit_meta", None)
+        if isinstance(meta, dict):
+            meta["code"] = code
+            if info:
+                meta["label"] = str(info.get("label") or "")
+            meta["detail"] = "verify_ok" if ok else (reason or "授权码无效")
         if not ok:
             status = self._verify_demo_code_error_status(reason)
             self.send_json(
@@ -2809,6 +2900,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_json(400, {"ok": False, "data": None, "error": "请求体必须为 JSON 对象", "fetched_at": now_sh_iso()})
                 return
             messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+            last_q = next(
+                (str(m.get("content") or "").strip() for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "user"),
+                "",
+            )
+            if last_q:
+                self._set_audit_detail(f"q={last_q[:80]}")
+            meta = getattr(self, "_public_audit_meta", None)
+            if isinstance(meta, dict):
+                meta["status"] = 200
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -2819,17 +2919,32 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
             stream_open = True
+            stream_lock = threading.Lock()
+            heartbeat_stop = threading.Event()
+
+            def write_raw_sse(raw: bytes) -> None:
+                nonlocal stream_open
+                with stream_lock:
+                    if not stream_open:
+                        return
+                    try:
+                        self.wfile.write(raw)
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        stream_open = False
 
             def send_sse(event: str, data: dict[str, Any]) -> None:
-                nonlocal stream_open
-                if not stream_open:
-                    return
                 frame = f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n".encode("utf-8")
-                try:
-                    self.wfile.write(frame)
-                    self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    stream_open = False
+                write_raw_sse(frame)
+
+            def _heartbeat_loop() -> None:
+                while not heartbeat_stop.wait(8.0):
+                    if not stream_open:
+                        break
+                    write_raw_sse(b": keepalive\n\n")
+
+            hb_thread = threading.Thread(target=_heartbeat_loop, name="sse-keepalive", daemon=True)
+            hb_thread.start()
 
             initial_trace: list[dict[str, Any]] = []
             try:
@@ -2854,6 +2969,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 send_sse("done", {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
             except Exception as exc:
                 send_sse("error", {"ok": False, "data": None, "error": str(exc)[:240], "fetched_at": now_sh_iso()})
+            finally:
+                heartbeat_stop.set()
+                hb_thread.join(timeout=1.0)
             return
         if parsed.path == "/api/delivery/import":
             if public_demo or not self._private_view():

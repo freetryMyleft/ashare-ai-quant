@@ -20,10 +20,13 @@ class PublicGatewayApiTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
         self.codes_path = Path(self._tmpdir.name) / "demo_access_codes.json"
+        self.audit_path = Path(self._tmpdir.name) / "demo_access_audit.jsonl"
         self.env_patch = mock.patch.dict(os.environ, {"PUBLIC_DEMO_SERVER": "1"}, clear=False)
         self.codes_patch = mock.patch.object(public_gateway, "DEFAULT_CODES_PATH", self.codes_path)
+        self.audit_patch = mock.patch.object(public_gateway, "DEFAULT_AUDIT_PATH", self.audit_path)
         self.env_patch.start()
         self.codes_patch.start()
+        self.audit_patch.start()
 
         # 隔离内存限流状态，避免测试间互相污染
         with public_gateway._RATE_LOCK:
@@ -48,6 +51,7 @@ class PublicGatewayApiTest(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join(timeout=2)
+        self.audit_patch.stop()
         self.codes_patch.stop()
         self.env_patch.stop()
         self._tmpdir.cleanup()
@@ -303,6 +307,47 @@ class PublicGatewayApiTest(unittest.TestCase):
             tools, _ = srv._build_llm_harness_tools()
             self.assertIn("query_warehouse_sql", tools)
             self.assertIn("get_kronos_eval", tools)
+
+    def test_audit_endpoint_records_and_enforces_private_view(self) -> None:
+        audit_path = Path(self._tmpdir.name) / "demo_access_audit.jsonl"
+        with mock.patch.object(srv.public_gateway, "DEFAULT_AUDIT_PATH", audit_path):
+            # 沙盒模式产生两条操作（一条 verify、一条被拦截私人路由）
+            st_v, _, _ = self._request(
+                "POST",
+                "/api/public/verify",
+                headers={"X-Demo-Code": self.valid_code},
+            )
+            self.assertEqual(st_v, 200)
+            st_b, _, _ = self._request(
+                "GET",
+                "/api/local-holdings",
+                headers={"X-Demo-Code": self.valid_code},
+            )
+            self.assertEqual(st_b, 403)
+            # 沙盒模式查询审计接口本身也必须 403
+            st_sb, _, _ = self._request(
+                "GET",
+                "/api/public/audit",
+                headers={"X-Demo-Code": self.valid_code, "X-Dashboard-View": "private"},
+            )
+            self.assertEqual(st_sb, 403)
+
+            # 切回本机模式：无私有头 403，带私有头 200 且绝不泄露明文授权码
+            with mock.patch.dict(os.environ, {"PUBLIC_DEMO_SERVER": "0"}, clear=False):
+                st_deny, _, _ = self._request("GET", "/api/public/audit")
+                self.assertEqual(st_deny, 403)
+
+                st_ok, _, body = self._request(
+                    "GET",
+                    "/api/public/audit?limit=20",
+                    headers={"X-Dashboard-View": "private"},
+                )
+                self.assertEqual(st_ok, 200)
+                self.assertTrue(body["ok"])
+                raw_json = json.dumps(body, ensure_ascii=False)
+                self.assertNotIn(self.valid_code, raw_json)
+                self.assertGreaterEqual(body["data"]["audit"]["total_matched"], 2)
+                self.assertTrue(any(e["path"] == "/api/local-holdings" and e["status"] == 403 for e in body["data"]["audit"]["events"]))
 
 
 if __name__ == "__main__":

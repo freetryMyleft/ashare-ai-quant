@@ -35,14 +35,20 @@ BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CODES_PATH = (
     BASE_DIR / ".sim-portfolio" / "demo_access_codes.json"
 )
+DEFAULT_AUDIT_PATH = (
+    BASE_DIR / ".sim-portfolio" / "demo_access_audit.jsonl"
+)
 
 SH = timezone(timedelta(hours=8))
 _CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 剔除易混淆字符 0/O/1/I
 _ENV_DEFAULT_MAX_CALLS = 999
 _ENV_LONG_EXPIRY_DAYS = 3650
 _MAX_RATE_BUCKETS = 4096
+_MAX_AUDIT_DETAIL_CHARS = 160
+_MAX_AUDIT_SCAN_LINES = 5000
 
 _LEDGER_LOCK = threading.Lock()
+_AUDIT_LOCK = threading.Lock()
 _RATE_LOCK = threading.Lock()
 _SEM_LOCK = threading.Lock()
 
@@ -61,6 +67,7 @@ _STATIC_ALLOWED_ORIGINS = frozenset(
 
 _PUBLIC_READ_ROUTES = frozenset(
     {
+        "/api/search",
         "/api/stock",
         "/api/quotes",
         "/api/market-overview",
@@ -601,6 +608,147 @@ def is_public_route_allowed(method: str, path: str) -> tuple[bool, str]:
     return False, "blocked"
 
 
+def _resolve_audit_path(path: str | Path | None) -> Path:
+    return Path(path) if path is not None else DEFAULT_AUDIT_PATH
+
+
+def record_audit_event(
+    *,
+    code: str = "",
+    code_masked: str = "",
+    label: str = "",
+    method: str = "",
+    path: str = "",
+    kind: str = "",
+    status: int = 200,
+    client_ip: str = "",
+    detail: str = "",
+    elapsed_ms: int = 0,
+    audit_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """追加一条公网授权码操作审计事件到 JSONL（绝不记录明文授权码）。"""
+    norm_code = _normalize_code(code)
+    masked = (code_masked or "").strip() or (mask_code(norm_code) if norm_code else "")
+    clean_detail = str(detail or "").replace("\r", " ").replace("\n", " ").strip()
+    if norm_code and norm_code in clean_detail.upper():
+        clean_detail = clean_detail.replace(norm_code, masked).replace(norm_code.lower(), masked)
+    if len(clean_detail) > _MAX_AUDIT_DETAIL_CHARS:
+        clean_detail = clean_detail[:_MAX_AUDIT_DETAIL_CHARS] + "…"
+
+    event = {
+        "ts": _now_iso(),
+        "code_masked": masked,
+        "label": str(label or "").strip()[:60],
+        "method": str(method or "").upper().strip(),
+        "path": str(path or "").strip()[:120],
+        "kind": str(kind or "").strip()[:24],
+        "status": int(status),
+        "client_ip": str(client_ip or "").strip()[:64],
+        "detail": clean_detail,
+        "elapsed_ms": max(0, int(elapsed_ms)),
+    }
+    target = _resolve_audit_path(audit_path)
+    line = json.dumps(event, ensure_ascii=False) + "\n"
+    with _AUDIT_LOCK:
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+        except OSError:
+            pass
+    return event
+
+
+def get_audit_log(
+    *,
+    label: str = "",
+    code: str = "",
+    kind: str = "",
+    limit: int = 100,
+    audit_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """读取并按授权码聚合公网体验操作审计日志（时间倒序）。"""
+    target = _resolve_audit_path(audit_path)
+    clean_label = str(label or "").strip().lower()
+    raw_code = str(code or "").strip()
+    code_filter_masked = mask_code(raw_code).lower() if raw_code else ""
+    code_filter_raw = raw_code.lower()
+    clean_kind = str(kind or "").strip().lower()
+    safe_limit = max(1, min(500, int(limit or 100)))
+
+    raw_events: list[dict[str, Any]] = []
+    with _AUDIT_LOCK:
+        if target.exists():
+            try:
+                lines = target.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                lines = []
+            for line in lines[-_MAX_AUDIT_SCAN_LINES:]:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    raw_events.append(obj)
+
+    filtered: list[dict[str, Any]] = []
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    for ev in reversed(raw_events):
+        ev_label = str(ev.get("label") or "")
+        ev_masked = str(ev.get("code_masked") or "")
+        ev_kind = str(ev.get("kind") or "")
+        if clean_label and clean_label not in ev_label.lower():
+            continue
+        if code_filter_raw:
+            if (
+                code_filter_raw not in ev_masked.lower()
+                and code_filter_masked != ev_masked.lower()
+            ):
+                continue
+        if clean_kind and ev_kind.lower() != clean_kind:
+            continue
+
+        filtered.append(ev)
+        gkey = (ev_masked or "-", ev_label or "未标记")
+        bucket = grouped.get(gkey)
+        if bucket is None:
+            bucket = {
+                "code_masked": gkey[0],
+                "label": gkey[1],
+                "total_ops": 0,
+                "kronos_ops": 0,
+                "llm_ops": 0,
+                "read_ops": 0,
+                "verify_ops": 0,
+                "blocked_ops": 0,
+                "last_seen": ev.get("ts"),
+                "last_action": f"{ev.get('method', '')} {ev.get('path', '')}".strip(),
+                "last_detail": ev.get("detail") or "",
+            }
+            grouped[gkey] = bucket
+        bucket["total_ops"] += 1
+        st = int(ev.get("status") or 0)
+        if ev_kind == "kronos" and st < 400:
+            bucket["kronos_ops"] += 1
+        elif ev_kind == "llm" and st < 400:
+            bucket["llm_ops"] += 1
+        elif ev_kind == "read" and st < 400:
+            bucket["read_ops"] += 1
+        elif ev_kind == "verify":
+            bucket["verify_ops"] += 1
+        if ev_kind == "blocked" or st in (401, 403, 429):
+            bucket["blocked_ops"] += 1
+
+    by_code = sorted(grouped.values(), key=lambda x: str(x.get("last_seen") or ""), reverse=True)
+    return {
+        "total_matched": len(filtered),
+        "by_code": by_code,
+        "events": filtered[:safe_limit],
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="公网体验网关授权码管理工具"
@@ -630,6 +778,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_revoke = sub.add_parser("revoke", help="禁用指定授权码")
     p_revoke.add_argument("--code", required=True, help="要禁用的授权码")
     p_revoke.add_argument("--path", default=None, help="自定义账本路径（可选）")
+
+    p_logs = sub.add_parser("logs", help="查看不同授权码的操作审计记录")
+    p_logs.add_argument("--label", default="", help="按备注标签筛选（可选）")
+    p_logs.add_argument("--code", default="", help="按授权码或掩码筛选（可选）")
+    p_logs.add_argument("--kind", default="", help="按类型筛选：read/kronos/llm/verify/blocked")
+    p_logs.add_argument("--limit", type=int, default=30, help="返回最近条数（默认 30）")
+    p_logs.add_argument("--audit-path", default=None, help="自定义审计日志路径（可选）")
 
     return parser
 
@@ -665,6 +820,17 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 0 if revoked else 1
+
+    if args.command == "logs":
+        report = get_audit_log(
+            label=args.label,
+            code=args.code,
+            kind=args.kind,
+            limit=args.limit,
+            audit_path=args.audit_path,
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
 
     return 2
 

@@ -992,31 +992,37 @@ main.container {
   color: var(--text);
   cursor: pointer;
   text-align: left;
-  white-space: nowrap;
+  white-space: normal;
   display: flex;
   flex-direction: row;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
 }
 .kronos-cell-btn:hover { border-color: var(--accent); }
-.kronos-cell-meta { font-size: 11px; color: var(--text-dim); }
+.kronos-cell-meta { font-size: 11px; color: var(--text-dim); white-space: nowrap; }
 .kronos-cell-wrap {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 6px;
   padding: 4px 2px;
   align-items: stretch;
-  min-width: 220px;
+  min-width: 196px;
+  max-width: 260px;
+  box-sizing: border-box;
 }
 .kronos-cell-plan {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 10px;
+  gap: 3px 8px;
   font-size: 11.5px;
   color: var(--text-dim);
   line-height: 1.45;
   white-space: normal;
+}
+.kronos-cell-plan > span {
+  white-space: nowrap;
 }
 .kronos-cell-footer {
   display: flex;

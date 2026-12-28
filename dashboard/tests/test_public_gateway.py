@@ -286,6 +286,7 @@ class TestPublicGatewayCodes(unittest.TestCase):
             (True, "verify"),
         )
         for path in (
+            "/api/search",
             "/api/stock",
             "/api/quotes?symbols=600519.SH",
             "/api/market-overview",
@@ -476,6 +477,57 @@ class TestPrivatePlugins(unittest.TestCase):
         self.assertNotIn(str(secret_value), status_json)
         self.assertNotIn("82", status_json)
         self.assertNotIn("0.12", status_json)
+
+
+class TestAuditLog(unittest.TestCase):
+    def test_audit_log_masks_code_filters_and_aggregates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            audit_path = Path(tmpdir) / "demo_access_audit.jsonl"
+            code_a = "AQ-ABCD-1234"
+            code_b = "AQ-WXYZ-5678"
+            public_gateway.record_audit_event(
+                code=code_a, label="朋友A", method="GET", path="/api/stock",
+                kind="read", status=200, client_ip="1.1.1.1", detail="thscode=600519.SH",
+                elapsed_ms=25, audit_path=audit_path,
+            )
+            public_gateway.record_audit_event(
+                code=code_a, label="朋友A", method="POST", path="/api/llm/chat/stream",
+                kind="llm", status=200, client_ip="1.1.1.1", detail=f"q={code_a} 大盘怎么看",
+                elapsed_ms=1200, audit_path=audit_path,
+            )
+            public_gateway.record_audit_event(
+                code=code_b, label="朋友B", method="GET", path="/api/local-holdings",
+                kind="blocked", status=403, client_ip="2.2.2.2", detail="route_not_allowed",
+                elapsed_ms=1, audit_path=audit_path,
+            )
+
+            raw_text = audit_path.read_text(encoding="utf-8")
+            self.assertNotIn(code_a, raw_text)
+            self.assertNotIn(code_b, raw_text)
+            self.assertIn(public_gateway.mask_code(code_a), raw_text)
+
+            all_rep = public_gateway.get_audit_log(audit_path=audit_path)
+            self.assertEqual(all_rep["total_matched"], 3)
+            self.assertEqual(len(all_rep["by_code"]), 2)
+
+            a_rep = public_gateway.get_audit_log(label="朋友A", audit_path=audit_path)
+            self.assertEqual(a_rep["total_matched"], 2)
+            self.assertEqual(a_rep["by_code"][0]["read_ops"], 1)
+            self.assertEqual(a_rep["by_code"][0]["llm_ops"], 1)
+
+            blocked_rep = public_gateway.get_audit_log(kind="blocked", audit_path=audit_path)
+            self.assertEqual(blocked_rep["total_matched"], 1)
+            self.assertEqual(blocked_rep["by_code"][0]["blocked_ops"], 1)
+
+            # CLI logs 子命令
+            import io
+            from contextlib import redirect_stdout
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = public_gateway.main(["logs", "--label", "朋友A", "--audit-path", str(audit_path)])
+            self.assertEqual(rc, 0)
+            parsed = json.loads(buf.getvalue())
+            self.assertEqual(parsed["total_matched"], 2)
 
 
 if __name__ == "__main__":

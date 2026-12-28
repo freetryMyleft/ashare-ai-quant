@@ -2525,18 +2525,23 @@ export function initDashboardCore() {
 
       if (defense === null) {
         const snap = state.posSnapMap[pos.thscode];
-        const age = Date.now() - Number(snap?.quote_ts);
+        const ts = Number(snap?.quote_ts);
+        const age = Date.now() - ts;
         const tradingNow = isAShareTradingNow();
         const maxAge = tradingNow ? 300000 : 4 * 86400000;
-        if (!(age >= -60000 && age <= maxAge)) return "行情未更新，请先刷新。";
+        const tsValid = Number.isFinite(ts) && ts > 0 && age >= -60000;
+        if (!tsValid) return "行情未更新，请先刷新。";
+        const isStale = age > maxAge;
         const prev = Number(snap.prev_price);
-        if (!(prev > 0)) return "先在编辑中设置防守位，再评估风险。";
+        if (!(prev > 0)) return isStale ? "行情未更新，请先刷新。" : "先在编辑中设置防守位，再评估风险。";
         const weakHint = price < prev * 0.96 && shares > 0
           ? `若继续走弱建议先减仓 ${halfSell} 股（半仓）控回撤；`
           : "";
-        const offTag = tradingNow ? "" : "（已休市，按最新收盘价）";
+        const ageHint = isStale
+          ? (tradingNow ? "（行情超 5 分钟未刷新，按上次报价）" : "（已休市，按上次收盘价）")
+          : (tradingNow ? "" : "（已休市，按最新收盘价）");
         return (price < prev ? "弱于昨收，先观察能否收回 " : "暂未跌破昨收，留意能否守住 ") +
-          fmtPrice(prev,pos.thscode) + " 元。" + weakHint + "请另设防守位。" + offTag;
+          fmtPrice(prev,pos.thscode) + " 元。" + weakHint + "请另设防守位。" + ageHint;
       }
       const gap = fmtPrice(Math.abs(price - defense), pos.thscode);
       if (risk.status === "below") {

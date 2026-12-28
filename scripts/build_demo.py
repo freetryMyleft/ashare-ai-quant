@@ -1134,12 +1134,15 @@ DEMO_SHIM_JS = r"""/* GitHub Pages 在线 Demo 拦截层：纯静态读取 demo-
 
   const LIVE_BRIDGE_STORAGE_KEY = "ashare_demo_live_bridge_v1";
   const LIVE_EXACT_GET = new Set([
+    "/api/search",
     "/api/stock",
     "/api/quotes",
     "/api/market-overview",
     "/api/hot",
+    "/api/limit-up",
     "/api/limitup",
     "/api/ladder",
+    "/api/dragon-tiger",
     "/api/dragontiger",
     "/api/daily-picks",
     "/api/strong-picks",

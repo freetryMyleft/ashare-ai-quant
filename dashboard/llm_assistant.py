@@ -657,11 +657,14 @@ def _build_deterministic_reply(
 
 
 def _split_reasoning_and_content(message: Mapping[str, Any]) -> tuple[str, str]:
-    """提取 OpenAI 兼容响应中的 reasoning_content 与 <think>...</think> 思考过程，返回 (reasoning, content)。"""
+    """提取 OpenAI 兼容响应中的 reasoning_content / reasoning 与 <think>...</think> 思考过程，返回 (reasoning, content)。"""
     parts: list[str] = []
-    raw_rc = message.get("reasoning_content")
-    if isinstance(raw_rc, str) and raw_rc.strip():
-        parts.append(raw_rc.strip())
+    for key in ("reasoning_content", "reasoning"):
+        raw_rc = message.get(key)
+        if isinstance(raw_rc, str) and raw_rc.strip():
+            rc_text = raw_rc.strip()
+            if rc_text not in parts:
+                parts.append(rc_text)
 
     raw_content = message.get("content")
     content_str = raw_content if isinstance(raw_content, str) else ""

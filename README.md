@@ -15,7 +15,7 @@ China A-Share AI Quant Dashboard powered by **Kronos K-Line Foundation Model**, 
   <img alt="Frontend" src="https://img.shields.io/badge/Frontend-Vite_%2B_TypeScript-3178C6?logo=typescript&logoColor=white" />
   <img alt="Dependencies" src="https://img.shields.io/badge/Core_Deps-Stdlib_%2B_NumPy-0A9396" />
   <img alt="Kronos" src="https://img.shields.io/badge/Kronos-MPS_%2F_CUDA_%2F_CPU-F59E0B" />
-  <img alt="Tests" src="https://img.shields.io/badge/Unit_Tests-416_Passing-22C55E" />
+  <img alt="Tests" src="https://img.shields.io/badge/Unit_Tests-418_Passing-22C55E" />
   <img alt="License" src="https://img.shields.io/badge/License-AGPL--3.0_%7C_Open--Core-EF4444" />
   <img alt="Privacy" src="https://img.shields.io/badge/Mode-Local--First_%26_No_Broker-6366F1" />
 </p>
@@ -154,8 +154,9 @@ GitHub Pages 默认纯离线脱敏演示；如需临时开放本机 Kronos 与�
 ```bash
 # 1) 签发临时授权码（仅存 SHA-256 哈希，限期 24 小时、限 30 次算力调用）
 python3 dashboard/public_gateway.py issue --label 体验者 --hours 24 --max-calls 30
-# 查看 / 吊销
+# 查看 / 审计操作日志 / 吊销
 python3 dashboard/public_gateway.py list
+python3 dashboard/public_gateway.py logs --limit 50        # 支持 --label 体验者 / --kind llm 过滤
 python3 dashboard/public_gateway.py revoke --code AQ-XXXX-XXXX
 
 # 2) 启动隔离沙盒端口（8788，彻底禁绝私人持仓/模拟仓/数仓/配置读写）
@@ -170,7 +171,7 @@ cloudflared tunnel --url http://127.0.0.1:8788
 ### 5. 运行单元测试
 
 ```bash
-# 当前共 416 项单元测试全部通过
+# 当前共 418 项单元测试全部通过
 python3 -m unittest discover -s dashboard/tests -q
 ```
 
