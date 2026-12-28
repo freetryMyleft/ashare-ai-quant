@@ -1039,10 +1039,49 @@ def chat_with_stats(
         }
 
 
+def _normalize_slip_date(raw: Any) -> str | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    m_sep = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m_sep:
+        candidate = f"{m_sep.group(1)}-{int(m_sep.group(2)):02d}-{int(m_sep.group(3)):02d}"
+    else:
+        m_compact = re.match(r"^(\d{4})(\d{2})(\d{2})(?!\d)", s)
+        if not m_compact:
+            return None
+        candidate = f"{m_compact.group(1)}-{m_compact.group(2)}-{m_compact.group(3)}"
+    try:
+        datetime.strptime(candidate, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return candidate
+
+
+def _normalize_slip_side(raw: Any) -> str | None:
+    s = str(raw or "").strip().lower()
+    if not s:
+        return None
+    is_buy = ("买" in s) or bool(re.search(r"\bbuy\b", s))
+    is_sell = ("卖" in s) or bool(re.search(r"\bsell\b", s))
+    if is_buy and not is_sell:
+        return "buy"
+    if is_sell and not is_buy:
+        return "sell"
+    return None
+
+
+def _pick_first_present(row: Mapping[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in row and row[key] is not None and row[key] != "":
+            return row[key]
+    return None
+
+
 def sanitize_parsed_config(raw: Mapping[str, Any]) -> dict[str, Any]:
     """对多模态模型识别的截图配置做严格白名单清洗与 6 位代码自动补全。"""
     detected = str(raw.get("detected_type") or "mixed").strip().lower()
-    if detected not in ("positions", "watchlist", "settings", "mixed"):
+    if detected not in ("positions", "watchlist", "settings", "delivery", "mixed"):
         detected = "mixed"
 
     positions_out: list[dict[str, Any]] = []
@@ -1066,6 +1105,51 @@ def sanitize_parsed_config(raw: Mapping[str, Any]) -> dict[str, Any]:
                 "shares": int(shares) if float(shares).is_integer() else round(shares, 2),
                 "cost": round(cost, 3),
                 "defense": round(defense, 3) if (defense is not None and defense > 0) else None,
+                "note": str(row.get("note") or "截图导入").strip()[:80],
+            }
+        )
+
+    slips_out: list[dict[str, Any]] = []
+    seen_slips: set[tuple[str, str, str, float, float]] = set()
+    for row in raw.get("delivery_slips") or []:
+        if not isinstance(row, Mapping):
+            continue
+        date_str = _normalize_slip_date(row.get("date") or row.get("trade_date"))
+        code = normalize_a_share_code(row.get("thscode") or row.get("code") or row.get("ticker"))
+        side = _normalize_slip_side(row.get("side") or row.get("direction") or row.get("action"))
+        raw_shares = _pick_first_present(row, "shares", "qty", "volume")
+        raw_price = _pick_first_present(row, "price")
+        raw_fees = _pick_first_present(row, "fees", "fee")
+        shares = _to_float(raw_shares)
+        price = _to_float(raw_price)
+        fees = _to_float(raw_fees) if raw_fees is not None else 0.0
+        if (
+            not date_str
+            or not code
+            or side not in ("buy", "sell")
+            or shares is None
+            or shares <= 0
+            or price is None
+            or price <= 0
+            or fees is None
+            or fees < 0
+        ):
+            continue
+        clean_shares: int | float = int(shares) if float(shares).is_integer() else round(shares, 2)
+        clean_price = round(price, 4)
+        dedupe_key = (date_str, code, side, float(clean_shares), clean_price)
+        if dedupe_key in seen_slips:
+            continue
+        seen_slips.add(dedupe_key)
+        slips_out.append(
+            {
+                "date": date_str,
+                "thscode": code,
+                "name": str(row.get("name") or code).strip()[:40],
+                "side": side,
+                "shares": clean_shares,
+                "price": clean_price,
+                "fees": round(fees, 2),
                 "note": str(row.get("note") or "截图导入").strip()[:80],
             }
         )
@@ -1104,6 +1188,7 @@ def sanitize_parsed_config(raw: Mapping[str, Any]) -> dict[str, Any]:
         "positions": positions_out[:100],
         "watchlist": watch_out[:100],
         "settings": settings_out,
+        "delivery_slips": slips_out[:100],
         "notes": str(raw.get("notes") or "").strip()[:400],
     }
 
@@ -1115,7 +1200,7 @@ def parse_screenshot_config(
     *,
     transport: HttpTransport | None = None,
 ) -> dict[str, Any]:
-    """调用本地/内网多模态 LLM 从截图中识别持仓、自选股和设置参数。"""
+    """调用本地/内网多模态 LLM 从截图中识别持仓、自选股、交割单和设置参数。"""
     t0 = time.monotonic()
     img = str(image_data_url or "").strip()
     if not img or len(img) > MAX_IMAGE_DATA_URL_BYTES:
@@ -1134,18 +1219,20 @@ def parse_screenshot_config(
         "positions": "重点提取图中的持仓明细（代码、名称、持仓股数、成本价、防守/止损位、备注）。",
         "watchlist": "重点提取图中的所有自选股代码（统一为 6 位数字或带 .SH/.SZ/.BJ 后缀）。",
         "settings": "重点提取图中的账户资金、自动刷新秒数、主题或各股票防守位参数。",
-    }.get(target_key, "自动判断截图类型，并尽量提取其中可见的持仓、自选股或设置参数。")
+        "delivery": "重点提取图中的券商交割单成交明细（日期、代码、名称、买卖方向 buy/sell、股数、成交价格、手续费与税费合计、备注），跳过撤单、银证转账、红利、利息等非买卖记录。",
+    }.get(target_key, "自动判断截图类型，并尽量提取其中可见的持仓、自选股、交割单或设置参数。")
 
     prompt = (
         "你是 A 股券商截图识别助手。请仔细读取图片中的所有文字与数字，"
         f"{target_hint}\n"
         "严格只输出一个 JSON 对象，不要包含 Markdown 解释文字，格式如下：\n"
-        '{"detected_type":"positions|watchlist|settings|mixed",'
+        '{"detected_type":"positions|watchlist|settings|delivery|mixed",'
         '"positions":[{"thscode":"600519.SH","name":"贵州茅台","shares":100,"cost":1500.0,"defense":null,"note":""}],'
         '"watchlist":["600519.SH"],'
+        '"delivery_slips":[{"date":"2026-12-25","thscode":"600519.SH","name":"贵州茅台","side":"buy","shares":100,"price":1500.0,"fees":5.0,"note":""}],'
         '"settings":{"initial_cash":null,"auto_refresh_sec":null,"theme":null,"defense_plans":{}},'
         '"notes":"如某些数字模糊或缺失，请在此说明"}\n'
-        "要求：看不清的字段填 null，绝不要编造股数或成本价。"
+        "要求：看不清的字段填 null，绝不要编造股数、价格或费用。"
     )
     req_body = {
         "model": vision_model,

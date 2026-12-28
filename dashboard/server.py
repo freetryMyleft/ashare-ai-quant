@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -100,7 +101,7 @@ _ASSET_CONTENT_TYPES = {
 }
 
 HOST = "127.0.0.1"
-PORT = int(os.environ.get("DASHBOARD_PORT", "8787"))
+PORT = int(os.environ.get("DASHBOARD_PORT") or os.environ.get("PORT") or "8787")
 
 THSCODE_RE = re.compile(r"^[0-9A-Za-z._-]+$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -637,11 +638,28 @@ def handle_dragon_tiger(params: dict[str, list[str]], refresh: bool) -> Any:
 
 
 if __package__:
-    from . import analytics, brief_scheduler, daily_brief, kronos_forecast, llm_assistant, local_warehouse, market_intel, market_overview, perf_metrics, portfolio_opt, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
+    from . import analytics, brief_scheduler, daily_brief, delivery_review, kronos_eval, kronos_forecast, llm_assistant, local_warehouse, market_intel, market_overview, perf_metrics, portfolio_opt, public_gateway, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
     from .daily_picks import handle as handle_daily_picks
 else:
-    import analytics, brief_scheduler, daily_brief, kronos_forecast, llm_assistant, local_warehouse, market_intel, market_overview, perf_metrics, portfolio_opt, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
+    import analytics, brief_scheduler, daily_brief, delivery_review, kronos_eval, kronos_forecast, llm_assistant, local_warehouse, market_intel, market_overview, perf_metrics, portfolio_opt, public_gateway, vibe_bridge, review_api, review_store, rolling, market_session, alert_monitor
     from daily_picks import handle as handle_daily_picks
+
+MAX_DELIVERY_IMPORT_BYTES = 2 * 1024 * 1024
+
+
+def _build_delivery_overview() -> dict[str, Any]:
+    slips = delivery_review.list_slips()
+    episodes = delivery_review.match_holding_episodes(slips)
+    summary = delivery_review.summarize_episodes(episodes)
+    return {
+        "slips": slips,
+        "episodes": episodes,
+        "summary": summary,
+    }
+
+
+def handle_delivery_slips(_params: dict[str, list[str]], _refresh: bool) -> Any:
+    return _build_delivery_overview()
 
 
 def _sim_today_str() -> str:
@@ -1084,11 +1102,24 @@ def _collect_holding_codes_with_sources() -> dict[str, str]:
 
 
 def _run_scheduled_kronos_holdings() -> dict[str, Any]:
-    """定时任务：对本地持仓与 AI 模拟仓全部持仓运行 Kronos 预测并落盘快照（可选推送飞书）。"""
+    """定时任务：先核对已到期 Kronos 预测误差，再对持仓与大盘运行新一轮预演并落盘快照（可选推送飞书）。"""
+    eval_reconcile: dict[str, Any] | None = None
+    eval_error: str | None = None
+    try:
+        eval_report = _reconcile_kronos_eval(force=True)
+        eval_reconcile = eval_report.get("summary") if isinstance(eval_report, dict) else None
+    except Exception as exc:
+        eval_error = str(exc)[:180]
+
     sources = _collect_holding_codes_with_sources()
     codes = list(sources.keys())
     if not codes:
-        return {"count": 0, "skipped": "无持仓"}
+        return {
+            "count": 0,
+            "skipped": "无持仓",
+            "eval_summary": eval_reconcile,
+            "eval_error": eval_error,
+        }
 
     bars_by_code: dict[str, list[dict[str, Any]]] = {}
     fetch_errors: dict[str, str] = {}
@@ -1161,6 +1192,8 @@ def _run_scheduled_kronos_holdings() -> dict[str, Any]:
         "market_stance": ((market_res or {}).get("market_summary") or {}).get("stance"),
         "market_count": len([x for x in ((market_res or {}).get("indexes") or []) if x.get("forecast")]),
         "market_error": market_error,
+        "eval_summary": eval_reconcile,
+        "eval_error": eval_error,
         "feishu_ok": feishu_ok,
         "feishu_error": feishu_err,
         "errors": batch_res.get("errors") or {},
@@ -1194,16 +1227,24 @@ def _collect_site_stats_for_chat(
     trace_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     local_trace = trace_out if trace_out is not None else []
+    public_demo = public_gateway.is_public_demo_mode()
 
     def emit(step_id: str, label: str, status: str, detail: str = "", elapsed_ms: int = 0) -> None:
         llm_assistant._upsert_step(local_trace, on_step, step_id, label, status, detail, elapsed_ms)
 
-    # 1. 本地持仓与实时行情
+    # 1. 本地持仓与实时行情（沙盒模式仅使用访客传入快照，严禁读取本机真实持仓）
     t1 = time.monotonic()
-    emit("stats_holdings", "采集本地持仓与实时行情", "running", "正在拉取持仓快照…")
+    emit(
+        "stats_holdings",
+        "采集访客传入持仓与公开行情" if public_demo else "采集本地持仓与实时行情",
+        "running",
+        "正在拉取公开行情…" if public_demo else "正在拉取持仓快照…",
+    )
     client_positions = payload.get("client_positions")
     if isinstance(client_positions, list) and client_positions:
         positions = client_positions
+    elif public_demo:
+        positions = []
     else:
         try:
             positions = (handle_holdings({}, False) or {}).get("positions") or []
@@ -1224,34 +1265,40 @@ def _collect_site_stats_for_chat(
             quote_map = {}
     emit(
         "stats_holdings",
-        "采集本地持仓与实时行情",
+        "采集访客传入持仓与公开行情" if public_demo else "采集本地持仓与实时行情",
         "done",
         f"持仓 {len(positions)} 只 · 行情 {len(quote_map)} 条 · 自选 {len(watchlist)} 只",
         int((time.monotonic() - t1) * 1000),
     )
 
-    # 2. AI 模拟仓与 QuantStats 绩效
-    t2 = time.monotonic()
-    emit("stats_sim", "采集 AI 模拟仓与 QuantStats 绩效", "running", "计算净值与风险指标…")
+    # 2. AI 模拟仓与 QuantStats 绩效（沙盒模式严禁读取本机模拟仓）
     sim_view = None
     sim_perf = None
-    try:
-        sim_view = handle_sim_account({}, False)
-        sim_perf = perf_metrics.build_sim_performance(sim_view, cli=run_cli)
-    except Exception:
-        pass
-    sim_pos_n = len((sim_view or {}).get("positions") or [])
-    emit(
-        "stats_sim",
-        "采集 AI 模拟仓与 QuantStats 绩效",
-        "done",
-        f"模拟持仓 {sim_pos_n} 只 · 绩效样本 {(sim_perf or {}).get('points_count', 0)} 点",
-        int((time.monotonic() - t2) * 1000),
-    )
+    if not public_demo:
+        t2 = time.monotonic()
+        emit("stats_sim", "采集 AI 模拟仓与 QuantStats 绩效", "running", "计算净值与风险指标…")
+        try:
+            sim_view = handle_sim_account({}, False)
+            sim_perf = perf_metrics.build_sim_performance(sim_view, cli=run_cli)
+        except Exception:
+            pass
+        sim_pos_n = len((sim_view or {}).get("positions") or [])
+        emit(
+            "stats_sim",
+            "采集 AI 模拟仓与 QuantStats 绩效",
+            "done",
+            f"模拟持仓 {sim_pos_n} 只 · 绩效样本 {(sim_perf or {}).get('points_count', 0)} 点",
+            int((time.monotonic() - t2) * 1000),
+        )
 
-    # 3. 大盘、热股明暗资金流、Kronos 与本地数仓
+    # 3. 大盘、热股明暗资金流、板块（沙盒模式严禁读取本机 Kronos 快照与本地数仓）
     t3 = time.monotonic()
-    emit("stats_market", "采集大盘、热股资金流与 Kronos/数仓", "running", "汇总市场情绪与预测…")
+    emit(
+        "stats_market",
+        "采集公开大盘、热股资金流与行业概念板块" if public_demo else "采集大盘、热股资金流与 Kronos/数仓",
+        "running",
+        "汇总市场情绪与板块…" if public_demo else "汇总市场情绪与预测…",
+    )
     mkt_ov = None
     try:
         mkt_ov = handle_market_overview({}, False)
@@ -1273,24 +1320,36 @@ def _collect_site_stats_for_chat(
         except Exception:
             pass
 
-    km = kronos_forecast.load_latest_market_snapshot()
-    kh = kronos_forecast.load_latest_snapshot()
+    km = None
+    kh = None
     wh = None
-    try:
-        wh = local_warehouse.get_warehouse_status()
-    except Exception:
-        pass
+    if not public_demo:
+        km = kronos_forecast.load_latest_market_snapshot()
+        kh = kronos_forecast.load_latest_snapshot()
+        try:
+            wh = local_warehouse.get_warehouse_status()
+        except Exception:
+            pass
     hot_n = len((hot_data or {}).get("item") or [])
     ind_n = len(sectors_data.get("industry") or [])
     con_n = len(sectors_data.get("cn_concept") or [])
-    wh_tables_n = len((wh or {}).get("tables") or {})
-    emit(
-        "stats_market",
-        "采集大盘、热股资金流与 Kronos/数仓",
-        "done",
-        f"热股 {hot_n} 只 · 行业 {ind_n}/概念 {con_n} 板块 · Kronos {'已就绪' if km else '未生成'} · 数仓 {wh_tables_n} 表",
-        int((time.monotonic() - t3) * 1000),
-    )
+    if public_demo:
+        emit(
+            "stats_market",
+            "采集公开大盘、热股资金流与行业概念板块",
+            "done",
+            f"热股 {hot_n} 只 · 行业 {ind_n}/概念 {con_n} 板块",
+            int((time.monotonic() - t3) * 1000),
+        )
+    else:
+        wh_tables_n = len((wh or {}).get("tables") or {})
+        emit(
+            "stats_market",
+            "采集大盘、热股资金流与 Kronos/数仓",
+            "done",
+            f"热股 {hot_n} 只 · 行业 {ind_n}/概念 {con_n} 板块 · Kronos {'已就绪' if km else '未生成'} · 数仓 {wh_tables_n} 表",
+            int((time.monotonic() - t3) * 1000),
+        )
 
     current_stock = None
     if cur_code:
@@ -1394,12 +1453,65 @@ def _build_llm_harness_tools() -> tuple[dict[str, Any], list[dict[str, Any]]]:
             "fetched_at": data.get("fetched_at"),
         }
 
+    def tool_get_kronos_eval(args: dict[str, Any]) -> dict[str, Any]:
+        raw_scope = str(args.get("scope") or "all").strip().lower()
+        scope = raw_scope if raw_scope in ("all", "market", "holdings") else "all"
+        report = kronos_eval.get_eval_report(scope=scope) or {}
+        if not (report.get("summary") or {}).get("total"):
+            try:
+                kronos_eval.seed_from_latest_snapshots()
+                report = kronos_eval.get_eval_report(scope=scope) or {}
+            except Exception:
+                pass
+        records = list(report.get("records") or [])[:12]
+        return {
+            "scope": scope,
+            "summary": report.get("summary") or {},
+            "intraday_summary": report.get("intraday_summary") or {},
+            "by_scope": report.get("by_scope") or {},
+            "calibration": report.get("calibration") or {},
+            "records": records,
+            "updated_at": report.get("updated_at"),
+        }
+
+    def tool_get_delivery_episodes(_args: dict[str, Any]) -> dict[str, Any]:
+        slips = delivery_review.list_slips()
+        episodes = delivery_review.match_holding_episodes(slips)
+        summary = delivery_review.summarize_episodes(episodes)
+        return {
+            "summary": summary,
+            "episodes": [
+                {
+                    "episode_id": ep.get("episode_id"),
+                    "thscode": ep.get("thscode"),
+                    "name": ep.get("name"),
+                    "buy_date": ep.get("buy_date"),
+                    "sell_date": ep.get("sell_date"),
+                    "holding_days": ep.get("holding_days"),
+                    "shares": ep.get("shares"),
+                    "avg_buy_price": ep.get("avg_buy_price"),
+                    "avg_sell_price": ep.get("avg_sell_price"),
+                    "fees": ep.get("fees"),
+                    "realized_pnl": ep.get("realized_pnl"),
+                    "return_pct": ep.get("return_pct"),
+                    "status": ep.get("status"),
+                }
+                for ep in episodes[:15]
+                if isinstance(ep, dict)
+            ],
+        }
+
     tools = {
         "query_warehouse_sql": tool_query_warehouse_sql,
         "get_stock_detail": tool_get_stock_detail,
         "get_hot_stocks": tool_get_hot_stocks,
         "get_hot_sectors": tool_get_hot_sectors,
+        "get_kronos_eval": tool_get_kronos_eval,
+        "get_delivery_episodes": tool_get_delivery_episodes,
     }
+    if public_gateway.is_public_demo_mode():
+        public_tool_names = ("get_stock_detail", "get_hot_stocks", "get_hot_sectors")
+        tools = {name: tools[name] for name in public_tool_names}
     schemas = [
         {
             "type": "function",
@@ -1459,8 +1571,55 @@ def _build_llm_harness_tools() -> tuple[dict[str, Any], list[dict[str, Any]]]:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_kronos_eval",
+                "description": "只读查询 Kronos 预测准度复盘统计（已结算 summary 含 calibrated_mae_return_pct、盘中偏差 intraday_summary、按维度 by_scope 统计、在线纠偏画像 calibration，以及前 12 条误差明细）。用于评估预测方向命中率、区间命中率、MAE、偏差与纠偏效果。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "scope": {
+                            "type": "string",
+                            "enum": ["all", "market", "holdings"],
+                            "description": "all=全部，market=大盘指数，holdings=持仓标的，默认 all",
+                        },
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_delivery_episodes",
+                "description": "只读查询本机已导入的真实交割单 FIFO 持仓周期战绩汇总（summary 含胜率、平均收益率、持股天数、累计盈亏）与前 15 个持仓周期摘要。仅限本机私有模式使用。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                },
+            },
+        },
     ]
+    if public_gateway.is_public_demo_mode():
+        schemas = [
+            s for s in schemas if (s.get("function") or {}).get("name") in tools
+        ]
     return tools, schemas
+
+
+def handle_public_ping(_params: dict[str, list[str]], _refresh: bool) -> Any:
+    k_status = kronos_forecast.kronos_status() or {}
+    if public_gateway.is_public_demo_mode():
+        return {
+            "mode": "public-demo",
+            "requires_code": True,
+            "kronos_ready": bool(k_status.get("ready")),
+        }
+    return {
+        "mode": "local",
+        "requires_code": False,
+        "kronos_ready": bool(k_status.get("ready")),
+    }
 
 
 def handle_kronos_status(_params: dict[str, list[str]], _refresh: bool) -> Any:
@@ -1483,6 +1642,210 @@ def handle_kronos_latest(_params: dict[str, list[str]], _refresh: bool) -> Any:
 
 def handle_kronos_market_latest(_params: dict[str, list[str]], _refresh: bool) -> Any:
     return kronos_forecast.load_latest_market_snapshot()
+
+
+_ALLOWED_KRONOS_EVAL_SCOPES = {"all", "market", "holdings"}
+_MARKET_INDEX_NAMES = {code: name for code, name in MARKET_KRONOS_INDEXES}
+_MARKET_NAME_TO_CODE = {name: code for code, name in MARKET_KRONOS_INDEXES}
+
+
+def _bar_date_key(bar: dict[str, Any]) -> str:
+    raw_date = bar.get("date")
+    if isinstance(raw_date, str) and len(raw_date) >= 10:
+        return raw_date[:10]
+    ms = bar.get("date_ms")
+    if ms is None:
+        return ""
+    try:
+        return datetime.fromtimestamp(float(ms) / 1000.0, tz=SH_TZ).strftime("%Y-%m-%d")
+    except (ValueError, TypeError, OSError):
+        return ""
+
+
+def _extract_bar_close(bar: dict[str, Any]) -> float | None:
+    for key in ("close_price", "close"):
+        val = bar.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return float(val)
+    return None
+
+
+def _reconcile_kronos_eval(
+    force: bool = False,
+    scope: str = "all",
+    target_date: str = "",
+) -> dict[str, Any]:
+    clean_scope = (scope or "all").strip().lower()
+    if clean_scope not in _ALLOWED_KRONOS_EVAL_SCOPES:
+        raise ValueError(f"非法的 scope 参数: {scope!r}（可选: all, market, holdings）")
+    clean_date = (target_date or "").strip()
+    if clean_date and not DATE_RE.match(clean_date):
+        raise ValueError(f"非法日期格式 (需 YYYY-MM-DD): {target_date!r}")
+
+    kronos_eval.seed_from_latest_snapshots()
+
+    def quote_fetcher(codes: list[str]) -> dict[str, dict[str, Any]]:
+        clean_codes: list[str] = []
+        seen: set[str] = set()
+        for raw in codes or []:
+            c = str(raw or "").strip().upper()
+            if c and c not in seen:
+                seen.add(c)
+                clean_codes.append(c)
+        if not clean_codes:
+            return {}
+
+        quotes: dict[str, dict[str, Any]] = {}
+        try:
+            fast = _fetch_fast_quotes(clean_codes, ttl=10.0, refresh=force) or {}
+            if isinstance(fast, dict):
+                for k, v in fast.items():
+                    if isinstance(v, dict):
+                        quotes[str(k).strip().upper()] = dict(v)
+        except Exception:
+            pass
+
+        missing_idx = [
+            c
+            for c in clean_codes
+            if c in _MARKET_INDEX_NAMES and _extract_quote_price(quotes.get(c) or {}) is None
+        ]
+        if missing_idx:
+            try:
+                idx_data = run_cli(
+                    ["index", "snapshot", "--thscodes", ",".join(missing_idx)],
+                    ttl=20,
+                    refresh=force,
+                )
+                for row in (idx_data or {}).get("item") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    code = str(row.get("thscode") or "").strip().upper()
+                    price = _extract_quote_price(row)
+                    if code in missing_idx and price is not None:
+                        quotes[code] = {
+                            **row,
+                            "thscode": code,
+                            "name": row.get("name") or _MARKET_INDEX_NAMES.get(code, code),
+                            "last_price": price,
+                            "source": "index_snapshot",
+                        }
+            except Exception:
+                pass
+
+        still_missing_idx = [
+            c for c in missing_idx if _extract_quote_price(quotes.get(c) or {}) is None
+        ]
+        if still_missing_idx:
+            try:
+                ov = handle_market_overview({}, False) or {}
+                for row in list(ov.get("indices") or []) + list(ov.get("extra_indices") or []):
+                    if not isinstance(row, dict):
+                        continue
+                    code = _MARKET_NAME_TO_CODE.get(str(row.get("name") or "").strip())
+                    price = row.get("price")
+                    if (
+                        code in still_missing_idx
+                        and isinstance(price, (int, float))
+                        and not isinstance(price, bool)
+                        and price > 0
+                    ):
+                        quotes[code] = {
+                            "thscode": code,
+                            "name": row.get("name") or code,
+                            "last_price": float(price),
+                            "price_change_ratio_pct": row.get("pct"),
+                            "source": "market_overview",
+                        }
+            except Exception:
+                pass
+
+        still_missing_idx = [
+            c for c in still_missing_idx if _extract_quote_price(quotes.get(c) or {}) is None
+        ]
+        for code in still_missing_idx:
+            try:
+                stk = handle_stock({"thscode": [code]}, False) or {}
+                snap = stk.get("snapshot") or {}
+                price = _extract_quote_price(snap) if isinstance(snap, dict) else None
+                if price is not None:
+                    quotes[code] = {
+                        **snap,
+                        "thscode": code,
+                        "name": snap.get("name") or _MARKET_INDEX_NAMES.get(code, code),
+                        "last_price": price,
+                        "source": "handle_stock",
+                    }
+                    continue
+                hist = list(stk.get("history") or [])
+                if hist and isinstance(hist[-1], dict):
+                    close = _extract_bar_close(hist[-1])
+                    if close is not None:
+                        quotes[code] = {
+                            "thscode": code,
+                            "name": _MARKET_INDEX_NAMES.get(code, code),
+                            "last_price": close,
+                            "source": "handle_stock_history",
+                        }
+            except Exception:
+                continue
+
+        return quotes
+
+    hist_cache: dict[str, list[dict[str, Any]]] = {}
+
+    def history_fetcher(code: str, date_str: str) -> float | None:
+        norm_code = str(code or "").strip().upper()
+        norm_date = str(date_str or "").strip()[:10]
+        if not norm_code or not norm_date:
+            return None
+
+        bars = hist_cache.get(norm_code)
+        if bars is None:
+            fetched: list[dict[str, Any]] = []
+            if norm_code in _MARKET_INDEX_NAMES:
+                try:
+                    end_ms = ((int(time.time()) // 300) + 1) * 300 * 1000
+                    start_ms = end_ms - int((250 * 1.65 + 20) * 86400 * 1000)
+                    data = run_cli(
+                        [
+                            "index",
+                            "history",
+                            "--thscode",
+                            norm_code,
+                            "--start-ms",
+                            str(start_ms),
+                            "--end-ms",
+                            str(end_ms),
+                        ],
+                        300,
+                        False,
+                    )
+                    fetched = [b for b in ((data or {}).get("item") or []) if isinstance(b, dict)]
+                except Exception:
+                    fetched = []
+            if not fetched:
+                try:
+                    stk = handle_stock({"thscode": [norm_code]}, False) or {}
+                    fetched = [b for b in (stk.get("history") or []) if isinstance(b, dict)]
+                except Exception:
+                    fetched = []
+            bars = fetched
+            hist_cache[norm_code] = bars
+
+        for bar in reversed(bars):
+            if _bar_date_key(bar) == norm_date:
+                return _extract_bar_close(bar)
+        return None
+
+    kronos_eval.reconcile_predictions(quote_fetcher, history_fetcher, force=force)
+    return kronos_eval.get_eval_report(scope=clean_scope, target_date=clean_date)
+
+
+def handle_kronos_eval(params: dict[str, list[str]], refresh: bool) -> Any:
+    scope = (params.get("scope", ["all"])[0] or "all").strip().lower()
+    target_date = (params.get("date", [""])[0] or "").strip()
+    return _reconcile_kronos_eval(force=refresh, scope=scope, target_date=target_date)
 
 
 def handle_kronos_market(params: dict[str, list[str]], refresh: bool) -> Any:
@@ -1532,6 +1895,7 @@ def handle_kronos_market(params: dict[str, list[str]], refresh: bool) -> Any:
         model_key=model_key,
         samples=samples,
         refresh=refresh,
+        eval_scope="market",
     )
     items_map = batch_res.get("items") or {}
     merged_err = dict(fetch_errors)
@@ -1597,7 +1961,7 @@ def handle_kronos_market(params: dict[str, list[str]], refresh: bool) -> Any:
         },
         "indexes": indexes_out,
     }
-    if any(idx.get("forecast") for idx in indexes_out):
+    if any(idx.get("forecast") for idx in indexes_out) and not public_gateway.is_public_demo_mode():
         saved = kronos_forecast.save_latest_market_snapshot(result, ran_at=now_sh_iso())
         result["ran_at"] = saved.get("ran_at")
     return result
@@ -1621,6 +1985,7 @@ def handle_kronos_forecast(params: dict[str, list[str]], refresh: bool) -> Any:
 
 
 API_ROUTES = {
+    "/api/public/ping": handle_public_ping,
     "/api/market-overview": handle_market_overview,
     "/api/market-radar": handle_market_radar,
     "/api/daily-brief": handle_daily_brief,
@@ -1629,8 +1994,10 @@ API_ROUTES = {
     "/api/scheduler/config": handle_scheduler_config,
     "/api/warehouse/status": handle_warehouse_status,
     "/api/llm/config": handle_llm_config,
+    "/api/delivery/slips": handle_delivery_slips,
     "/api/kronos/status": handle_kronos_status,
     "/api/kronos/latest": handle_kronos_latest,
+    "/api/kronos/eval": handle_kronos_eval,
     "/api/kronos/market": handle_kronos_market,
     "/api/kronos/market/latest": handle_kronos_market_latest,
     "/api/kronos/forecast": handle_kronos_forecast,
@@ -1674,11 +2041,102 @@ class DashboardHandler(BaseHTTPRequestHandler):
         # 仅保留精简请求日志，绝不输出任何凭据内容
         pass
 
+    def _get_client_ip(self) -> str:
+        cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
+        if cf_ip:
+            return cf_ip
+        xff = (self.headers.get("X-Forwarded-For") or "").strip()
+        if xff:
+            return xff.split(",", 1)[0].strip() or self.client_address[0]
+        return self.client_address[0] if self.client_address else "unknown"
+
+    def _write_cors_headers(self) -> None:
+        if not public_gateway.is_public_demo_mode():
+            return
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and public_gateway.is_allowed_origin(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+
+    def _verify_demo_code_error_status(self, reason: str) -> int:
+        lower = (reason or "").lower()
+        return 429 if ("次数" in reason or "quota" in lower) else 401
+
+    def _run_with_public_guard(self, method: str, path: str, action: Any) -> None:
+        """在 PUBLIC_DEMO_SERVER=1 时统一执行路由白名单、Origin、限流、并发槽位与授权码守卫。"""
+        if not public_gateway.is_public_demo_mode():
+            action()
+            return
+
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and not public_gateway.is_allowed_origin(origin):
+            self.send_json(403, {"ok": False, "error": "不允许的 Origin"})
+            return
+
+        allowed, kind = public_gateway.is_public_route_allowed(method, path)
+        if not allowed:
+            self.send_json(403, {"ok": False, "error": "公网沙盒模式已禁绝此私人或写接口"})
+            return
+
+        if kind in ("public", "verify"):
+            action()
+            return
+
+        code = (self.headers.get("X-Demo-Code") or "").strip()
+        if kind == "read":
+            ok, _info, reason = public_gateway.verify_code(code, kind="read", consume=False)
+            if not ok:
+                status = self._verify_demo_code_error_status(reason)
+                self.send_json(status, {"ok": False, "error": reason or "授权码无效"})
+                return
+            action()
+            return
+
+        if kind in ("kronos", "llm"):
+            rl_ok, retry_after = public_gateway.check_rate_limit(self._get_client_ip(), kind=kind)
+            if not rl_ok:
+                self.send_json(
+                    429,
+                    {"ok": False, "error": f"请求过于频繁，请在 {retry_after} 秒后再试"},
+                )
+                return
+            with public_gateway.acquire_compute_slot(kind) as acquired:
+                if not acquired:
+                    self.send_json(429, {"ok": False, "error": "当前算力并发已满，请稍后再试"})
+                    return
+                ok, _info, reason = public_gateway.verify_code(code, kind=kind, consume=True)
+                if not ok:
+                    status = self._verify_demo_code_error_status(reason)
+                    self.send_json(status, {"ok": False, "error": reason or "授权码无效"})
+                    return
+                action()
+            return
+
+        self.send_json(403, {"ok": False, "error": "公网沙盒模式已禁绝此私人或写接口"})
+
+    def do_OPTIONS(self) -> None:
+        if not public_gateway.is_public_demo_mode():
+            self.send_json(403, {"ok": False, "error": "仅限本机看盘页"})
+            return
+        origin = (self.headers.get("Origin") or "").strip()
+        if not public_gateway.is_allowed_origin(origin):
+            self.send_json(403, {"ok": False, "error": "不允许的 Origin"})
+            return
+        self.send_response(204)
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Demo-Code, X-Dashboard-View")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def send_json(self, status: int, body: dict[str, Any]) -> None:
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        self._write_cors_headers()
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -1726,6 +2184,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+        self._run_with_public_guard("GET", path, lambda: self._handle_get_inner(parsed, path))
+
+    def _handle_get_inner(self, parsed: Any, path: str) -> None:
+        public_demo = public_gateway.is_public_demo_mode()
         if path in ("/", "/index.html"):
             self.send_html()
             return
@@ -1741,12 +2203,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if (path in ("/api/local-holdings", "/api/daily-brief", "/api/analytics/summary", "/api/scheduler/config", "/api/warehouse/status", "/api/kronos/latest", "/api/llm/config") or path.startswith("/api/review")) and not self._private_view():
-            self.send_json(403, {"ok": False, "error": "仅限本机私人看盘页"})
-            return
-        if (path in ("/api/daily-picks", "/api/strong-picks", "/api/pick-score", "/api/pick-ai-analysis", "/api/market-radar") or path.startswith("/api/sim/") or path.startswith("/api/alerts/") or path.startswith("/api/intel/") or path.startswith("/api/kronos/") or path == "/api/quotes/source") and self._is_cross_site_request():
-            self.send_json(403, {"ok": False, "error": "仅限本机看盘页"})
-            return
+        if not public_demo:
+            if (path in ("/api/local-holdings", "/api/daily-brief", "/api/analytics/summary", "/api/scheduler/config", "/api/warehouse/status", "/api/kronos/latest", "/api/kronos/eval", "/api/llm/config") or path.startswith("/api/review") or path.startswith("/api/delivery/")) and not self._private_view():
+                self.send_json(403, {"ok": False, "error": "仅限本机私人看盘页"})
+                return
+            if (path in ("/api/daily-picks", "/api/strong-picks", "/api/pick-score", "/api/pick-ai-analysis", "/api/market-radar") or path.startswith("/api/sim/") or path.startswith("/api/alerts/") or path.startswith("/api/intel/") or path.startswith("/api/kronos/") or path == "/api/quotes/source") and self._is_cross_site_request():
+                self.send_json(403, {"ok": False, "error": "仅限本机看盘页"})
+                return
         params = parse_qs(parsed.query)
         refresh = (params.get("refresh", ["0"])[0] or "0").strip() == "1"
         try:
@@ -2144,7 +2607,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
 
     def _parse_local_post_json(self, max_bytes: int) -> Any | None:
-        if self._is_cross_site_request():
+        if not public_gateway.is_public_demo_mode() and self._is_cross_site_request():
             self.send_json(403, {"ok": False, "data": None, "error": "仅限本机看盘页", "fetched_at": now_sh_iso()})
             return None
         raw = self._read_json_body(max_bytes=max_bytes, require_content_type=True, oversize_status=413)
@@ -2201,8 +2664,43 @@ class DashboardHandler(BaseHTTPRequestHandler):
         res = alerts.dispatch_alert_events(test_event, force=True)
         self.send_json(200, {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
 
+    def _handle_public_verify(self) -> None:
+        code = (self.headers.get("X-Demo-Code") or "").strip()
+        if not code:
+            raw_len = (self.headers.get("Content-Length") or "").strip()
+            if raw_len.isdigit():
+                content_length = int(raw_len)
+                if 0 < content_length <= 4096:
+                    raw = self.rfile.read(content_length)
+                    try:
+                        payload = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        payload = None
+                    if isinstance(payload, dict):
+                        code = str(payload.get("code") or "").strip()
+        ok, info, reason = public_gateway.verify_code(code, consume=False)
+        if not ok:
+            status = self._verify_demo_code_error_status(reason)
+            self.send_json(
+                status,
+                {"ok": False, "data": None, "error": reason or "授权码无效", "fetched_at": now_sh_iso()},
+            )
+            return
+        safe_info = {k: v for k, v in (info or {}).items() if k != "code"}
+        self.send_json(
+            200,
+            {"ok": True, "data": {"valid": True, **safe_info}, "error": None, "fetched_at": now_sh_iso()},
+        )
+
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
+        self._run_with_public_guard("POST", parsed.path, lambda: self._handle_post_inner(parsed))
+
+    def _handle_post_inner(self, parsed: Any) -> None:
+        public_demo = public_gateway.is_public_demo_mode()
+        if parsed.path == "/api/public/verify":
+            self._handle_public_verify()
+            return
         if parsed.path == "/api/review/vibe":
             if not self._private_view():
                 self.send_json(403, {"ok":False,"error":"仅限本机私人看盘页"})
@@ -2272,7 +2770,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_json(200, {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
             return
         if parsed.path == "/api/llm/chat":
-            if not self._private_view():
+            if not public_demo and not self._private_view():
                 self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
                 return
             payload = self._parse_local_post_json(131072)
@@ -2301,7 +2799,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_json(200, {"ok": True, "data": res, "error": None, "fetched_at": now_sh_iso()})
             return
         if parsed.path == "/api/llm/chat/stream":
-            if not self._private_view():
+            if not public_demo and not self._private_view():
                 self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
                 return
             payload = self._parse_local_post_json(131072)
@@ -2316,6 +2814,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             self.send_header("X-Accel-Buffering", "no")
+            self._write_cors_headers()
             self.end_headers()
             self.close_connection = True
 
@@ -2356,6 +2855,183 @@ class DashboardHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 send_sse("error", {"ok": False, "data": None, "error": str(exc)[:240], "fetched_at": now_sh_iso()})
             return
+        if parsed.path == "/api/delivery/import":
+            if public_demo or not self._private_view():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
+                return
+            payload = self._parse_local_post_json(MAX_DELIVERY_IMPORT_BYTES)
+            if payload is None:
+                return
+            if not isinstance(payload, dict):
+                self.send_json(400, {"ok": False, "data": None, "error": "请求体必须为 JSON 对象", "fetched_at": now_sh_iso()})
+                return
+            try:
+                if "csv_base64" in payload and payload.get("csv_base64") is not None:
+                    raw_b64 = payload.get("csv_base64")
+                    if not isinstance(raw_b64, str) or not raw_b64.strip():
+                        raise ValueError("csv_base64 不能为空")
+                    b64_str = raw_b64.strip()
+                    if b64_str.startswith("data:") and ";base64," in b64_str:
+                        b64_str = b64_str.split(";base64,", 1)[1]
+                    try:
+                        raw_bytes = base64.b64decode(b64_str, validate=True)
+                    except (ValueError, base64.binascii.Error) as exc:
+                        raise ValueError(f"csv_base64 解码失败: {exc}") from exc
+                    parsed_records = delivery_review.parse_delivery_csv(raw_bytes)
+                elif "csv_text" in payload and payload.get("csv_text") is not None:
+                    csv_text = payload.get("csv_text")
+                    if not isinstance(csv_text, str) or not csv_text.strip():
+                        raise ValueError("csv_text 不能为空")
+                    parsed_records = delivery_review.parse_delivery_csv(csv_text)
+                elif "records" in payload and payload.get("records") is not None:
+                    records = payload.get("records")
+                    if not isinstance(records, list):
+                        raise ValueError("records 必须为数组")
+                    parsed_records = records
+                else:
+                    raise ValueError("请提供 csv_text、csv_base64 或 records 字段")
+                import_result = delivery_review.import_slips(parsed_records)
+                self.send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "data": {"import_result": import_result, **_build_delivery_overview()},
+                        "error": None,
+                        "fetched_at": now_sh_iso(),
+                    },
+                )
+            except ValueError as exc:
+                self.send_json(400, {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()})
+            except Exception as exc:
+                self.send_json(500, {"ok": False, "data": None, "error": f"导入交割单失败: {exc}", "fetched_at": now_sh_iso()})
+            return
+        if parsed.path == "/api/delivery/delete":
+            if public_demo or not self._private_view():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
+                return
+            payload = self._parse_local_post_json(4096)
+            if payload is None:
+                return
+            if not isinstance(payload, dict):
+                self.send_json(400, {"ok": False, "data": None, "error": "请求体必须为 JSON 对象", "fetched_at": now_sh_iso()})
+                return
+            slip_id = str(payload.get("slip_id") or "").strip()
+            if not slip_id:
+                self.send_json(400, {"ok": False, "data": None, "error": "slip_id 不能为空", "fetched_at": now_sh_iso()})
+                return
+            try:
+                deleted = bool(delivery_review.delete_slip(slip_id))
+                self.send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "data": {"deleted": deleted, **_build_delivery_overview()},
+                        "error": None,
+                        "fetched_at": now_sh_iso(),
+                    },
+                )
+            except ValueError as exc:
+                self.send_json(400, {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()})
+            except Exception as exc:
+                self.send_json(500, {"ok": False, "data": None, "error": f"删除交割单失败: {exc}", "fetched_at": now_sh_iso()})
+            return
+        if parsed.path == "/api/delivery/analyze":
+            if public_demo or not self._private_view():
+                self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
+                return
+            payload = self._parse_local_post_json(4096)
+            if payload is None:
+                return
+            if not isinstance(payload, dict):
+                self.send_json(400, {"ok": False, "data": None, "error": "请求体必须为 JSON 对象", "fetched_at": now_sh_iso()})
+                return
+            episode_id = str(payload.get("episode_id") or "").strip()
+            if not episode_id:
+                self.send_json(400, {"ok": False, "data": None, "error": "episode_id 不能为空", "fetched_at": now_sh_iso()})
+                return
+            try:
+                slips = delivery_review.list_slips()
+                episodes = delivery_review.match_holding_episodes(slips)
+                episode = next(
+                    (ep for ep in episodes if isinstance(ep, dict) and str(ep.get("episode_id") or "") == episode_id),
+                    None,
+                )
+                if episode is None:
+                    self.send_json(404, {"ok": False, "data": None, "error": "未找到对应的持仓周期", "fetched_at": now_sh_iso()})
+                    return
+                code = validate_thscode(str(episode.get("thscode") or "")).upper()
+
+                history_bars: list[dict[str, Any]] = []
+                try:
+                    stock_res = handle_stock({"thscode": [code]}, False)
+                    history_bars = list((stock_res or {}).get("history") or [])
+                except Exception:
+                    history_bars = []
+
+                news_items: list[dict[str, Any]] = []
+                try:
+                    intel = market_intel.fetch_stock_intel(run_cli, code)
+                    if isinstance(intel, dict):
+                        news_items = list(intel.get("timeline") or [])
+                except Exception:
+                    news_items = []
+
+                benchmark_bars: list[dict[str, Any]] = []
+                try:
+                    end_ms = ((int(time.time()) // 300) + 1) * 300 * 1000
+                    start_ms = end_ms - int((250 * 1.65 + 20) * 86400 * 1000)
+                    buy_date_str = str(episode.get("buy_date") or "").strip()
+                    if buy_date_str:
+                        try:
+                            buy_dt = datetime.strptime(buy_date_str, "%Y-%m-%d").replace(tzinfo=SH_TZ)
+                            buy_start_ms = int((buy_dt - timedelta(days=15)).timestamp() * 1000)
+                            if buy_start_ms < start_ms:
+                                start_ms = buy_start_ms
+                        except ValueError:
+                            pass
+                    bench_res = run_cli(
+                        [
+                            "index",
+                            "history",
+                            "--thscode",
+                            "000001.SH",
+                            "--start-ms",
+                            str(start_ms),
+                            "--end-ms",
+                            str(end_ms),
+                        ],
+                        300,
+                        False,
+                    )
+                    benchmark_bars = [b for b in ((bench_res or {}).get("item") or []) if isinstance(b, dict)]
+                except Exception:
+                    benchmark_bars = []
+
+                context = delivery_review.build_episode_context(
+                    episode,
+                    history_bars,
+                    news_items=news_items,
+                    benchmark_bars=benchmark_bars,
+                )
+                analysis = delivery_review.analyze_episode_with_ai(context)
+                self.send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "data": {
+                            "episode": episode,
+                            "context": context,
+                            "analysis": analysis,
+                        },
+                        "error": None,
+                        "fetched_at": now_sh_iso(),
+                    },
+                )
+            except ValueError as exc:
+                self.send_json(400, {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()})
+            except Exception as exc:
+                self.send_json(502, {"ok": False, "data": None, "error": f"交割单 AI 复盘失败: {exc}", "fetched_at": now_sh_iso()})
+            return
         if parsed.path == "/api/llm/parse-screenshot":
             if not self._private_view():
                 self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
@@ -2376,8 +3052,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self.send_json(502, {"ok": False, "data": None, "error": f"截图识别失败: {exc}", "fetched_at": now_sh_iso()})
             return
-        if parsed.path == "/api/kronos/batch":
+        if parsed.path == "/api/kronos/eval/reconcile":
             if not self._private_view():
+                self.send_json(403, {"ok": False, "error": "仅限本机私人看盘页"})
+                return
+            scope = "all"
+            target_date = ""
+            raw_len = (self.headers.get("Content-Length") or "").strip()
+            if raw_len and raw_len != "0":
+                payload = self._parse_local_post_json(4096)
+                if payload is None:
+                    return
+                if isinstance(payload, dict):
+                    scope = str(payload.get("scope") or "all").strip().lower()
+                    target_date = str(payload.get("date") or payload.get("target_date") or "").strip()
+            try:
+                report = _reconcile_kronos_eval(force=True, scope=scope, target_date=target_date)
+                self.send_json(200, {"ok": True, "data": report, "error": None, "fetched_at": now_sh_iso()})
+            except ValueError as exc:
+                self.send_json(400, {"ok": False, "data": None, "error": str(exc), "fetched_at": now_sh_iso()})
+            except Exception as exc:
+                self.send_json(502, {"ok": False, "data": None, "error": f"Kronos 预测核对失败: {exc}", "fetched_at": now_sh_iso()})
+            return
+        if parsed.path == "/api/kronos/batch":
+            if not public_demo and not self._private_view():
                 self.send_json(403, {"ok": False, "data": None, "error": "仅限本机私人看盘页", "fetched_at": now_sh_iso()})
                 return
             payload = self._parse_local_post_json(16384)
@@ -2444,7 +3142,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     merged_err = dict(fetch_errors)
                     merged_err.update(batch_res.get("errors") or {})
                     batch_res["errors"] = merged_err
-                if batch_res.get("items"):
+                if batch_res.get("items") and not public_demo:
                     kronos_forecast.save_latest_snapshot(batch_res, ran_at=now_sh_iso(), merge=True)
                 self.send_json(200, {"ok": True, "data": batch_res, "error": None, "fetched_at": now_sh_iso()})
             except ValueError as exc:
@@ -2629,16 +3327,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), DashboardHandler)
-    alerts.start_retry_worker()
-    _BRIEF_SCHEDULER.start()
-    threading.Thread(target=monitor.run, name="position-monitor", daemon=True).start()
-    print(f"看盘网页已启动: http://{HOST}:{PORT}", flush=True)
+    if public_gateway.is_public_demo_mode():
+        print(f"公网授权码沙盒网关已启动: http://{HOST}:{PORT}", flush=True)
+    else:
+        alerts.start_retry_worker()
+        _BRIEF_SCHEDULER.start()
+        threading.Thread(target=monitor.run, name="position-monitor", daemon=True).start()
+        print(f"看盘网页已启动: http://{HOST}:{PORT}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        _BRIEF_SCHEDULER.stop()
+        if not public_gateway.is_public_demo_mode():
+            _BRIEF_SCHEDULER.stop()
         server.server_close()
 
 

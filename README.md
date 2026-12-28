@@ -15,7 +15,8 @@ China A-Share AI Quant Dashboard powered by **Kronos K-Line Foundation Model**, 
   <img alt="Frontend" src="https://img.shields.io/badge/Frontend-Vite_%2B_TypeScript-3178C6?logo=typescript&logoColor=white" />
   <img alt="Dependencies" src="https://img.shields.io/badge/Core_Deps-Stdlib_%2B_NumPy-0A9396" />
   <img alt="Kronos" src="https://img.shields.io/badge/Kronos-MPS_%2F_CUDA_%2F_CPU-F59E0B" />
-  <img alt="Tests" src="https://img.shields.io/badge/Unit_Tests-357_Passing-22C55E" />
+  <img alt="Tests" src="https://img.shields.io/badge/Unit_Tests-416_Passing-22C55E" />
+  <img alt="License" src="https://img.shields.io/badge/License-AGPL--3.0_%7C_Open--Core-EF4444" />
   <img alt="Privacy" src="https://img.shields.io/badge/Mode-Local--First_%26_No_Broker-6366F1" />
 </p>
 
@@ -62,8 +63,10 @@ flowchart LR
 
 | 模块 | 能力亮点 | 核心文件 |
 | --- | --- | --- |
-| **悬浮窗 AI 统计与识图助手（轻量 Harness）** | 非遮挡可拖拽/缩放/放大悬浮窗，支持 **全站精确统计问答**、**4 个严格只读工具**（SQL 数仓、个股近 5 日 K 线、热股明暗资金流、热门行业/概念板块）、**SSE 实时执行轨迹与可折叠思考过程**、**纯 DOM 安全 Markdown 渲染**、**`localStorage` 多会话与上下文轮数管理**，以及 **截图上传/`Ctrl/Cmd+V` 粘贴识别配置**（持仓/自选/设置）；未填 Key 或超时自动降级本地统计报告 | [llm_assistant.py](dashboard/llm_assistant.py)、[aiFloatAssistant.ts](dashboard/frontend/src/modules/aiFloatAssistant.ts)、[renderMarkdown.ts](dashboard/frontend/src/utils/renderMarkdown.ts) |
-| **Kronos K 线大模型全站预演** | 覆盖 **个股 K 线**（叠加未来 5/10 日区间与止盈/防守/止损三线）、**6 大指数大盘预演**（上证/深证/创业板/沪深300/科创50/中证1000 + 总仓位建议）、**本地持仓 / AI 模拟仓 / 每日推荐股 / 自选股** 一键批量预演，支持一键套用防守位或止损止盈计划 | [kronos_forecast.py](dashboard/kronos_forecast.py)、[kronos_worker.py](dashboard/kronos_worker.py) |
+| **悬浮窗 AI 统计与识图助手（轻量 Harness）** | 非遮挡可拖拽/缩放/放大悬浮窗，支持 **全站精确统计问答**、**6 个严格只读工具**（SQL 数仓、个股近 5 日 K 线、热股明暗资金流、热门行业/概念板块、Kronos 误差复盘与纠偏画像、真实交割单战绩周期）、**SSE 实时执行轨迹与可折叠思考过程**、**纯 DOM 安全 Markdown 渲染**、**`localStorage` 多会话与上下文轮数管理**，以及 **截图上传/`Ctrl/Cmd+V` 粘贴识别配置**（持仓/自选/设置/交割单）；未填 Key 或超时自动降级本地统计报告 | [llm_assistant.py](dashboard/llm_assistant.py)、[aiFloatAssistant.ts](dashboard/frontend/src/modules/aiFloatAssistant.ts)、[renderMarkdown.ts](dashboard/frontend/src/utils/renderMarkdown.ts) |
+| **交割单导入与持仓区间 AI 复盘** | 兼容同花顺/东财/华泰/招商/中信等 CSV/TSV（自动识别 UTF-8 / GBK / GB18030）、粘贴表格、手动录入与截图识别；**FIFO 自动撮合买卖持仓周期**，精确计算 **最大浮盈 MFE / 最大回撤 MAE / 卖出后 5 日涨跌（卖飞 vs 规避回调）/ 同期上证超额收益 Alpha**，自动对齐 `[买入-3d, 卖出+3d]` 消息面时间线并生成 4 段结构化 AI 复盘 | [delivery_review.py](dashboard/delivery_review.py)、[deliveryReviewPanel.ts](dashboard/frontend/src/modules/deliveryReviewPanel.ts) |
+| **授权码公网体验网关（Open-Core）** | 公开网页（GitHub Pages）默认纯离线脱敏快照；作者可通过独立 `8788` 沙盒端口 + Cloudflare Tunnel 临时共享本机 Kronos 与受控 LLM 算力，强制 **高熵授权码（SHA-256 落盘、限期/限次/可吊销）、IP 滑窗限流、并发锁与白名单硬隔离**，绝不触碰私人持仓/模拟仓/数仓；内置 `.private-core/` 私有策略内核覆盖钩子 | [public_gateway.py](dashboard/public_gateway.py)、[private_plugins.py](dashboard/private_plugins.py)、[start_public_demo_server.sh](scripts/start_public_demo_server.sh) |
+| **Kronos K 线大模型全站预演 & 在线自动纠偏** | 覆盖 **个股 K 线**、**6 大指数大盘预演**、**本地持仓 / AI 模拟仓 / 每日推荐股 / 自选股** 一键批量预演；内置 **90 日稳健归一化 + 中位数采样聚合 + 首日锚定与 A 股涨跌停物理夹逼**（消除反归一化跳变）；并配套 **误差复盘账本与在线滚动纠偏闭环**（盘中实时对比、收盘后 `15:00` 自动结算，满 3 条样本自动开启 **EWMA 残差平移 + 区间自适应放宽 + 低置信降权**，直观对比原始 vs 纠偏后 MAE） | [kronos_forecast.py](dashboard/kronos_forecast.py)、[kronos_worker.py](dashboard/kronos_worker.py)、[kronos_eval.py](dashboard/kronos_eval.py)、[kronosEvalPanel.ts](dashboard/frontend/src/modules/kronosEvalPanel.ts) |
 | **随大盘自动变色主题 & 6 组工作台** | 默认开启「随大盘自动」皮肤：**涨了东方漆金 / 跌了赛博朋克 / 震荡曜石黑金**（可随时手动锁定）；左侧收口为 6 组导航 + `⌘K` 全局命令面板；前端采用 Vite + TypeScript 预编译托管（`/assets/*` 长期强缓存 + 防路径穿越，保留 `index.html` 兜底）；打开默认随机抽持仓看 K 线并支持「随机看持仓」一键切换 | [dashboard/frontend/](dashboard/frontend/)、[server.py](dashboard/server.py)、[fast_quotes.py](dashboard/fast_quotes.py) |
 | **大盘热度全景、日报与情报中心** | 顶部 6 大指数、两市成交额、7 档涨跌分布柱状图、涨跌停/炸板率与热门主线；热股榜接入 **明盘主力/暗盘（中单代理）实时资金流** 与共振/明出暗吸信号；支持每日决策日报与飞书推送；情报中心含行业/概念排行穿透、7×24 快讯、竞价抢筹与严重异动红线 | [market_overview.py](dashboard/market_overview.py)、[daily_brief.py](dashboard/daily_brief.py)、[market_intel.py](dashboard/market_intel.py) |
 | **TradingView 交互 K 线与排雷** | 集成 TradingView Lightweight Charts v4.2.1（自适应三套主题，离线自动回退 Canvas），同屏叠加成本线/防守线/止损止盈线、模拟仓买卖点标记与 Kronos 预测带，下方直连核心财报与新闻时间线 | [index.html](dashboard/index.html)、[market_intel.py](dashboard/market_intel.py) |
@@ -144,12 +147,39 @@ npm --prefix dashboard/frontend run typecheck  # 严格 TypeScript 类型检查
 npm --prefix dashboard/frontend run build      # 重新产出 dashboard/dist/
 ```
 
-### 4. 运行单元测试
+### 4. 授权码公网体验沙盒（可选，向受邀朋友共享本机算力）
+
+GitHub Pages 默认纯离线脱敏演示；如需临时开放本机 Kronos 与受控 LLM 给受邀测试者：
 
 ```bash
-# 当前共 357 项单元测试全部通过
+# 1) 签发临时授权码（仅存 SHA-256 哈希，限期 24 小时、限 30 次算力调用）
+python3 dashboard/public_gateway.py issue --label 体验者 --hours 24 --max-calls 30
+# 查看 / 吊销
+python3 dashboard/public_gateway.py list
+python3 dashboard/public_gateway.py revoke --code AQ-XXXX-XXXX
+
+# 2) 启动隔离沙盒端口（8788，彻底禁绝私人持仓/模拟仓/数仓/配置读写）
+./scripts/start_public_demo_server.sh
+
+# 3) 另开终端用 Cloudflare Tunnel 生成临时 HTTPS 地址（需 brew install cloudflared）
+cloudflared tunnel --url http://127.0.0.1:8788
+```
+
+之后访客可在在线 Demo 顶栏点击 **「🔑 输入授权码连真机模型」** 填入地址与授权码，或直接打开 `https://freetrymyleft.github.io/ashare-ai-quant/?api=<隧道地址>&code=<授权码>`（前端读取后自动擦除 URL 中的授权码）。
+
+### 5. 运行单元测试
+
+```bash
+# 当前共 416 项单元测试全部通过
 python3 -m unittest discover -s dashboard/tests -q
 ```
+
+## 开源协议（Open-Core）
+
+本项目采用 **Open-Core（开源外壳 + 私留策略内核）** 模式，公开代码遵循 **[GNU AGPL-3.0](LICENSE)**：
+- 欢迎个人学习、研究、复盘与开源共建；任何修改并对外提供网络服务的衍生版本必须按 AGPL-3.0 开源。
+- 闭源商业化部署或套壳服务需取得作者书面商业授权。
+- 高价值私有选股权重、因子组合与风控参数可放在已 `.gitignore` 的 `dashboard/.private-core/strategy_overrides.json` 中，通过 [private_plugins.py](dashboard/private_plugins.py) 动态覆盖公开默认参数。
 
 ## 架构文档与致谢
 

@@ -1,0 +1,52 @@
+# Open-Core Licensing Notice / 开源外壳与私留内核双模式说明
+
+本项目采用 **Open-Core（开源外壳 + 私留策略内核）** 模式分发：
+
+- **个人学习、研究与开源共建**：欢迎在遵循 **GNU Affero General Public License v3.0 (AGPL-3.0)** 的前提下使用、修改与交流本仓库中的开源代码。
+- **闭源商业化部署或套壳服务**：任何闭源商业化部署、SaaS 收费服务、白牌套壳或将本软件作为商业产品内核对外提供，**须事先取得作者书面商业授权**。
+- **私留策略内核（`dashboard/.private-core/`）**：仓库中不包含作者私有实盘策略阈值、私有账本、持仓隐私与个人配置，相关目录已通过 `.gitignore` 排除，不属于本开源许可覆盖范围。
+
+This project follows an **Open-Core** model (open-source shell + private strategy core):
+- Personal study, research, and open-source contributions are welcome under the **GNU Affero General Public License v3.0 (AGPL-3.0)**.
+- Any closed-source commercial deployment, hosted SaaS offering, or white-label redistribution requires prior **written commercial authorization** from the author.
+- Private strategy overrides, local ledgers, and personal configs under `dashboard/.private-core/` and `dashboard/.sim-portfolio/` are excluded from this repository and are not covered by this license.
+
+---
+
+# GNU AFFERO GENERAL PUBLIC LICENSE
+Version 3, 19 November 2007
+
+Copyright (C) 2026 Project Author
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, version 3 of the License.
+
+## Summary of Key AGPL-3.0 Obligations
+
+1. **Copyleft (Share-Alike)**: If you distribute copies or modified versions of
+   this program, you must release the complete corresponding source code under
+   the same AGPL-3.0 license.
+2. **Remote Network Interaction (Section 13)**: If you modify this program and
+   let users interact with it remotely through a computer network (for example,
+   as a web service or hosted API), you must prominently offer all users
+   interacting with it remotely an opportunity to receive the Corresponding
+   Source of your modified version under AGPL-3.0 at no charge.
+3. **Preserve Notices**: You must retain copyright notices, this license file,
+   and state significant changes made to the software.
+4. **No Warranty**: This program is distributed in the hope that it will be
+   useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero
+   General Public License for more details.
+
+## Full License Text
+
+The complete, authoritative text of the GNU Affero General Public License
+Version 3 (19 November 2007) is published by the Free Software Foundation at:
+
+https://www.gnu.org/licenses/agpl-3.0.html
+
+(https://www.gnu.org/licenses/agpl-3.0.txt)
+
+If you modify and distribute this program or operate it as a network service,
+you must comply with the full terms of AGPL-3.0 as published at the URL above.

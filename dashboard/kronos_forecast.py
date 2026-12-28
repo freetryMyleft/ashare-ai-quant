@@ -34,9 +34,15 @@ MODEL_SPECS: dict[str, tuple[str, str, int]] = {
 }
 
 DEFAULT_MODEL = "Kronos-small"
+DEFAULT_TEMPERATURE = 0.6
+DEFAULT_TOP_P = 0.85
+MAX_INFER_BARS = 90
 MIN_BARS = 20
 WORKER_TIMEOUT_SEC = 180
 DISCLAIMER = "仅基于历史量价序列的模型推演，不包含公告/突发消息/政策面，不构成投资建议。"
+INDEX_CODES: frozenset[str] = frozenset(
+    {"000001.SH", "399001.SZ", "399006.SZ", "000300.SH", "000688.SH", "000852.SH"}
+)
 
 _MEM_CACHE: dict[str, dict[str, Any]] = {}
 _CACHE_LOCK = threading.Lock()
@@ -308,8 +314,95 @@ def _fallback_numpy_forecast(
     return forecast, up_prob, elapsed_ms
 
 
+def _daily_limit_for_code(thscode: str, is_index: bool = False) -> float:
+    """返回 A 股/ETF/宽基指数的单日物理涨跌幅约束比例。"""
+    code = str(thscode or "").strip().upper()
+    if is_index or code in INDEX_CODES:
+        return 0.05
+    sym = code.split(".", 1)[0]
+    if code.endswith(".BJ") or sym.startswith(("4", "8", "92")):
+        return 0.30
+    if sym.startswith(("300", "301", "688", "689")):
+        return 0.20
+    return 0.10
+
+
+def _enforce_ashare_limits(
+    thscode: str,
+    last_close: float,
+    forecast: list[dict[str, Any]],
+    *,
+    is_index: bool = False,
+) -> tuple[list[dict[str, Any]], bool]:
+    """首日连续性锚定 + 逐日 A 股涨跌停物理夹逼，消除反归一化跳变与突破涨跌停的异常预测。"""
+    if not forecast or not math.isfinite(last_close) or last_close <= 0:
+        return forecast, False
+
+    limit = _daily_limit_for_code(thscode, is_index=is_index)
+    gap_cap = 0.015 if (is_index or str(thscode).strip().upper() in INDEX_CODES) else min(0.03, limit * 0.5)
+    clamped = False
+
+    # 1. 首日开盘连续性锚定：若预测首日相对 last_close 跳空超阈值，等比平移整条路径保留相对走势形态
+    raw_open0 = float(forecast[0].get("open") or forecast[0].get("close") or last_close)
+    scale = 1.0
+    if raw_open0 > 0:
+        lo_open = last_close * (1.0 - gap_cap)
+        hi_open = last_close * (1.0 + gap_cap)
+        if raw_open0 < lo_open:
+            scale = lo_open / raw_open0
+            clamped = True
+        elif raw_open0 > hi_open:
+            scale = hi_open / raw_open0
+            clamped = True
+
+    # 2. 逐日涨跌停物理夹逼（保持 low <= min(open, close) <= max(open, close) <= high 且 lower <= close <= upper）
+    out: list[dict[str, Any]] = []
+    prev_close = float(last_close)
+    for row in forecast:
+        lo_lim = max(0.01, prev_close * (1.0 - limit))
+        hi_lim = max(lo_lim, prev_close * (1.0 + limit))
+
+        def _clamp(val: float) -> float:
+            nonlocal clamped
+            scaled = val * scale
+            if scaled < lo_lim:
+                clamped = True
+                return lo_lim
+            if scaled > hi_lim:
+                clamped = True
+                return hi_lim
+            return scaled
+
+        o = _clamp(float(row.get("open", row.get("close", prev_close))))
+        c = _clamp(float(row.get("close", prev_close)))
+        h = _clamp(float(row.get("high", max(o, c))))
+        l = _clamp(float(row.get("low", min(o, c))))
+        up = _clamp(float(row.get("upper", max(h, c))))
+        dn = _clamp(float(row.get("lower", min(l, c))))
+
+        hi = max(h, o, c)
+        lo = min(l, o, c)
+        upper = max(up, c)
+        lower = min(dn, c)
+
+        out.append(
+            {
+                "date": str(row.get("date") or ""),
+                "open": round(o, 4),
+                "high": round(hi, 4),
+                "low": round(lo, 4),
+                "close": round(c, 4),
+                "upper": round(upper, 4),
+                "lower": round(lower, 4),
+            }
+        )
+        prev_close = c
+
+    return out, clamped
+
+
 def _cache_key(thscode: str, last_date: str, pred_len: int, model_key: str, samples: int) -> str:
-    return f"{thscode.upper()}__{last_date}__{pred_len}__{model_key}__{samples}"
+    return f"v2__{thscode.upper()}__{last_date}__{pred_len}__{model_key}__{samples}"
 
 
 def _read_disk_cache(key: str) -> dict[str, Any] | None:
@@ -358,6 +451,23 @@ def _invoke_worker(payload: dict[str, Any], timeout_sec: int = WORKER_TIMEOUT_SE
     return res
 
 
+def _apply_online_calibration(
+    result: dict[str, Any],
+    *,
+    scope: str = "holdings",
+    ledger_path: Path | None = None,
+) -> dict[str, Any]:
+    """容错应用在线滚动纠偏画像，绝不阻断预测返回或修改缓存中的原始对象。"""
+    try:
+        if __package__:
+            from . import kronos_eval
+        else:
+            import kronos_eval
+        return kronos_eval.apply_calibration(result, scope=scope, path=ledger_path)
+    except Exception:
+        return result
+
+
 def forecast_stock(
     thscode: str,
     bars: list[dict[str, Any]],
@@ -366,6 +476,9 @@ def forecast_stock(
     samples: int = 5,
     refresh: bool = False,
     allow_fallback: bool = True,
+    *,
+    eval_scope: str = "holdings",
+    ledger_path: Path | None = None,
 ) -> dict[str, Any]:
     """生成单只标的未来 pred_len 个交易日的 Kronos 预测结果。"""
     model_key = validate_model_key(model_key)
@@ -386,7 +499,7 @@ def forecast_stock(
         if mem_hit is not None:
             out = _ensure_plan(dict(mem_hit))
             out["cached"] = True
-            return out
+            return _apply_online_calibration(out, scope=eval_scope, ledger_path=ledger_path)
         disk_hit = _read_disk_cache(key)
         if disk_hit is not None:
             disk_hit = _ensure_plan(disk_hit)
@@ -394,10 +507,10 @@ def forecast_stock(
                 _MEM_CACHE[key] = disk_hit
             out = dict(disk_hit)
             out["cached"] = True
-            return out
+            return _apply_online_calibration(out, scope=eval_scope, ledger_path=ledger_path)
 
     model_id, tokenizer_id, max_context = MODEL_SPECS[model_key]
-    feed_bars = clean_bars[-min(len(clean_bars), max_context) :]
+    feed_bars = clean_bars[-min(len(clean_bars), max_context, MAX_INFER_BARS) :]
     future_dates = next_trading_dates(last_date, pred_len)
 
     status = kronos_status()
@@ -415,8 +528,8 @@ def forecast_stock(
             "tokenizer_id": tokenizer_id,
             "max_context": max_context,
             "pred_len": pred_len,
-            "temperature": 1.0,
-            "top_p": 0.9,
+            "temperature": DEFAULT_TEMPERATURE,
+            "top_p": DEFAULT_TOP_P,
             "sample_count": samples,
             "bars": feed_bars,
             "future_dates": future_dates,
@@ -443,6 +556,9 @@ def forecast_stock(
         fallback_reason = "Kronos 隔离环境未就绪"
         forecast, up_prob_pct, elapsed_ms = _fallback_numpy_forecast(clean_bars, future_dates, samples)
 
+    is_index = eval_scope == "market"
+    daily_limit = _daily_limit_for_code(thscode, is_index=is_index)
+    forecast, clamped_outliers = _enforce_ashare_limits(thscode, last_close, forecast, is_index=is_index)
     summary = _build_summary(last_close, forecast, up_prob_pct)
     result: dict[str, Any] = {
         "thscode": thscode.upper(),
@@ -455,6 +571,8 @@ def forecast_stock(
         "last_close": round(last_close, 4),
         "elapsed_ms": elapsed_ms,
         "cached": False,
+        "daily_limit_pct": round(daily_limit * 100.0, 1),
+        "clamped_outliers": clamped_outliers,
         "summary": summary,
         "plan": _build_action_plan(last_close, forecast, summary),
         "forecast": forecast,
@@ -462,13 +580,13 @@ def forecast_stock(
     if fallback_reason:
         result["fallback_reason"] = fallback_reason
 
-    # 仅缓存真实 kronos 推理结果到磁盘，避免短暂网络问题把 fallback 永久缓存
+    # 仅缓存真实 kronos 推理结果到磁盘，避免短暂网络问题把 fallback 永久缓存；缓存保留原始结果供后续滚动重纠偏
     if engine == "kronos":
         with _CACHE_LOCK:
             _MEM_CACHE[key] = result
         _write_disk_cache(key, result)
 
-    return result
+    return _apply_online_calibration(result, scope=eval_scope, ledger_path=ledger_path)
 
 
 MAX_BATCH_CODES = 20
@@ -481,6 +599,9 @@ def forecast_batch(
     samples: int = 5,
     refresh: bool = False,
     allow_fallback: bool = True,
+    *,
+    eval_scope: str = "holdings",
+    ledger_path: Path | None = None,
 ) -> dict[str, Any]:
     """批量生成多只标的的 Kronos 预测（复用缓存，未命中标的只启动一次 worker）。"""
     t0 = time.monotonic()
@@ -535,7 +656,7 @@ def forecast_batch(
                 items_out[code] = out
                 continue
 
-        feed_bars = clean_bars[-min(len(clean_bars), max_context) :]
+        feed_bars = clean_bars[-min(len(clean_bars), max_context, MAX_INFER_BARS) :]
         future_dates = next_trading_dates(last_date, pred_len)
         pending.append({"thscode": code, "bars": feed_bars, "future_dates": future_dates})
         pending_meta[code] = (last_date, last_close, clean_bars, future_dates, key)
@@ -556,8 +677,8 @@ def forecast_batch(
                 "tokenizer_id": tokenizer_id,
                 "max_context": max_context,
                 "pred_len": pred_len,
-                "temperature": 1.0,
-                "top_p": 0.9,
+                "temperature": DEFAULT_TEMPERATURE,
+                "top_p": DEFAULT_TOP_P,
                 "sample_count": samples,
                 "items": pending,
             }
@@ -585,7 +706,9 @@ def forecast_batch(
             if w_one and isinstance(w_one.get("forecast"), list) and len(w_one["forecast"]) == pred_len:
                 raw_up_prob = w_one.get("up_prob_pct")
                 up_prob_pct = float(raw_up_prob) if raw_up_prob is not None else 50.0
-                fc = w_one["forecast"]
+                is_index = eval_scope == "market"
+                daily_limit = _daily_limit_for_code(code, is_index=is_index)
+                fc, clamped_outliers = _enforce_ashare_limits(code, last_close, w_one["forecast"], is_index=is_index)
                 sm = _build_summary(last_close, fc, up_prob_pct)
                 res_obj: dict[str, Any] = {
                     "thscode": code,
@@ -598,6 +721,8 @@ def forecast_batch(
                     "last_close": round(last_close, 4),
                     "elapsed_ms": int((time.monotonic() - t0) * 1000),
                     "cached": False,
+                    "daily_limit_pct": round(daily_limit * 100.0, 1),
+                    "clamped_outliers": clamped_outliers,
                     "summary": sm,
                     "plan": _build_action_plan(last_close, fc, sm),
                     "forecast": fc,
@@ -608,7 +733,10 @@ def forecast_batch(
                 items_out[code] = res_obj
             elif allow_fallback:
                 reason = worker_item_errors.get(code) or worker_err or "Kronos 推理未返回该标的"
-                fc, up_prob_pct, fb_ms = _fallback_numpy_forecast(clean_bars, future_dates, samples)
+                is_index = eval_scope == "market"
+                daily_limit = _daily_limit_for_code(code, is_index=is_index)
+                raw_fc, up_prob_pct, fb_ms = _fallback_numpy_forecast(clean_bars, future_dates, samples)
+                fc, clamped_outliers = _enforce_ashare_limits(code, last_close, raw_fc, is_index=is_index)
                 sm = _build_summary(last_close, fc, up_prob_pct)
                 items_out[code] = {
                     "thscode": code,
@@ -621,6 +749,8 @@ def forecast_batch(
                     "last_close": round(last_close, 4),
                     "elapsed_ms": fb_ms,
                     "cached": False,
+                    "daily_limit_pct": round(daily_limit * 100.0, 1),
+                    "clamped_outliers": clamped_outliers,
                     "fallback_reason": reason[:200],
                     "summary": sm,
                     "plan": _build_action_plan(last_close, fc, sm),
@@ -646,6 +776,11 @@ def forecast_batch(
     elif "fallback-numpy" in engines:
         batch_engine = "fallback-numpy"
 
+    calibrated_items = {
+        code: _apply_online_calibration(item, scope=eval_scope, ledger_path=ledger_path)
+        for code, item in items_out.items()
+    }
+
     return {
         "engine": batch_engine,
         "model": model_key if batch_engine != "fallback-numpy" else "numpy-mc-baseline",
@@ -653,8 +788,8 @@ def forecast_batch(
         "pred_len": pred_len,
         "samples": samples,
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
-        "count": len(items_out),
-        "items": items_out,
+        "count": len(calibrated_items),
+        "items": calibrated_items,
         "errors": errors,
     }
 
@@ -723,6 +858,16 @@ def save_latest_snapshot(
         tmp.replace(target)
     except OSError:
         pass
+    else:
+        if path is None:
+            try:
+                if __package__:
+                    from . import kronos_eval
+                else:
+                    import kronos_eval
+                kronos_eval.record_batch_snapshot(snapshot)
+            except Exception:
+                pass
     return snapshot
 
 
@@ -765,6 +910,16 @@ def save_latest_market_snapshot(
         tmp.replace(target)
     except OSError:
         pass
+    else:
+        if path is None:
+            try:
+                if __package__:
+                    from . import kronos_eval
+                else:
+                    import kronos_eval
+                kronos_eval.record_market_snapshot(snapshot)
+            except Exception:
+                pass
     return snapshot
 
 

@@ -2,6 +2,13 @@ import type {
   ApiEnvelope,
   ChatRequest,
   ChatResponse,
+  DeliveryAnalyzeResponse,
+  DeliveryDeleteResponse,
+  DeliveryImportRequest,
+  DeliveryImportResponse,
+  DeliverySlipsResponse,
+  KronosEvalReport,
+  KronosEvalScope,
   LlmConfig,
   LlmConfigPatch,
   LlmTestResult,
@@ -273,5 +280,42 @@ export async function parseScreenshotConfig(
   return privatePostJson<ParsedShotConfig>("/api/llm/parse-screenshot", {
     image: imageDataUrl,
     target,
+  });
+}
+
+export async function getKronosEval(params?: {
+  scope?: KronosEvalScope;
+  date?: string;
+  refresh?: boolean;
+}): Promise<KronosEvalReport> {
+  const qs = new URLSearchParams();
+  if (params?.scope) qs.set("scope", params.scope);
+  if (params?.date) qs.set("date", params.date);
+  qs.set("refresh", params?.refresh ? "1" : "0");
+  const query = qs.toString();
+  return privateGetJson<KronosEvalReport>(`/api/kronos/eval${query ? `?${query}` : ""}`);
+}
+
+export async function reconcileKronosEval(): Promise<KronosEvalReport> {
+  return privatePostJson<KronosEvalReport>("/api/kronos/eval/reconcile", {});
+}
+
+export async function getDeliverySlips(): Promise<DeliverySlipsResponse> {
+  return privateGetJson<DeliverySlipsResponse>("/api/delivery/slips");
+}
+
+export async function importDeliverySlips(
+  payload: DeliveryImportRequest,
+): Promise<DeliveryImportResponse> {
+  return privatePostJson<DeliveryImportResponse>("/api/delivery/import", payload);
+}
+
+export async function deleteDeliverySlip(slipId: string): Promise<DeliveryDeleteResponse> {
+  return privatePostJson<DeliveryDeleteResponse>("/api/delivery/delete", { slip_id: slipId });
+}
+
+export async function analyzeDeliveryEpisode(episodeId: string): Promise<DeliveryAnalyzeResponse> {
+  return privatePostJson<DeliveryAnalyzeResponse>("/api/delivery/analyze", {
+    episode_id: episodeId,
   });
 }

@@ -21,6 +21,9 @@ def _log(msg: str) -> None:
     print(f"[kronos_worker] {msg}", file=sys.stderr, flush=True)
 
 
+MAX_INFER_BARS = 90
+
+
 def _calc_time_stamps(ts_list: list[str], pd_mod: Any) -> Any:
     s = pd_mod.Series(pd_mod.to_datetime(ts_list))
     out = pd_mod.DataFrame()
@@ -153,6 +156,9 @@ def _predict_one(
     sample_count: int,
     device: str,
 ) -> dict[str, Any]:
+    # 仅取最近 MAX_INFER_BARS 根日线做归一化，避免跨牛熊/翻倍周期导致 last_close 落在 ±3σ 极端位引发均值回归跳变
+    if len(bars) > MAX_INFER_BARS:
+        bars = bars[-MAX_INFER_BARS:]
     rows = []
     hist_dates = []
     for b in bars:
@@ -195,7 +201,8 @@ def _predict_one(
     last_close = float(x_raw[-1, 3])
     preds[:, :, :4] = np_mod.maximum(preds[:, :, :4], 0.01)
 
-    mean_ohlc = np_mod.mean(preds[:, :, :4], axis=0)
+    # 使用中位数聚合多条采样路径，避免单条极端发散路径拉偏整体预测
+    mean_ohlc = np_mod.median(preds[:, :, :4], axis=0)
     close_samples = preds[:, :, 3]
     std_close = np_mod.std(close_samples, axis=0)
     p15_close = np_mod.percentile(close_samples, 15, axis=0)
@@ -241,8 +248,8 @@ def main() -> int:
     tokenizer_id = str(req["tokenizer_id"])
     max_context = int(req.get("max_context", 512))
     pred_len = int(req.get("pred_len", 5))
-    temperature = float(req.get("temperature", 1.0))
-    top_p = float(req.get("top_p", 0.9))
+    temperature = float(req.get("temperature", 0.6))
+    top_p = float(req.get("top_p", 0.85))
     sample_count = int(req.get("sample_count", 5))
     clip = float(req.get("clip", 5.0))
     seed = int(req.get("seed", 42))

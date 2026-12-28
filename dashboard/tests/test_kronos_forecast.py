@@ -446,5 +446,60 @@ class TestKronosForecast(unittest.TestCase):
             self.assertEqual(m_fc.call_args.kwargs["samples"], 3)
 
 
+    def test_enforce_ashare_limits_and_cache_version(self) -> None:
+        # 缓存 key 必须包含 v2__ 前缀，自动隔离旧的异常预测缓存
+        self.assertTrue(
+            kronos_forecast._cache_key("002086.SZ", "2026-12-25", 5, "Kronos-base", 5).startswith("v2__")
+        )
+
+        # 涨跌停比例校验
+        self.assertAlmostEqual(kronos_forecast._daily_limit_for_code("002086.SZ"), 0.10)
+        self.assertAlmostEqual(kronos_forecast._daily_limit_for_code("518850.SH"), 0.10)
+        self.assertAlmostEqual(kronos_forecast._daily_limit_for_code("300357.SZ"), 0.20)
+        self.assertAlmostEqual(kronos_forecast._daily_limit_for_code("688001.SH"), 0.20)
+        self.assertAlmostEqual(kronos_forecast._daily_limit_for_code("920001.BJ"), 0.30)
+        self.assertAlmostEqual(kronos_forecast._daily_limit_for_code("399006.SZ", is_index=True), 0.05)
+        self.assertAlmostEqual(kronos_forecast._daily_limit_for_code("399001.SZ"), 0.05)
+
+        # 复现 002086.SZ 异常 -44.57% 原始预测 -> 主板严格夹逼至 ±10%
+        crash_fc = [
+            {"date": "2026-12-28", "open": 6.2912, "high": 6.2912, "low": 3.6794, "close": 3.919, "upper": 5.0661, "lower": 2.5926},
+            {"date": "2026-12-29", "open": 3.433, "high": 3.8837, "low": 2.7762, "close": 3.3129, "upper": 3.9913, "lower": 2.641},
+        ]
+        clamped_stock, was_clamped = kronos_forecast._enforce_ashare_limits("002086.SZ", 7.07, crash_fc)
+        self.assertTrue(was_clamped)
+        day1_ret = (clamped_stock[0]["close"] - 7.07) / 7.07
+        self.assertGreaterEqual(day1_ret, -0.1001)
+        self.assertLessEqual(day1_ret, 0.1001)
+        self.assertGreaterEqual(clamped_stock[0]["open"], 7.07 * 0.97 - 1e-3)
+        self.assertLessEqual(clamped_stock[0]["lower"], clamped_stock[0]["close"])
+        self.assertGreaterEqual(clamped_stock[0]["upper"], clamped_stock[0]["close"])
+        day2_ret = (clamped_stock[1]["close"] - clamped_stock[0]["close"]) / clamped_stock[0]["close"]
+        self.assertGreaterEqual(day2_ret, -0.1001)
+        self.assertLessEqual(day2_ret, 0.1001)
+
+        # 复现 399006.SZ 创业板指异常 +16.27% 原始预测 -> 宽基指数严格夹逼至 ±5%
+        idx_fc = [
+            {"date": "2026-12-28", "open": 2381.42, "high": 2657.43, "low": 2366.44, "close": 2572.02, "upper": 2668.20, "lower": 2499.80},
+            {"date": "2026-12-29", "open": 2573.07, "high": 2698.85, "low": 2443.76, "close": 2611.70, "upper": 2745.85, "lower": 2510.93},
+        ]
+        clamped_idx, idx_clamped = kronos_forecast._enforce_ashare_limits("399006.SZ", 2212.191, idx_fc, is_index=True)
+        self.assertTrue(idx_clamped)
+        idx_day1_ret = (clamped_idx[0]["close"] - 2212.191) / 2212.191
+        self.assertLessEqual(idx_day1_ret, 0.0501)
+        self.assertGreaterEqual(idx_day1_ret, -0.0501)
+        self.assertLessEqual(clamped_idx[0]["open"], 2212.191 * 1.015 + 0.01)
+
+        # 正常温和预测路径不应被改动
+        mild_fc = [
+            {"date": "2026-12-28", "open": 100.2, "high": 101.8, "low": 99.4, "close": 101.0, "upper": 102.2, "lower": 99.0},
+            {"date": "2026-12-29", "open": 101.1, "high": 102.5, "low": 100.3, "close": 101.6, "upper": 103.0, "lower": 99.8},
+        ]
+        untouched, mild_clamped = kronos_forecast._enforce_ashare_limits("600519.SH", 100.0, mild_fc)
+        self.assertFalse(mild_clamped)
+        self.assertEqual(untouched[0]["close"], 101.0)
+        self.assertEqual(untouched[1]["close"], 101.6)
+
+
 if __name__ == "__main__":
     unittest.main()

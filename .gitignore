@@ -25,3 +25,7 @@ dashboard/.vt-env/
 dashboard/.kronos-env/
 dashboard/.kronos-repo/
 dashboard/frontend/node_modules/
+
+# Open-Core 私留策略内核与演示输出
+dashboard/.private-core/
+output/

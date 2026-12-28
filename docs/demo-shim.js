@@ -290,24 +290,730 @@
     return { engine: "demo-sqlite", columns: ["as_of", "rank", "thscode", "name", "strategy", "score", "price", "entry", "stop", "target"], rows, row_count: rows.length, elapsed_ms: 0.9 };
   }
 
+  const LIVE_BRIDGE_STORAGE_KEY = "ashare_demo_live_bridge_v1";
+  const LIVE_EXACT_GET = new Set([
+    "/api/stock",
+    "/api/quotes",
+    "/api/market-overview",
+    "/api/hot",
+    "/api/limitup",
+    "/api/ladder",
+    "/api/dragontiger",
+    "/api/daily-picks",
+    "/api/strong-picks",
+    "/api/kronos/status",
+    "/api/kronos/forecast",
+    "/api/kronos/market",
+  ]);
+  const LIVE_EXACT_POST = new Set([
+    "/api/kronos/batch",
+    "/api/llm/chat",
+    "/api/llm/chat/stream",
+  ]);
+  const LIVE_COMPUTE_PATHS = new Set([
+    "/api/kronos/forecast",
+    "/api/kronos/market",
+    "/api/kronos/batch",
+    "/api/llm/chat",
+    "/api/llm/chat/stream",
+  ]);
+
+  let liveBridge = null;
+  let bridgeUi = null;
+  let bridgeToastTimer = null;
+
+  function normalizeApiBase(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return null;
+    let u;
+    try {
+      u = new URL(text);
+    } catch {
+      return null;
+    }
+    if (u.username || u.password) return null;
+    const host = u.hostname.toLowerCase();
+    const isHttps = u.protocol === "https:";
+    const isLocalHttp = u.protocol === "http:" && (host === "127.0.0.1" || host === "localhost");
+    if (!isHttps && !isLocalHttp) return null;
+    return (u.origin + u.pathname).replace(/\/+$/, "");
+  }
+
+  function loadLiveBridgeFromStorage() {
+    try {
+      const raw = localStorage.getItem(LIVE_BRIDGE_STORAGE_KEY);
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      if (!obj || typeof obj !== "object") return null;
+      const apiBase = normalizeApiBase(obj.apiBase);
+      const code = String(obj.code || "").trim().toUpperCase();
+      if (!apiBase || !code) return null;
+      return {
+        apiBase,
+        code,
+        label: obj.label ? String(obj.label) : "",
+        remainingCalls: Number.isFinite(Number(obj.remainingCalls)) ? Number(obj.remainingCalls) : null,
+        maxCalls: Number.isFinite(Number(obj.maxCalls)) ? Number(obj.maxCalls) : null,
+        expiresAt: obj.expiresAt ? String(obj.expiresAt) : "",
+        allowKronos: obj.allowKronos !== false,
+        allowLlm: obj.allowLlm !== false,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function saveLiveBridgeToStorage(cfg) {
+    try {
+      if (!cfg) {
+        localStorage.removeItem(LIVE_BRIDGE_STORAGE_KEY);
+        return;
+      }
+      localStorage.setItem(
+        LIVE_BRIDGE_STORAGE_KEY,
+        JSON.stringify({
+          apiBase: cfg.apiBase,
+          code: cfg.code,
+          label: cfg.label || "",
+          remainingCalls: Number.isFinite(cfg.remainingCalls) ? cfg.remainingCalls : undefined,
+          maxCalls: Number.isFinite(cfg.maxCalls) ? cfg.maxCalls : undefined,
+          expiresAt: cfg.expiresAt || "",
+          allowKronos: cfg.allowKronos !== false,
+          allowLlm: cfg.allowLlm !== false,
+        })
+      );
+    } catch {}
+  }
+
+  function isLiveBridgePath(method, path) {
+    if (method === "GET") {
+      return LIVE_EXACT_GET.has(path) || path.startsWith("/api/intel/");
+    }
+    if (method === "POST") {
+      return LIVE_EXACT_POST.has(path);
+    }
+    return false;
+  }
+
+  function makeEl(tag, attrs, text) {
+    const node = document.createElement(tag);
+    if (attrs && typeof attrs === "object") {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined) continue;
+        if (k === "style") node.style.cssText = String(v);
+        else node.setAttribute(k, String(v));
+      }
+    }
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function formatVerifyError(status, serverMsg) {
+    const detail = serverMsg ? `（${String(serverMsg).slice(0, 80)}）` : "";
+    if (status === 401) return `授权码无效或已过期${detail}`;
+    if (status === 429) return `次数已用完或当前忙，请稍后再试${detail}`;
+    if (status === 403) return `远端拒绝访问（请确认后端允许当前站点 Origin）${detail}`;
+    if (status === 0) return `网络不可达，请检查隧道 HTTPS 地址或稍后重试`;
+    return `验证失败（HTTP ${status}）${detail}`;
+  }
+
+  function showBridgeToast(message, tone, actionLabel, onAction) {
+    const render = () => {
+      let toast = document.getElementById("demoLiveBridgeToast");
+      if (!toast) {
+        toast = makeEl("div", {
+          id: "demoLiveBridgeToast",
+          role: "status",
+          "aria-live": "polite",
+          style: [
+            "position:fixed", "top:52px", "right:16px", "z-index:10050",
+            "max-width:380px", "display:flex", "align-items:center", "gap:10px",
+            "padding:10px 14px", "border-radius:10px", "font-size:12px", "line-height:1.5",
+            "background:rgba(15,23,42,0.96)", "color:#f8fafc",
+            "box-shadow:0 12px 32px rgba(0,0,0,0.4)", "backdrop-filter:blur(8px)",
+          ].join(";"),
+        });
+        document.body.appendChild(toast);
+      }
+      const borderColor = tone === "ok"
+        ? "rgba(34,197,94,0.6)"
+        : tone === "warn"
+          ? "rgba(245,158,11,0.65)"
+          : "rgba(248,113,113,0.65)";
+      toast.style.border = `1px solid ${borderColor}`;
+      toast.replaceChildren();
+      toast.appendChild(makeEl("span", { style: "flex:1;" }, message));
+      if (actionLabel && typeof onAction === "function") {
+        const actBtn = makeEl("button", {
+          type: "button",
+          style: "background:rgba(242,201,107,0.16);color:#f2c96b;border:1px solid rgba(242,201,107,0.45);border-radius:6px;padding:3px 8px;cursor:pointer;font-size:11px;white-space:nowrap;",
+        }, actionLabel);
+        actBtn.addEventListener("click", () => {
+          onAction();
+          toast.remove();
+        });
+        toast.appendChild(actBtn);
+      }
+      const closeBtn = makeEl("button", {
+        type: "button",
+        "aria-label": "关闭提示",
+        style: "background:transparent;color:#94a3b8;border:none;cursor:pointer;font-size:14px;line-height:1;padding:0 2px;",
+      }, "×");
+      closeBtn.addEventListener("click", () => toast.remove());
+      toast.appendChild(closeBtn);
+      if (bridgeToastTimer) clearTimeout(bridgeToastTimer);
+      bridgeToastTimer = setTimeout(() => {
+        if (toast.isConnected) toast.remove();
+      }, 6500);
+    };
+    if (document.body) render();
+    else document.addEventListener("DOMContentLoaded", render, { once: true });
+  }
+
+  function updateBridgeBannerState() {
+    const btn = document.getElementById("demoLiveBridgeBtn");
+    const aiBtn = document.getElementById("demoLiveAiQuickBtn");
+    const bannerText = document.getElementById("demoModeBannerText");
+    if (btn) {
+      if (liveBridge) {
+        const rem = Number.isFinite(liveBridge.remainingCalls) ? ` · 剩 ${liveBridge.remainingCalls} 次` : "";
+        btn.textContent = `🟢 真机算力已连${rem}`;
+        btn.style.background = "rgba(16,185,129,0.18)";
+        btn.style.borderColor = "rgba(52,211,153,0.65)";
+        btn.style.color = "#a7f3d0";
+        btn.title = "点击查看真机算力连接状态、断开或更换授权码";
+      } else {
+        btn.textContent = "🔑 输入授权码连真机模型";
+        btn.style.background = "rgba(242,201,107,0.16)";
+        btn.style.borderColor = "rgba(242,201,107,0.58)";
+        btn.style.color = "#f2c96b";
+        btn.title = "使用作者签发的体验授权码直连本机 Kronos 预测与 AI 统计助手";
+      }
+    }
+    if (aiBtn) {
+      const canLlm = Boolean(liveBridge && liveBridge.allowLlm !== false);
+      aiBtn.style.display = canLlm ? "inline-flex" : "none";
+    }
+    if (bannerText) {
+      if (liveBridge) {
+        bannerText.textContent = "在线体验 Demo · 行情/Kronos/AI 已直连作者真机算力（模拟仓/复盘仍在本地内存）";
+      } else {
+        bannerText.textContent = "在线体验 Demo · 使用脱敏公开市场快照（持仓/模拟仓均为虚构演示数据，不连实盘）";
+      }
+    }
+    syncBridgeModalStatus();
+  }
+
+  function disconnectLiveBridge(opts) {
+    const o = opts || {};
+    liveBridge = null;
+    if (o.clearStorage !== false) saveLiveBridgeToStorage(null);
+    updateBridgeBannerState();
+    if (o.statusMessage && bridgeUi) {
+      setBridgeStatus(o.statusMessage, o.tone || "neutral");
+    }
+    if (o.toastMessage) {
+      showBridgeToast(o.toastMessage, o.tone || "warn");
+    }
+  }
+
+  function setBridgeStatus(message, tone, lines) {
+    if (!bridgeUi || !bridgeUi.statusBox) return;
+    const box = bridgeUi.statusBox;
+    box.replaceChildren();
+    if (!message && (!lines || !lines.length)) {
+      box.style.display = "none";
+      return;
+    }
+    box.style.display = "block";
+    if (tone === "ok") {
+      box.style.background = "rgba(16,185,129,0.12)";
+      box.style.border = "1px solid rgba(52,211,153,0.45)";
+      box.style.color = "#d1fae5";
+    } else if (tone === "error") {
+      box.style.background = "rgba(239,68,68,0.12)";
+      box.style.border = "1px solid rgba(248,113,113,0.45)";
+      box.style.color = "#fecaca";
+    } else {
+      box.style.background = "rgba(148,163,184,0.12)";
+      box.style.border = "1px solid rgba(148,163,184,0.35)";
+      box.style.color = "#e2e8f0";
+    }
+    if (message) {
+      box.appendChild(makeEl("div", { style: "font-weight:600;" }, message));
+    }
+    if (Array.isArray(lines)) {
+      for (const line of lines) {
+        box.appendChild(makeEl("div", { style: "margin-top:4px;font-size:12px;opacity:0.92;" }, line));
+      }
+    }
+  }
+
+  function syncBridgeModalStatus() {
+    if (!bridgeUi) return;
+    const canDisconnect = Boolean(liveBridge);
+    bridgeUi.disconnectBtn.style.display = canDisconnect ? "inline-flex" : "none";
+    const canLlm = Boolean(liveBridge && liveBridge.allowLlm !== false);
+    bridgeUi.aiSection.style.display = canLlm ? "block" : "none";
+    if (liveBridge) {
+      const perms = [];
+      if (liveBridge.allowKronos !== false) perms.push("Kronos 预测");
+      if (liveBridge.allowLlm !== false) perms.push("AI 统计助手");
+      const lines = [`连接地址：${liveBridge.apiBase}`];
+      if (liveBridge.label) lines.push(`授权标签：${liveBridge.label}`);
+      if (Number.isFinite(liveBridge.remainingCalls)) {
+        const cap = Number.isFinite(liveBridge.maxCalls) ? ` / ${liveBridge.maxCalls}` : "";
+        lines.push(`剩余次数：${liveBridge.remainingCalls}${cap} 次`);
+      }
+      if (liveBridge.expiresAt) lines.push(`有效期至：${liveBridge.expiresAt}`);
+      lines.push(`已授权能力：${perms.length ? perms.join("、") : "公开行情"}`);
+      setBridgeStatus("已连接真机算力", "ok", lines);
+    }
+  }
+
+  async function verifyLiveBridge(apiBaseRaw, codeRaw, opts) {
+    const o = opts || {};
+    const apiBase = normalizeApiBase(apiBaseRaw);
+    const code = String(codeRaw || "").trim().toUpperCase();
+    if (!apiBase) {
+      const msg = "连接地址无效：仅允许 https:// 或 http://127.0.0.1 / http://localhost";
+      if (!o.silent) setBridgeStatus(msg, "error");
+      return { ok: false, status: 0, error: msg };
+    }
+    if (!code) {
+      const msg = "请输入授权码";
+      if (!o.silent) setBridgeStatus(msg, "error");
+      return { ok: false, status: 0, error: msg };
+    }
+    if (bridgeUi && !o.silent) {
+      bridgeUi.connectBtn.disabled = true;
+      bridgeUi.connectBtn.textContent = "正在验证...";
+      setBridgeStatus("正在校验授权码与隧道连通性...", "neutral");
+    }
+    try {
+      const resp = await origFetch(`${apiBase}/api/public/verify`, {
+        method: "POST",
+        credentials: "omit",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Demo-Code": code,
+        },
+        body: JSON.stringify({ code }),
+      });
+      let payload = null;
+      try { payload = await resp.json(); } catch {}
+      if (!resp.ok || (payload && payload.ok === false)) {
+        const msg = formatVerifyError(resp.status, payload && payload.error);
+        if (resp.status === 401 || (resp.status === 429 && /次数|已用完|quota/i.test(String((payload && payload.error) || "")))) {
+          disconnectLiveBridge({ clearStorage: true });
+        }
+        if (!o.silent) setBridgeStatus(msg, "error");
+        else showBridgeToast(`真机算力自动连接未生效：${msg}，已使用离线 Demo 快照`, "warn");
+        return { ok: false, status: resp.status, error: msg };
+      }
+      const d = (payload && payload.data) || {};
+      liveBridge = {
+        apiBase,
+        code,
+        label: d.label ? String(d.label) : "",
+        remainingCalls: Number.isFinite(Number(d.remaining_calls)) ? Number(d.remaining_calls) : null,
+        maxCalls: Number.isFinite(Number(d.max_calls)) ? Number(d.max_calls) : null,
+        expiresAt: d.expires_at ? String(d.expires_at) : "",
+        allowKronos: d.allow_kronos !== false,
+        allowLlm: d.allow_llm !== false,
+      };
+      saveLiveBridgeToStorage(liveBridge);
+      updateBridgeBannerState();
+      if (!o.silentSuccess) {
+        const remText = Number.isFinite(liveBridge.remainingCalls) ? `（剩余 ${liveBridge.remainingCalls} 次）` : "";
+        showBridgeToast(`已连接真机算力${remText}`, "ok");
+      }
+      return { ok: true, data: liveBridge };
+    } catch {
+      const msg = formatVerifyError(0, "");
+      if (!o.silent) setBridgeStatus(msg, "error");
+      else showBridgeToast(`真机算力自动连接失败：${msg}，当前使用离线 Demo 快照`, "warn");
+      return { ok: false, status: 0, error: msg };
+    } finally {
+      if (bridgeUi && !o.silent) {
+        bridgeUi.connectBtn.disabled = false;
+        bridgeUi.connectBtn.textContent = "验证并连接";
+      }
+    }
+  }
+
+  function decrementRemainingCall() {
+    if (!liveBridge || !Number.isFinite(liveBridge.remainingCalls)) return;
+    liveBridge.remainingCalls = Math.max(0, liveBridge.remainingCalls - 1);
+    saveLiveBridgeToStorage(liveBridge);
+    updateBridgeBannerState();
+  }
+
+  function handleLiveBridgeFailure(respStatus, serverMsg) {
+    const msgText = String(serverMsg || "");
+    if (respStatus === 401) {
+      disconnectLiveBridge({
+        clearStorage: true,
+        toastMessage: "授权码无效或已过期，已自动切回离线 Demo 快照",
+        tone: "error",
+      });
+      return;
+    }
+    if (respStatus === 429) {
+      const quotaDone = /次数|已用完|quota/i.test(msgText);
+      if (quotaDone && liveBridge) {
+        liveBridge.remainingCalls = 0;
+        saveLiveBridgeToStorage(liveBridge);
+        updateBridgeBannerState();
+      }
+      showBridgeToast(
+        quotaDone ? "授权码调用次数已用完，本次已回退离线 Demo 快照" : "真机算力当前忙或已触发限流，本次已回退离线 Demo 快照",
+        "warn",
+        "切回离线 Demo",
+        () => disconnectLiveBridge({ clearStorage: true, toastMessage: "已切回离线 Demo 模式", tone: "neutral" })
+      );
+    }
+  }
+
+  function ensureBridgeModal() {
+    if (bridgeUi && bridgeUi.overlay.isConnected) return bridgeUi;
+
+    const overlay = makeEl("div", {
+      id: "demoLiveBridgeModal",
+      role: "dialog",
+      "aria-modal": "true",
+      "aria-labelledby": "demoLiveBridgeTitle",
+      style: [
+        "position:fixed", "inset:0", "z-index:10040",
+        "display:none", "align-items:center", "justify-content:center",
+        "background:rgba(2,6,23,0.72)", "backdrop-filter:blur(6px)", "padding:16px",
+      ].join(";"),
+    });
+
+    const card = makeEl("div", {
+      style: [
+        "width:min(480px, calc(100vw - 24px))", "max-height:calc(100vh - 32px)", "overflow-y:auto",
+        "background:#0f172a", "color:#f1f5f9",
+        "border:1px solid rgba(242,201,107,0.42)", "border-radius:14px",
+        "padding:18px 20px", "box-shadow:0 24px 60px rgba(0,0,0,0.55)",
+        "font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif",
+      ].join(";"),
+    });
+
+    const header = makeEl("div", {
+      style: "display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px;",
+    });
+    const title = makeEl("h3", {
+      id: "demoLiveBridgeTitle",
+      style: "margin:0;font-size:15px;font-weight:700;color:#f8fafc;",
+    }, "直连作者本机真机算力");
+    const headerClose = makeEl("button", {
+      type: "button",
+      "aria-label": "关闭弹窗",
+      style: "background:transparent;color:#94a3b8;border:none;font-size:20px;line-height:1;cursor:pointer;padding:0 4px;",
+    }, "×");
+    header.appendChild(title);
+    header.appendChild(headerClose);
+    card.appendChild(header);
+
+    card.appendChild(makeEl("p", {
+      style: "margin:0 0 14px;font-size:12px;line-height:1.6;color:#cbd5e1;",
+    }, "离线 Demo 默认使用脱敏公开快照；如需体验本机 Kronos 预测与 AI 统计助手，请联系作者获取体验授权码。"));
+
+    const inputStyle = "width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.38);background:#1e293b;color:#f8fafc;font-size:13px;outline:none;";
+    const labelStyle = "display:block;font-size:12px;color:#cbd5e1;margin-bottom:5px;font-weight:600;";
+
+    const apiWrap = makeEl("div", { style: "margin-bottom:12px;" });
+    apiWrap.appendChild(makeEl("label", { for: "demoBridgeApiInput", style: labelStyle }, "后端隧道 HTTPS 地址"));
+    const apiInput = makeEl("input", {
+      id: "demoBridgeApiInput",
+      type: "url",
+      placeholder: "https://xxx.trycloudflare.com",
+      autocomplete: "off",
+      style: inputStyle,
+    });
+    apiWrap.appendChild(apiInput);
+    card.appendChild(apiWrap);
+
+    const codeWrap = makeEl("div", { style: "margin-bottom:12px;" });
+    codeWrap.appendChild(makeEl("label", { for: "demoBridgeCodeInput", style: labelStyle }, "体验授权码"));
+    const codeRow = makeEl("div", { style: "display:flex;gap:8px;align-items:center;" });
+    const codeInput = makeEl("input", {
+      id: "demoBridgeCodeInput",
+      type: "password",
+      placeholder: "输入作者提供的授权码",
+      autocomplete: "off",
+      style: inputStyle + "flex:1;",
+    });
+    const toggleCodeBtn = makeEl("button", {
+      type: "button",
+      style: "padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.38);background:#1e293b;color:#cbd5e1;font-size:12px;cursor:pointer;white-space:nowrap;",
+    }, "显示");
+    toggleCodeBtn.addEventListener("click", () => {
+      const hidden = codeInput.type === "password";
+      codeInput.type = hidden ? "text" : "password";
+      toggleCodeBtn.textContent = hidden ? "隐藏" : "显示";
+    });
+    codeRow.appendChild(codeInput);
+    codeRow.appendChild(toggleCodeBtn);
+    codeWrap.appendChild(codeRow);
+    card.appendChild(codeWrap);
+
+    const btnRow = makeEl("div", { style: "display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;" });
+    const connectBtn = makeEl("button", {
+      type: "button",
+      id: "demoBridgeConnectBtn",
+      style: "padding:8px 14px;border-radius:8px;border:1px solid rgba(242,201,107,0.7);background:#f2c96b;color:#0f172a;font-size:12px;font-weight:700;cursor:pointer;",
+    }, "验证并连接");
+    const disconnectBtn = makeEl("button", {
+      type: "button",
+      id: "demoBridgeDisconnectBtn",
+      style: "padding:8px 12px;border-radius:8px;border:1px solid rgba(248,113,113,0.45);background:rgba(239,68,68,0.12);color:#fecaca;font-size:12px;cursor:pointer;display:none;",
+    }, "切回离线 Demo");
+    const closeBtn = makeEl("button", {
+      type: "button",
+      id: "demoBridgeCloseBtn",
+      style: "padding:8px 12px;border-radius:8px;border:1px solid rgba(148,163,184,0.38);background:transparent;color:#cbd5e1;font-size:12px;cursor:pointer;margin-left:auto;",
+    }, "关闭");
+    btnRow.appendChild(connectBtn);
+    btnRow.appendChild(disconnectBtn);
+    btnRow.appendChild(closeBtn);
+    card.appendChild(btnRow);
+
+    const statusBox = makeEl("div", {
+      id: "demoBridgeStatusBox",
+      style: "display:none;padding:10px 12px;border-radius:8px;font-size:12px;line-height:1.55;margin-bottom:12px;word-break:break-word;",
+    });
+    card.appendChild(statusBox);
+
+    // 轻量「真机 AI 问答」区（仅在已连接且 allow_llm=true 时显示）
+    const aiSection = makeEl("div", {
+      id: "demoBridgeAiSection",
+      style: "display:none;margin-top:12px;padding-top:12px;border-top:1px solid rgba(148,163,184,0.22);",
+    });
+    aiSection.appendChild(makeEl("div", {
+      style: "font-size:12px;font-weight:700;color:#f2c96b;margin-bottom:6px;",
+    }, "🤖 真机 AI 问答（只读公开市场统计）"));
+    const aiInput = makeEl("textarea", {
+      id: "demoBridgeAiInput",
+      rows: "2",
+      placeholder: "例如：概括今天大盘强弱和热门方向",
+      style: inputStyle + "resize:vertical;min-height:54px;margin-bottom:8px;",
+    });
+    const aiActionRow = makeEl("div", { style: "display:flex;align-items:center;gap:8px;margin-bottom:8px;" });
+    const aiSendBtn = makeEl("button", {
+      type: "button",
+      id: "demoBridgeAiSendBtn",
+      style: "padding:6px 12px;border-radius:8px;border:1px solid rgba(52,211,153,0.55);background:rgba(16,185,129,0.18);color:#a7f3d0;font-size:12px;font-weight:600;cursor:pointer;",
+    }, "发送提问");
+    const aiMeta = makeEl("span", { style: "font-size:11px;color:#94a3b8;" }, "每次提问消耗 1 次授权额度");
+    aiActionRow.appendChild(aiSendBtn);
+    aiActionRow.appendChild(aiMeta);
+    const aiOutput = makeEl("div", {
+      id: "demoBridgeAiOutput",
+      style: "display:none;max-height:220px;overflow-y:auto;padding:10px 12px;border-radius:8px;background:#1e293b;border:1px solid rgba(148,163,184,0.28);color:#e2e8f0;font-size:12px;line-height:1.6;white-space:pre-wrap;word-break:break-word;",
+    });
+    aiSection.appendChild(aiInput);
+    aiSection.appendChild(aiActionRow);
+    aiSection.appendChild(aiOutput);
+    card.appendChild(aiSection);
+
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+
+    const closeModal = () => {
+      overlay.style.display = "none";
+    };
+    headerClose.addEventListener("click", closeModal);
+    closeBtn.addEventListener("click", closeModal);
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay) closeModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && overlay.style.display === "flex") closeModal();
+    });
+
+    connectBtn.addEventListener("click", () => {
+      verifyLiveBridge(apiInput.value, codeInput.value);
+    });
+    codeInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        verifyLiveBridge(apiInput.value, codeInput.value);
+      }
+    });
+    disconnectBtn.addEventListener("click", () => {
+      disconnectLiveBridge({
+        clearStorage: true,
+        statusMessage: "已切回离线 Demo 模式",
+        tone: "neutral",
+        toastMessage: "已切回离线 Demo 快照",
+      });
+      codeInput.value = "";
+      aiOutput.style.display = "none";
+      aiOutput.textContent = "";
+    });
+    aiSendBtn.addEventListener("click", async () => {
+      if (!liveBridge || liveBridge.allowLlm === false) {
+        aiOutput.style.display = "block";
+        aiOutput.textContent = "当前未连接或授权码未开放 AI 助手权限。";
+        return;
+      }
+      const question = String(aiInput.value || "").trim();
+      if (!question) {
+        aiOutput.style.display = "block";
+        aiOutput.textContent = "请先输入问题。";
+        return;
+      }
+      aiSendBtn.disabled = true;
+      aiSendBtn.textContent = "思考中...";
+      aiOutput.style.display = "block";
+      aiOutput.textContent = "正在请求作者本机 AI 统计助手...";
+      try {
+        const resp = await origFetch(`${liveBridge.apiBase}/api/llm/chat`, {
+          method: "POST",
+          credentials: "omit",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Demo-Code": liveBridge.code,
+          },
+          body: JSON.stringify({ messages: [{ role: "user", content: question }] }),
+        });
+        let payload = null;
+        try { payload = await resp.json(); } catch {}
+        if (!resp.ok || (payload && payload.ok === false)) {
+          const errText = formatVerifyError(resp.status, payload && payload.error);
+          handleLiveBridgeFailure(resp.status, payload && payload.error);
+          aiOutput.textContent = errText;
+          return;
+        }
+        decrementRemainingCall();
+        const dataObj = (payload && payload.data) || {};
+        const reply = String(dataObj.reply || dataObj.answer || dataObj.content || "未返回内容。");
+        aiOutput.textContent = reply;
+        aiMeta.textContent = dataObj.model ? `模型：${String(dataObj.model)}` : "已完成回答";
+      } catch {
+        aiOutput.textContent = "网络不可达，请确认隧道地址是否在线。";
+      } finally {
+        aiSendBtn.disabled = false;
+        aiSendBtn.textContent = "发送提问";
+      }
+    });
+
+    bridgeUi = {
+      overlay,
+      apiInput,
+      codeInput,
+      connectBtn,
+      disconnectBtn,
+      statusBox,
+      aiSection,
+      aiInput,
+      aiOutput,
+    };
+    return bridgeUi;
+  }
+
+  function openBridgeModal(focusAi) {
+    const ui = ensureBridgeModal();
+    if (liveBridge) {
+      ui.apiInput.value = liveBridge.apiBase;
+      ui.codeInput.value = liveBridge.code;
+    }
+    syncBridgeModalStatus();
+    ui.overlay.style.display = "flex";
+    if (focusAi && liveBridge && liveBridge.allowLlm !== false) {
+      ui.aiInput.focus();
+    } else if (!liveBridge && !ui.apiInput.value) {
+      ui.apiInput.focus();
+    }
+  }
+
+  function bootstrapLiveBridge() {
+    liveBridge = loadLiveBridgeFromStorage();
+    let urlApi = null;
+    let urlCode = null;
+    try {
+      const curUrl = new URL(location.href);
+      urlApi = curUrl.searchParams.get("api");
+      urlCode = curUrl.searchParams.get("code");
+      if (urlCode !== null) {
+        curUrl.searchParams.delete("code");
+        window.history.replaceState(null, "", curUrl.pathname + curUrl.search + curUrl.hash);
+      }
+    } catch {}
+
+    if (urlApi || urlCode) {
+      const normalized = normalizeApiBase(urlApi);
+      if (!normalized) {
+        showBridgeToast("已忽略不安全的连接地址（仅允许 HTTPS 或本机 localhost）", "warn");
+      } else if (urlCode && urlCode.trim()) {
+        verifyLiveBridge(normalized, urlCode.trim(), { silent: true });
+      }
+    } else if (liveBridge) {
+      verifyLiveBridge(liveBridge.apiBase, liveBridge.code, { silent: true, silentSuccess: true });
+    }
+  }
+
   function injectBanner() {
     if (document.getElementById("demoModeBanner")) return;
-    const bar = document.createElement("div");
-    bar.id = "demoModeBanner";
-    bar.style.cssText = [
-      "position:sticky", "top:0", "z-index:9999",
-      "display:flex", "flex-wrap:wrap", "align-items:center", "justify-content:center", "gap:10px",
-      "padding:7px 14px", "font-size:12px",
-      "background:rgba(15,23,42,0.92)", "color:#f8fafc",
-      "border-bottom:1px solid rgba(242,201,107,0.4)", "backdrop-filter:blur(8px)"
-    ].join(";");
-    bar.innerHTML =
-      '<span><strong>在线体验 Demo</strong> · 使用脱敏公开市场快照（持仓/模拟仓均为虚构演示数据，不连实盘）</span>' +
-      '<a href="https://github.com/freetryMyleft/ashare-ai-quant" target="_blank" rel="noopener" style="color:#f2c96b;text-decoration:underline;font-weight:600;">GitHub 源码与本地部署 →</a>' +
-      '<button type="button" style="background:transparent;color:#94a3b8;border:1px solid rgba(148,163,184,0.35);border-radius:4px;padding:1px 7px;cursor:pointer;font-size:11px;">收起</button>';
-    bar.querySelector("button").addEventListener("click", () => bar.remove());
+    const bar = makeEl("div", {
+      id: "demoModeBanner",
+      style: [
+        "position:sticky", "top:0", "z-index:9999",
+        "display:flex", "flex-wrap:wrap", "align-items:center", "justify-content:center", "gap:10px",
+        "padding:7px 14px", "font-size:12px",
+        "background:rgba(15,23,42,0.92)", "color:#f8fafc",
+        "border-bottom:1px solid rgba(242,201,107,0.4)", "backdrop-filter:blur(8px)",
+      ].join(";"),
+    });
+    const textSpan = makeEl("span", { id: "demoModeBannerText" }, "在线体验 Demo · 使用脱敏公开市场快照（持仓/模拟仓均为虚构演示数据，不连实盘）");
+    const bridgeBtn = makeEl("button", {
+      type: "button",
+      id: "demoLiveBridgeBtn",
+      style: [
+        "display:inline-flex", "align-items:center", "gap:5px",
+        "padding:3px 10px", "border-radius:999px", "font-size:11px", "font-weight:600",
+        "background:rgba(242,201,107,0.16)", "color:#f2c96b",
+        "border:1px solid rgba(242,201,107,0.58)", "cursor:pointer", "transition:all 0.15s ease",
+      ].join(";"),
+    }, "🔑 输入授权码连真机模型");
+    bridgeBtn.addEventListener("click", () => openBridgeModal(false));
+
+    const aiQuickBtn = makeEl("button", {
+      type: "button",
+      id: "demoLiveAiQuickBtn",
+      style: [
+        "display:none", "align-items:center", "gap:4px",
+        "padding:3px 10px", "border-radius:999px", "font-size:11px", "font-weight:600",
+        "background:rgba(16,185,129,0.18)", "color:#a7f3d0",
+        "border:1px solid rgba(52,211,153,0.58)", "cursor:pointer",
+      ].join(";"),
+    }, "🤖 真机 AI 问答");
+    aiQuickBtn.addEventListener("click", () => openBridgeModal(true));
+
+    const link = makeEl("a", {
+      href: "https://github.com/freetryMyleft/ashare-ai-quant",
+      target: "_blank",
+      rel: "noopener",
+      style: "color:#f2c96b;text-decoration:underline;font-weight:600;",
+    }, "GitHub 源码与本地部署 →");
+    const collapseBtn = makeEl("button", {
+      type: "button",
+      style: "background:transparent;color:#94a3b8;border:1px solid rgba(148,163,184,0.35);border-radius:4px;padding:1px 7px;cursor:pointer;font-size:11px;",
+    }, "收起");
+    collapseBtn.addEventListener("click", () => bar.remove());
+
+    bar.appendChild(textSpan);
+    bar.appendChild(bridgeBtn);
+    bar.appendChild(aiQuickBtn);
+    bar.appendChild(link);
+    bar.appendChild(collapseBtn);
     document.body.prepend(bar);
+    updateBridgeBannerState();
   }
+
+  bootstrapLiveBridge();
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", injectBanner);
@@ -327,9 +1033,57 @@
       return origFetch(input, init);
     }
 
-    const data = await loadDemoData();
     const path = parsed.pathname;
-    const method = ((init && init.method) || "GET").toUpperCase();
+    const method = ((init && init.method) || (input instanceof Request ? input.method : "GET") || "GET").toUpperCase();
+
+    // 当已连接真机算力且属于白名单接口时，透明转发到远端隧道
+    if (liveBridge && liveBridge.apiBase && liveBridge.code && isLiveBridgePath(method, path)) {
+      const targetUrl = `${liveBridge.apiBase}${path}${parsed.search}`;
+      const fwdHeaders = new Headers(
+        (init && init.headers) || (input instanceof Request ? input.headers : undefined)
+      );
+      fwdHeaders.delete("X-Dashboard-View");
+      fwdHeaders.set("X-Demo-Code", liveBridge.code);
+      const isLlmChat = path === "/api/llm/chat" || path === "/api/llm/chat/stream";
+      const fwdInit = Object.assign({}, init || {}, {
+        method,
+        headers: fwdHeaders,
+        credentials: "omit",
+      });
+      try {
+        const resp = await origFetch(targetUrl, fwdInit);
+        if (resp.status === 401 || resp.status === 429) {
+          let errMsg = "";
+          try {
+            const errJsonBody = await resp.clone().json();
+            errMsg = (errJsonBody && errJsonBody.error) || "";
+          } catch {}
+          handleLiveBridgeFailure(resp.status, errMsg);
+          if (isLlmChat) {
+            return errJson(formatVerifyError(resp.status, errMsg), resp.status);
+          }
+          // 其余读取/预测接口优雅降级到本地脱敏快照
+        } else {
+          if (resp.ok && LIVE_COMPUTE_PATHS.has(path)) {
+            decrementRemainingCall();
+          }
+          return resp;
+        }
+      } catch (err) {
+        if (err && err.name === "AbortError") throw err;
+        showBridgeToast(
+          "真机算力网络不可达，本次已回退离线 Demo 快照",
+          "warn",
+          "切回离线 Demo",
+          () => disconnectLiveBridge({ clearStorage: true, toastMessage: "已切回离线 Demo 模式", tone: "neutral" })
+        );
+        if (isLlmChat) {
+          return errJson("真机算力网络不可达，请稍后重试或切回离线 Demo", 503);
+        }
+      }
+    }
+
+    const data = await loadDemoData();
     let bodyObj = {};
     if (init && typeof init.body === "string" && init.body.trim()) {
       try { bodyObj = JSON.parse(init.body); } catch {}
