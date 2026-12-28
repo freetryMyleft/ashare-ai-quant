@@ -159,11 +159,11 @@ python3 dashboard/public_gateway.py list
 python3 dashboard/public_gateway.py logs --limit 50        # 支持 --label 体验者 / --kind llm 过滤
 python3 dashboard/public_gateway.py revoke --code AQ-XXXX-XXXX
 
-# 2) 启动隔离沙盒端口（8788，彻底禁绝私人持仓/模拟仓/数仓/配置读写）
-./scripts/start_public_demo_server.sh
+# 2) 一键启动隔离沙盒端口（8788）+ Cloudflare 临时隧道并自动打印完整直达链接（需 brew install cloudflared）
+bash scripts/start_public_demo_server.sh --tunnel --code AQ-XXXX-XXXX
 
-# 3) 另开终端用 Cloudflare Tunnel 生成临时 HTTPS 地址（需 brew install cloudflared）
-cloudflared tunnel --url http://127.0.0.1:8788
+# 也可以分开启动（只启本地 8788，再另开终端跑 cloudflared tunnel --url http://127.0.0.1:8788）
+./scripts/start_public_demo_server.sh
 ```
 
 之后访客可在在线 Demo 顶栏点击 **「🔑 输入授权码连真机模型」** 填入地址与授权码，或直接打开 `https://freetrymyleft.github.io/ashare-ai-quant/?api=<隧道地址>&code=<授权码>`（前端读取后自动擦除 URL 中的授权码）。
