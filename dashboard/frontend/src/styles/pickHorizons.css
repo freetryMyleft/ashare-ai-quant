@@ -1,0 +1,173 @@
+/* AI 选股分周期后验胜率榜样式（适配三套主题变量） */
+
+.pick-horizons-card {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  margin-bottom: 14px;
+}
+
+.phz-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.phz-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.phz-title {
+  font-size: 13.5px;
+  color: var(--text);
+}
+
+.phz-meta {
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+.phz-controls {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.phz-tabs {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) - 1px);
+  overflow: hidden;
+  background: var(--bg-card);
+}
+
+.phz-tab-btn {
+  appearance: none;
+  border: none;
+  border-right: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-dim);
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.phz-tab-btn:last-child { border-right: none; }
+.phz-tab-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.phz-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.phz-kpi {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+}
+
+.phz-kpi-label {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.phz-kpi-val {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+  margin-top: 2px;
+}
+
+.phz-kpi-val.is-up, .phz-table td.is-up { color: var(--up); }
+.phz-kpi-val.is-down, .phz-table td.is-down { color: var(--down); }
+
+.phz-kpi-sub {
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-top: 2px;
+}
+
+.phz-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  margin-top: 8px;
+}
+
+.phz-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.phz-table th, .phz-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.phz-table th {
+  color: var(--text-dim);
+  font-weight: 600;
+  background: var(--bg-elev);
+}
+
+.phz-details {
+  margin-top: 10px;
+}
+
+.phz-summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--accent);
+  user-select: none;
+}
+
+.phz-link-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--accent);
+  cursor: pointer;
+  font-size: 12px;
+  text-align: left;
+}
+
+.phz-link-btn:hover { text-decoration: underline; }
+
+.phz-empty {
+  font-size: 12px;
+  color: var(--text-dim);
+  padding: 6px 0;
+}
+
+.phz-empty.is-err { color: var(--down); }
+
+.phz-warn {
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+
+@media (max-width: 780px) {
+  .phz-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

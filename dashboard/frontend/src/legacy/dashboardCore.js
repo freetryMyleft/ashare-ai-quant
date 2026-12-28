@@ -4306,6 +4306,12 @@ export function initDashboardCore() {
             else if (p.signal_status === "no_quote") sigBadge = `<span class="badge risk-unknown">暂无现价</span>`;
 
             const lockTag = p.locked_shares > 0 ? `<div class="brand-sub num">T+1 锁定 ${p.locked_shares} 股</div>` : "";
+            const stopLockBadge = p.stop_locked
+              ? `<span class="badge" style="border-color:var(--accent);color:var(--accent);" title="已锁定止损，仅允许上移，禁止下移或清除">🔒 已锁止损</span>`
+              : "";
+            const stopReviewBadge = p.stop_review_due
+              ? `<span class="badge warn" title="锁定已满 ${Number(p.stop_locked_days || 7)} 个自然日，建议复核并决定是否上移止损">满7日待复核</span>`
+              : "";
             const srcTag = p.source === "ai"
               ? `<span class="badge source-tag">AI ${p.strategy === "breakout" ? "突破" : p.strategy === "pullback" ? "回踩" : ""}</span>`
               : `<span class="badge">手动</span>`;
@@ -4339,13 +4345,14 @@ export function initDashboardCore() {
                 </td>
                 <td class="num">
                   <div>止损 ${p.stop_price !== null ? fmtPrice(p.stop_price, p.thscode) : "--"} / 止盈 ${p.target_price !== null ? fmtPrice(p.target_price, p.thscode) : "--"}</div>
-                  <div style="margin-top:3px;">${sigBadge}</div>
+                  <div style="margin-top:3px;display:flex;gap:4px;flex-wrap:wrap;align-items:center;">${sigBadge}${stopLockBadge}${stopReviewBadge}</div>
                 </td>
                 <td class="num" style="white-space:nowrap;font-size:12px;color:${advice.color};font-weight:${advice.highlight ? "700" : "500"};">${esc(advice.text)}</td>
                 <td>${renderKronosCellHtml(p.thscode, p.name, "sim")}</td>
                 <td>
                   <div style="display:flex;gap:6px;flex-wrap:wrap;">
                     ${halfBtnHtml}
+                    ${!p.stop_locked && p.stop_price !== null ? `<button class="btn sm sim-row-lock" data-code="${esc(p.thscode)}" type="button" title="锁定止损后仅允许上移，不可下移或清空">锁止损</button>` : ""}
                     <button class="btn sm sim-row-sell" data-code="${esc(p.thscode)}" type="button" ${p.available_shares <= 0 ? "disabled title='今日买入受 T+1 限制不可卖'" : ""}>卖出</button>
                     <button class="btn sm sim-row-plan" data-code="${esc(p.thscode)}" type="button">改计划</button>
                   </div>
@@ -4387,11 +4394,34 @@ export function initDashboardCore() {
             });
           });
         });
+        posBody.querySelectorAll(".sim-row-lock").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const p = positions.find((x) => x.thscode === btn.dataset.code);
+            if (!p || p.stop_price === null) return;
+            if (!window.confirm(`锁定 ${p.name} (${p.thscode}) 的止损位 ${p.stop_price}？\n锁定后持仓期间仅允许上移止损，不可下移、清空或解锁。`)) return;
+            try {
+              const res = await apiPostJson("/api/sim/plan", {
+                thscode: p.thscode,
+                stop_price: p.stop_price,
+                target_price: p.target_price,
+                lock_stop: true,
+                note: p.note || "锁定止损纪律",
+              });
+              renderSimPortfolio(res.portfolio);
+              showSimMsg("simTradeMsg", `已锁定 ${p.name} 止损位 ${p.stop_price}（仅允许上移）`);
+            } catch (err) {
+              showSimMsg("simTradeMsg", err.message || "锁定止损失败", true);
+            }
+          });
+        });
         posBody.querySelectorAll(".sim-row-plan").forEach((btn) => {
           btn.addEventListener("click", async () => {
             const p = positions.find((x) => x.thscode === btn.dataset.code);
             if (!p) return;
-            const newStop = window.prompt(`设置 ${p.name} (${p.thscode}) 止损位（留空清除）：`, p.stop_price ?? "");
+            const stopHint = p.stop_locked
+              ? `设置 ${p.name} (${p.thscode}) 止损位（🔒 已锁定，仅允许上移，不可下移或清空）：`
+              : `设置 ${p.name} (${p.thscode}) 止损位（留空清除）：`;
+            const newStop = window.prompt(stopHint, p.stop_price ?? "");
             if (newStop === null) return;
             const newTarget = window.prompt(`设置 ${p.name} (${p.thscode}) 止盈位（留空清除）：`, p.target_price ?? "");
             if (newTarget === null) return;
@@ -11209,6 +11239,9 @@ export function initDashboardCore() {
         },
         getCurrentCode() {
           return state.currentCode || "";
+        },
+        openStock(code, name) {
+          if (code) openStock(code, name || code);
         },
         getPositions() {
           return Array.isArray(state.positions) ? state.positions.map((p) => ({ ...p })) : [];

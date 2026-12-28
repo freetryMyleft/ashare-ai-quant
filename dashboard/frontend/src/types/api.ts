@@ -118,6 +118,7 @@ export interface DashboardBridge {
   mergeWatchlist(codes: string[]): number;
   applySettings(settings: ParsedShotSettings): string[];
   openAlertSettings(): void;
+  openStock?(code: string, name?: string): void;
 }
 
 export type KronosEvalScope = "all" | "market" | "holdings";

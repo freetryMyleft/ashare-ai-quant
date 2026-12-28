@@ -53,9 +53,11 @@ except ImportError:
 try:
     import ai_book_advisor
     import alerts
+    import entry_gates
     import fast_quotes
+    import pick_tracking
 except ImportError:
-    from dashboard import ai_book_advisor, alerts, fast_quotes
+    from dashboard import ai_book_advisor, alerts, entry_gates, fast_quotes, pick_tracking
 
 try:
     from sim_portfolio import (
@@ -784,7 +786,49 @@ def handle_pick_score(params: dict[str, list[str]], refresh: bool) -> Any:
     live_price = _extract_quote_price(snap)
     if live_price is not None:
         result["live_price"] = live_price
+
+    # 附加四层入场门控（异常时优雅降级，不影响主评分流程）
+    try:
+        mkt_ov = handle_market_overview({}, False)
+    except Exception:
+        mkt_ov = None
+    is_pub = public_gateway.is_public_demo_mode()
+    sim_sum = None
+    if not is_pub:
+        try:
+            sim_acc = load_sim_account(SIM_ACCOUNT_PATH)
+            sim_codes = list((sim_acc.get("positions") or {}).keys())
+            sim_quotes = _fetch_sim_quotes(sim_codes, False) if sim_codes else {}
+            sim_sum = build_sim_portfolio_view(sim_acc, sim_quotes, _sim_today_str()).get("summary")
+        except Exception:
+            sim_sum = None
+    result["entry_gates"] = entry_gates.evaluate_entry_gates(
+        mkt_ov,
+        result,
+        sim_summary=sim_sum,
+        is_public_demo=is_pub,
+    )
     return result
+
+
+def handle_picks_horizons(_params: dict[str, list[str]], refresh: bool) -> Any:
+    """AI 选股分周期后验胜率榜（1 / 3 / 5 / 10 个交易日扣费统计）。"""
+    cache_key = "picks_horizons"
+    if not refresh:
+        with _CACHE_LOCK:
+            hit = _CACHE.get(cache_key)
+            if hit and hit[0] > time.monotonic():
+                return hit[1]
+    ov = review_api.overview(SIM_ACCOUNT_PATH)
+    summary = pick_tracking.summarize_horizons(ov.get("tracking") or [])
+    payload = {
+        **summary,
+        "as_of": ov.get("as_of") or "",
+        "warning": ov.get("warning") or "",
+    }
+    with _CACHE_LOCK:
+        _CACHE[cache_key] = (time.monotonic() + 60.0, payload)
+    return payload
 
 
 def handle_pick_ai_analysis(params: dict[str, list[str]], refresh: bool) -> Any:
@@ -2044,6 +2088,7 @@ API_ROUTES = {
     "/api/review/ai": lambda params, refresh: review_api.ai(SIM_ACCOUNT_PATH,refresh),
     "/api/local-holdings": handle_holdings,
     "/api/daily-picks": handle_daily_picks,
+    "/api/picks/horizons": handle_picks_horizons,
     "/api/pick-score": handle_pick_score,
     "/api/pick-ai-analysis": handle_pick_ai_analysis,
     "/api/sim/account": handle_sim_account,
@@ -2625,6 +2670,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 stop_price=payload.get("stop_price"),
                 target_price=payload.get("target_price"),
                 note=payload.get("note"),
+                lock_stop=payload.get("lock_stop"),
                 account_path=SIM_ACCOUNT_PATH,
             )
             codes = list((account.get("positions") or {}).keys())

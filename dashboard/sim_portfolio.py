@@ -542,10 +542,14 @@ def update_position_plan(
     stop_price: Any = None,
     target_price: Any = None,
     note: Any = None,
+    lock_stop: bool | None = None,
     account_path: Path = DEFAULT_ACCOUNT_PATH,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """更新已有模拟持仓的止损位、止盈位与备注。"""
+    """更新已有模拟持仓的止损位、止盈位与备注（支持锁定止损：仅允许上移，不可下移/清空/解锁）。"""
+    if lock_stop is not None and not isinstance(lock_stop, bool):
+        raise ValueError("lock_stop 必须为布尔值或 null")
+
     code = _validate_thscode(thscode)
     stop_dec = _to_optional_positive_decimal(stop_price, "止损位必须为正数或 null")
     target_dec = _to_optional_positive_decimal(target_price, "止盈位必须为正数或 null")
@@ -559,15 +563,37 @@ def update_position_plan(
         pos = positions.get(code)
         if not pos:
             raise ValueError(f"未持有模拟仓位 {code}")
-        old = {k:pos.get(k) for k in ("stop_price","target_price","note")}
-        pos["stop_price"] = _d2f(_q3(stop_dec)) if stop_dec is not None else None
+        old = {k: pos.get(k) for k in ("stop_price", "target_price", "note", "stop_locked", "stop_locked_at")}
+        old_stop = pos.get("stop_price")
+        was_locked = bool(pos.get("stop_locked"))
+
+        effective_stop_dec = stop_dec
+        if lock_stop is True and effective_stop_dec is None and old_stop is not None:
+            effective_stop_dec = _to_decimal(old_stop, "原止损位异常")
+
+        if was_locked:
+            if lock_stop is False:
+                raise ValueError("持仓期间已锁定的止损位不可解锁，仅允许上移或平仓")
+            if effective_stop_dec is None:
+                raise ValueError("止损已锁定，禁止清除止损位（仅允许上移）")
+            if old_stop is not None and _d2f(_q3(effective_stop_dec)) < float(old_stop):
+                raise ValueError(f"止损已锁定（原止损 {old_stop}），仅允许上移，禁止下移")
+            pos["stop_locked"] = True
+            pos["stop_locked_at"] = now_iso
+        elif lock_stop is True:
+            if effective_stop_dec is None:
+                raise ValueError("请先设置止损位后再锁定")
+            pos["stop_locked"] = True
+            pos["stop_locked_at"] = now_iso
+
+        pos["stop_price"] = _d2f(_q3(effective_stop_dec)) if effective_stop_dec is not None else None
         pos["target_price"] = _d2f(_q3(target_dec)) if target_dec is not None else None
         if clean_note is not None:
             pos["note"] = clean_note
         pos["updated_at"] = now_iso
         journal(account).append(dict(id=uuid4().hex,time=now_iso,kind="调整模拟计划",
             code=code,name=pos.get("name",""),ref=pos.get("review_id",""),
-            reason=clean_note or "未填写调整理由",
+            reason=clean_note or ("锁定止损纪律" if (lock_stop is True and not was_locked) else "未填写调整理由"),
             details={"调整前":old,"调整后":{k:pos.get(k) for k in old}}))
         account["updated_at"] = now_iso
         return account
@@ -692,6 +718,18 @@ def build_portfolio_view(
             day_pnl = None
             signal_status = "no_quote"
 
+        stop_locked = bool(pos.get("stop_locked"))
+        stop_locked_at = pos.get("stop_locked_at") if stop_locked else None
+        stop_locked_days: int | None = None
+        if stop_locked and isinstance(stop_locked_at, str) and stop_locked_at.strip():
+            try:
+                lock_day = datetime.strptime(stop_locked_at.strip()[:10], "%Y-%m-%d").date()
+                today_day = datetime.strptime(str(today_str)[:10], "%Y-%m-%d").date()
+                stop_locked_days = max(0, (today_day - lock_day).days)
+            except ValueError:
+                stop_locked_days = None
+        stop_review_due = bool(stop_locked and stop_locked_days is not None and stop_locked_days >= 7)
+
         pct_change = (quote or {}).get("pct_change")
         pos_rows.append(
             {
@@ -709,6 +747,10 @@ def build_portfolio_view(
                 "day_pnl": _d2f(day_pnl) if day_pnl is not None else None,
                 "stop_price": pos.get("stop_price"),
                 "target_price": pos.get("target_price"),
+                "stop_locked": stop_locked,
+                "stop_locked_at": stop_locked_at,
+                "stop_locked_days": stop_locked_days,
+                "stop_review_due": stop_review_due,
                 "signal_status": signal_status,
                 "source": pos.get("source") or "manual",
                 "strategy": pos.get("strategy") or "",

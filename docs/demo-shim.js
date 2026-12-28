@@ -1332,7 +1332,58 @@
     // ---- 选股与 AI 分析 ----
     if (path === "/api/daily-picks") return okJson(data.daily_picks);
     if (path === "/api/strong-picks") return okJson(data.strong_picks);
+    if (path === "/api/picks/horizons") {
+      return okJson({
+        total_records: 0,
+        round_trip_fee_pct: 0.15,
+        as_of: todayStr(),
+        horizons: [1, 3, 5, 10].map((h) => ({
+          horizon: h,
+          sample_count: 0,
+          win_count: 0,
+          win_rate_pct: null,
+          avg_net_return_pct: null,
+          median_net_return_pct: null,
+          p10_net_return_pct: null,
+          avg_mfe_pct: null,
+          avg_mae_pct: null,
+        })),
+        by_strategy: {},
+        recent_items: [],
+        warning: "在线 Demo 模式不含本机历史选股归档；本地部署或运行多日扫描后将自动汇总 1/3/5/10 日扣费胜率榜。",
+      });
+    }
     if (path === "/api/pick-score") {
+      const buildDemoGates = (qualified, score) => {
+        const mo = data.market_overview || {};
+        const br = mo.breadth || {};
+        const lu = Number(mo.limit_up);
+        const ld = Number(mo.limit_down);
+        const med = Number(br.median_pct);
+        const upPct = Number(br.up_pct);
+        const brk = Number(mo.break_rate_pct);
+        const mktRed = (Number.isFinite(ld) && Number.isFinite(lu) && ld > lu) || (Number.isFinite(med) && med <= -1.5) || (Number.isFinite(upPct) && upPct < 30);
+        const mktYellow = !mktRed && ((Number.isFinite(med) && med < 0) || mo.direction === "偏弱");
+        const mktLevel = (!Number.isFinite(lu) && !Number.isFinite(med)) ? "neutral" : mktRed ? "red" : mktYellow ? "yellow" : "green";
+        const sentRed = (Number.isFinite(brk) && brk >= 40) || (Number.isFinite(lu) && lu < 25);
+        const sentYellow = !sentRed && ((Number.isFinite(brk) && brk >= 28) || (Number.isFinite(lu) && lu < 45));
+        const sentLevel = (!Number.isFinite(lu) && !Number.isFinite(brk)) ? "neutral" : sentRed ? "red" : sentYellow ? "yellow" : "green";
+        const sc = Number(score);
+        const stLevel = !Number.isFinite(sc) ? "neutral" : (qualified && sc >= 70) ? "green" : sc >= 50 ? "yellow" : "red";
+        const gates = [
+          { key: "market", label: "大盘环境", level: mktLevel, summary: Number.isFinite(med) ? `中位 ${med >= 0 ? "+" : ""}${med.toFixed(2)}%` : "公开快照" },
+          { key: "sentiment", label: "短线情绪", level: sentLevel, summary: Number.isFinite(lu) ? `涨停 ${lu} 家` : "公开快照" },
+          { key: "stock", label: "个股结构", level: stLevel, summary: Number.isFinite(sc) ? `${sc.toFixed(1)} 分` : "暂无评分" },
+          { key: "position", label: "仓位额度", level: "neutral", summary: "公网/离线模式不读取私人仓位，请自行核对仓位上限" },
+        ];
+        const reds = gates.filter((g) => g.level === "red");
+        const yellows = gates.filter((g) => g.level === "yellow");
+        return reds.length
+          ? { verdict: "block", verdict_label: "红灯 · 建议只看不买", verdict_reason: reds.map((g) => `${g.label}：${g.summary}`).join("；"), gates }
+          : yellows.length
+            ? { verdict: "caution", verdict_label: "黄灯 · 仅轻仓试错", verdict_reason: yellows.map((g) => `${g.label}：${g.summary}`).join("；"), gates }
+            : { verdict: "pass", verdict_label: "绿灯 · 通过四层门控", verdict_reason: "公开快照条件平稳，仍须控制单笔风险。", gates };
+      };
       const rawQuery = String(parsed.searchParams.get("thscode") || "600519.SH").trim();
       const query = rawQuery || "600519.SH";
       const upper = query.toUpperCase();
@@ -1350,7 +1401,7 @@
       if (found) {
         const px = Number(found.price ?? found.entry);
         return okJson(Object.assign(
-          { as_of: todayStr(), qualified: true, reasons: [] },
+          { as_of: todayStr(), qualified: true, reasons: [], entry_gates: buildDemoGates(true, found.score) },
           found,
           Number.isFinite(px) && px > 0 ? { live_price: px } : {}
         ));
@@ -1382,6 +1433,7 @@
             reasons: ["当前未连真机，以上为基于公开演示快照估算的参考分"],
             reason: "在线 Demo 演示估算分（未连真机）：基于公开快照生成参考评分，输入授权码连接真机或本地启动后可运行实时 90 日前复权打分。",
             breakdown: { trend: 20, volume: 18, valuation: 17, sector: 17.5 },
+            entry_gates: buildDemoGates(false, 72.5),
           });
         }
       }
@@ -1399,6 +1451,7 @@
         reasons: ["离线演示快照未收录该标的近 90 日前复权日线（未连真机）"],
         reason: "当前未连真机，离线演示快照未收录该标的行情，无法计算真实量价评分。请点击右上角「输入授权码连真机模型」或在本地启动看板后重试。",
         breakdown: { trend: 0, volume: 0, valuation: 0, sector: 0 },
+        entry_gates: buildDemoGates(false, 0),
       });
     }
     if (path === "/api/pick-ai-analysis") {

@@ -17,6 +17,86 @@
   margin-bottom: 12px;
 }
 
+/* 四层入场门控横条 */
+.sinsight-gate-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+}
+.sinsight-gate-bar.is-block {
+  border-color: var(--down);
+}
+.sinsight-gate-bar.is-caution {
+  border-color: var(--warn);
+}
+.sinsight-gate-bar.is-pass {
+  border-color: var(--up);
+}
+.sinsight-gate-verdict {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.sinsight-gate-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 700;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text);
+  white-space: nowrap;
+}
+.sinsight-gate-badge.is-block { color: var(--down); border-color: var(--down); background: var(--down-bg); }
+.sinsight-gate-badge.is-caution { color: var(--warn); border-color: var(--warn); background: var(--warn-bg); }
+.sinsight-gate-badge.is-pass { color: var(--up); border-color: var(--up); background: var(--up-bg); }
+.sinsight-gate-reason {
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+.sinsight-gate-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sinsight-gate-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  font-size: 11.5px;
+  color: var(--text);
+  line-height: 1.35;
+}
+.sinsight-gate-pill.is-red { border-color: var(--down); }
+.sinsight-gate-pill.is-yellow { border-color: var(--warn); }
+.sinsight-gate-pill.is-green { border-color: var(--up); }
+.sinsight-gate-pill-text {
+  color: var(--text-dim);
+}
+.sinsight-gate-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  flex-shrink: 0;
+}
+.sinsight-gate-dot.is-red { background: var(--down); }
+.sinsight-gate-dot.is-yellow { background: var(--warn); }
+.sinsight-gate-dot.is-green { background: var(--up); }
+
 .sinsight-title-row {
   display: flex;
   flex-wrap: wrap;

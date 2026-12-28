@@ -289,3 +289,137 @@ def track(
         )
 
     return results
+
+
+DEFAULT_ROUND_TRIP_FEE_PCT = 0.15
+
+
+def _percentile(sorted_vals: Sequence[float], q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    idx = (len(sorted_vals) - 1) * q
+    lo = int(math.floor(idx))
+    hi = int(math.ceil(idx))
+    if lo == hi:
+        return sorted_vals[lo]
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (idx - lo)
+
+
+def _summarize_bucket(
+    rows: Sequence[Mapping[str, Any]],
+    horizon: int,
+    fee_pct: float,
+) -> dict[str, Any]:
+    net_returns: list[float] = []
+    mfes: list[float] = []
+    maes: list[float] = []
+    for row in rows:
+        ret_map = row.get("returns") if isinstance(row.get("returns"), Mapping) else {}
+        raw_ret = _to_finite_float(ret_map.get(horizon))
+        if raw_ret is None:
+            raw_ret = _to_finite_float(ret_map.get(str(horizon)))
+        if raw_ret is None:
+            continue
+        net_returns.append(raw_ret - fee_pct)
+        mfe_val = _to_finite_float(row.get("mfe"))
+        if mfe_val is not None:
+            mfes.append(mfe_val)
+        mae_val = _to_finite_float(row.get("mae"))
+        if mae_val is not None:
+            maes.append(mae_val)
+
+    sample_count = len(net_returns)
+    if sample_count == 0:
+        return {
+            "horizon": horizon,
+            "sample_count": 0,
+            "win_count": 0,
+            "win_rate_pct": None,
+            "avg_net_return_pct": None,
+            "median_net_return_pct": None,
+            "p10_net_return_pct": None,
+            "avg_mfe_pct": None,
+            "avg_mae_pct": None,
+        }
+
+    net_sorted = sorted(net_returns)
+    win_count = sum(1 for v in net_returns if v > 0.0)
+    return {
+        "horizon": horizon,
+        "sample_count": sample_count,
+        "win_count": win_count,
+        "win_rate_pct": _round_pct(win_count / sample_count * 100.0),
+        "avg_net_return_pct": _round_pct(sum(net_returns) / sample_count),
+        "median_net_return_pct": _round_pct(_percentile(net_sorted, 0.5)),
+        "p10_net_return_pct": _round_pct(_percentile(net_sorted, 0.1)),
+        "avg_mfe_pct": _round_pct(sum(mfes) / len(mfes)) if mfes else None,
+        "avg_mae_pct": _round_pct(sum(maes) / len(maes)) if maes else None,
+    }
+
+
+def summarize_horizons(
+    tracked_rows: Sequence[Mapping[str, Any]],
+    *,
+    round_trip_fee_pct: float = DEFAULT_ROUND_TRIP_FEE_PCT,
+    recent_limit: int = 30,
+) -> dict[str, Any]:
+    """按 1 / 3 / 5 / 10 个交易日聚合历史推荐的扣费后验表现与策略对比。"""
+    rows = [r for r in (tracked_rows or []) if isinstance(r, Mapping)]
+    fee = max(0.0, float(round_trip_fee_pct))
+
+    horizons: list[dict[str, Any]] = []
+    by_strategy: dict[str, dict[str, dict[str, Any]]] = {}
+
+    strat_groups: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        item = row.get("item") if isinstance(row.get("item"), Mapping) else {}
+        strat = str(item.get("strategy") or "other").strip().lower() or "other"
+        strat_groups.setdefault(strat, []).append(row)
+
+    for h in RETURN_HORIZONS:
+        horizons.append(_summarize_bucket(rows, h, fee))
+        strat_stats: dict[str, dict[str, Any]] = {}
+        for strat, grp_rows in sorted(strat_groups.items()):
+            strat_stats[strat] = _summarize_bucket(grp_rows, h, fee)
+        by_strategy[str(h)] = strat_stats
+
+    sorted_rows = sorted(
+        rows,
+        key=lambda r: str(r.get("created_at") or ""),
+        reverse=True,
+    )
+    recent_items: list[dict[str, Any]] = []
+    safe_limit = max(1, min(100, int(recent_limit or 30)))
+    for row in sorted_rows[:safe_limit]:
+        item = row.get("item") if isinstance(row.get("item"), Mapping) else {}
+        ret_map = row.get("returns") if isinstance(row.get("returns"), Mapping) else {}
+
+        def _get_ret(h: int) -> float | None:
+            val = _to_finite_float(ret_map.get(h))
+            return val if val is not None else _to_finite_float(ret_map.get(str(h)))
+
+        recent_items.append(
+            {
+                "as_of": row.get("as_of"),
+                "code": item.get("code"),
+                "name": item.get("name"),
+                "strategy": item.get("strategy"),
+                "score": _to_finite_float(item.get("score")),
+                "price": _to_positive_float(item.get("price")),
+                "status": row.get("status"),
+                "r1": _get_ret(1),
+                "r3": _get_ret(3),
+                "r5": _get_ret(5),
+                "r10": _get_ret(10),
+                "mfe": _to_finite_float(row.get("mfe")),
+                "mae": _to_finite_float(row.get("mae")),
+            }
+        )
+
+    return {
+        "total_records": len(rows),
+        "round_trip_fee_pct": _round_pct(fee),
+        "horizons": horizons,
+        "by_strategy": by_strategy,
+        "recent_items": recent_items,
+    }

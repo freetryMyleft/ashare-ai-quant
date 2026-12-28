@@ -1,5 +1,19 @@
 import type { ApiEnvelope, DashboardBridge } from "../types/api";
 
+interface EntryGateItem {
+  key?: string;
+  label?: string;
+  level?: "green" | "yellow" | "red" | "neutral" | string;
+  summary?: string;
+}
+
+interface EntryGatesResult {
+  verdict?: "pass" | "caution" | "block" | string;
+  verdict_label?: string;
+  verdict_reason?: string;
+  gates?: EntryGateItem[];
+}
+
 interface PickScoreData {
   qualified?: boolean;
   code?: string;
@@ -14,6 +28,7 @@ interface PickScoreData {
   reasons?: string[];
   reason?: string;
   as_of?: string;
+  entry_gates?: EntryGatesResult | null;
 }
 
 interface KronosPlan {
@@ -194,6 +209,11 @@ export function initStockInsightPanel(bridge: DashboardBridge): void {
   head.appendChild(titleRow);
   card.appendChild(head);
 
+  // 四层入场门控横条（大盘 / 情绪 / 结构 / 仓位）
+  const gateBar = el("div", "sinsight-gate-bar");
+  gateBar.hidden = true;
+  card.appendChild(gateBar);
+
   // 双栏网格
   const grid = el("div", "sinsight-grid");
 
@@ -257,7 +277,43 @@ export function initStockInsightPanel(bridge: DashboardBridge): void {
       activeName && activeName !== activeCode ? `${activeName} · ${activeCode}` : activeCode;
   }
 
+  function renderEntryGates(gatesResult: EntryGatesResult | null | undefined): void {
+    clearNode(gateBar);
+    const items = Array.isArray(gatesResult?.gates) ? gatesResult.gates : [];
+    if (!gatesResult || !items.length) {
+      gateBar.hidden = true;
+      return;
+    }
+    const verdict = gatesResult.verdict === "block" ? "block" : gatesResult.verdict === "caution" ? "caution" : "pass";
+    gateBar.className = `sinsight-gate-bar is-${verdict}`;
+    gateBar.hidden = false;
+
+    const left = el("div", "sinsight-gate-verdict");
+    left.appendChild(el("span", `sinsight-gate-badge is-${verdict}`, String(gatesResult.verdict_label || "门控检查")));
+    if (gatesResult.verdict_reason) {
+      left.appendChild(el("span", "sinsight-gate-reason", String(gatesResult.verdict_reason)));
+    }
+
+    const pills = el("div", "sinsight-gate-pills");
+    for (const item of items) {
+      const level =
+        item.level === "red" || item.level === "yellow" || item.level === "green" ? item.level : "neutral";
+      const pill = el("span", `sinsight-gate-pill is-${level}`);
+      if (item.summary) pill.title = String(item.summary);
+      pill.appendChild(el("i", `sinsight-gate-dot is-${level}`));
+      pill.appendChild(el("strong", undefined, String(item.label || item.key || "")));
+      if (item.summary) {
+        pill.appendChild(el("span", "sinsight-gate-pill-text", String(item.summary)));
+      }
+      pills.appendChild(pill);
+    }
+
+    gateBar.appendChild(left);
+    gateBar.appendChild(pills);
+  }
+
   function renderPickEmpty(): void {
+    renderEntryGates(null);
     pickBadge.className = "sinsight-badge";
     pickBadge.textContent = "待选择";
     pickRefreshBtn.disabled = true;
@@ -266,6 +322,7 @@ export function initStockInsightPanel(bridge: DashboardBridge): void {
   }
 
   function renderPickLoading(code: string): void {
+    renderEntryGates(null);
     pickBadge.className = "sinsight-badge";
     pickBadge.textContent = "测分中";
     pickRefreshBtn.disabled = true;
@@ -276,6 +333,7 @@ export function initStockInsightPanel(bridge: DashboardBridge): void {
   }
 
   function renderPickError(code: string, message: string): void {
+    renderEntryGates(null);
     pickBadge.className = "sinsight-badge is-miss";
     pickBadge.textContent = "测分失败";
     pickRefreshBtn.disabled = false;
@@ -292,6 +350,7 @@ export function initStockInsightPanel(bridge: DashboardBridge): void {
   }
 
   function renderPickSuccess(data: PickScoreData, code: string): void {
+    renderEntryGates(data.entry_gates);
     const score = toNum(data.score) ?? 0;
     const clampedScore = Math.max(0, Math.min(100, score));
     const qualified = Boolean(data.qualified);
