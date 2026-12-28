@@ -250,6 +250,15 @@ class TestPickStrategy(unittest.TestCase):
         self.assertTrue(miss["reasons"])
         self.assertGreater(miss["target"], miss["entry"])
 
+        # 浅跌破 MA20 与深跌破位应有明显区分度，避免弱势股扎堆 33.0
+        shallow = [_make_bar(i, 10.0, 9.95 - (0.01 if i >= 35 else 0.0), 10.05, 9.85, 100_000) for i in range(40)]
+        deep = [_make_bar(i, 10.0 - max(0, i - 25) * 0.18, 9.9 - max(0, i - 25) * 0.18, 10.05 - max(0, i - 25) * 0.18, 9.7 - max(0, i - 25) * 0.18, 180_000 if i == 39 else 100_000) for i in range(40)]
+        s_shallow = pick_strategy.score_stock("000002.SZ", "浅跌测试", shallow)
+        s_deep = pick_strategy.score_stock("000003.SZ", "深跌测试", deep)
+        self.assertFalse(s_shallow["qualified"])
+        self.assertFalse(s_deep["qualified"])
+        self.assertGreater(s_shallow["score"], s_deep["score"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
