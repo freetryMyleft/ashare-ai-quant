@@ -95,9 +95,9 @@ def note(account_path,body):
 
 
 if __package__:
-    from . import long_history, replay_engine
+    from . import historical_pool, long_history, replay_engine
 else:
-    import long_history, replay_engine
+    import historical_pool, long_history, replay_engine
 
 _lock = threading.Lock()
 _compute = threading.Lock()
@@ -120,7 +120,17 @@ def _output(folder,years):
             if path.exists():
                 stat = path.stat()
                 key.update(f"{path.name}:{stat.st_mtime_ns}:{stat.st_size}".encode())
+        pit_file = historical_pool.archive(folder)
+        if pit_file.exists():
+            stat = pit_file.stat()
+            key.update(f"pit:{pit_file.name}:{stat.st_mtime_ns}:{stat.st_size}".encode())
     return folder/f"evaluation-{years}-{key.hexdigest()[:16]}.json"
+
+
+def _survivorship_notice(has_pit: bool) -> str:
+    if has_pit:
+        return "已启用 PIT 历史股票池（逐日 ST/退市判定与退市零回收核销），仍未回放历史行业、估值、热榜、图谱与模型加分。首尾年份为区间内实际交易期。"
+    return "含幸存者偏差：未检测到已编译 membership.json 历史股票池，当前仅使用截止日股票目录和前复权日线。未回放历史行业、估值、热榜、图谱与模型加分。首尾年份为区间内实际交易期。"
 
 
 def _run(folder,output,years):
@@ -129,9 +139,10 @@ def _run(folder,output,years):
             _jobs[output] = dict(status="running",message=message)
     try:
         with _compute:
+            has_pit = bool(years) and long_history.compiled_pool_available(folder)
             if years:
                 progress("正在准备同花顺历史行情，首次下载后将缓存在本机")
-                paths,names,calendar = long_history.prepare(folder,progress)
+                paths,names,calendar = long_history.prepare(folder,progress,historical=has_pit)
                 progress(f"读取 {years} 年历史日线和 60 个预热交易日")
                 results,covered,start = long_history.evaluate(paths,names,calendar,years,folder.name,progress)
             else:
@@ -145,11 +156,22 @@ def _run(folder,output,years):
             span = f"{datetime.fromtimestamp(start/1000,feed.SH):%Y-%m-%d} 至 {folder.name[:4]}-{folder.name[4:6]}-{folder.name[6:]}"
             count = f"{covered}/{len(names)}"
             progress(f"正在评估综合、突破、回踩三组独立资金 · {span} · 覆盖 {count} 只")
+            notice = _survivorship_notice(has_pit)
+            warnings = [] if has_pit else ["含幸存者偏差：缺失已编译 PIT membership.json，长期回测仅含截止日存续股票"]
             for result in results.values():
-                result.setdefault("assumptions",[]).append(
-                    "使用截止日股票目录和前复权日线，存在幸存者偏差。未回放历史行业、估值、热榜、图谱与模型加分。首尾年份为区间内实际交易期。")
-            feed.write_json(_output(folder,years) if years else output,dict(message=f"{span} · 日线覆盖 {count} 只 · 各策略独立选股和计费",
-                                        results=results,years=years))
+                result.setdefault("assumptions",[]).append(notice)
+                if warnings:
+                    result["warnings"] = list(warnings)
+            msg = f"{span} · 日线覆盖 {count} 只 · 各策略独立选股和计费"
+            if warnings:
+                msg = f"{msg} · 含幸存者偏差"
+            feed.write_json(_output(folder,years) if years else output,dict(
+                message=msg,
+                results=results,
+                years=years,
+                historical=has_pit,
+                warnings=warnings,
+            ))
         with _lock:
             _jobs.pop(output,None)
     except Exception as exc:
@@ -163,8 +185,13 @@ def _run(folder,output,years):
 def _read_result(path,strategy):
     saved = json.loads(path.read_text())
     results = saved["results"]
-    return dict(results[strategy],status="ready",years=saved["years"],strategy=strategy,
-                message=saved["message"],strategies={s:r["summary"] for s,r in results.items()})
+    out = dict(results[strategy],status="ready",years=saved["years"],strategy=strategy,
+               message=saved["message"],strategies={s:r["summary"] for s,r in results.items()})
+    if "historical" in saved:
+        out["historical"] = saved["historical"]
+    if saved.get("warnings"):
+        out["warnings"] = saved["warnings"]
+    return out
 
 
 def replay(years="0",strategy="all"):
@@ -229,7 +256,7 @@ def _lab_path(folder,output,years_int):
     root = feed.CACHE / "history" / folder.name
     inputs = [folder/"symbols.json"]
     if years_int:
-        inputs.extend([root/"calendar.json",*sorted(root.glob("*.json.gz"))])
+        inputs.extend([root/"calendar.json",*sorted(root.glob("*.json.gz")),historical_pool.archive(folder)])
     else:
         inputs.extend(sorted(folder.glob("?"*64+".json")))
     for path in inputs:
@@ -386,6 +413,7 @@ def qlib_lab(topk="5", n_drop="1", years="0", mode="reversal"):
     def run_job():
         try:
             target = cache_file()
+            has_pit = years_int > 0 and long_history.compiled_pool_available(folder)
             if years_int == 0:
                 histories, names = _load_history(folder)
                 dates = sorted({b["date_ms"] for bars in histories.values() for b in bars})
@@ -396,7 +424,7 @@ def qlib_lab(topk="5", n_drop="1", years="0", mode="reversal"):
                 )
                 univ = len(histories)
             else:
-                gz_paths, names, calendar = long_history.prepare(folder, progress)
+                gz_paths, names, calendar = long_history.prepare(folder, progress, historical=has_pit)
                 target = cache_file()
                 factor_report, topk_report = qlib_factors.evaluate_long_history(
                     gz_paths,
@@ -412,15 +440,23 @@ def qlib_lab(topk="5", n_drop="1", years="0", mode="reversal"):
                 )
                 univ = topk_report.get("universe") or len(names)
 
+            warnings = [] if (years_int == 0 or has_pit) else [
+                "含幸存者偏差：缺失已编译 PIT membership.json，长期体检仅含截止日存续股票"
+            ]
+            msg = f"已完成[{mode_label}]{'近20日' if years_int == 0 else f'近{years_int}年'} {univ} 只股票 · {factor_report['sample_days']} 个截面日的 RankIC 与 Top{topk_int}-Drop{drop_int} 体检"
+            if warnings:
+                msg = f"{msg} · 含幸存者偏差"
             payload = dict(
                 status="ready",
                 mode=mode_str,
                 years=years_int,
+                historical=has_pit,
                 as_of=f"{folder.name[:4]}-{folder.name[4:6]}-{folder.name[6:]}",
                 universe=univ,
                 factor_report=factor_report,
                 topk_report=topk_report,
-                message=f"已完成[{mode_label}]{'近20日' if years_int == 0 else f'近{years_int}年'} {univ} 只股票 · {factor_report['sample_days']} 个截面日的 RankIC 与 Top{topk_int}-Drop{drop_int} 体检",
+                warnings=warnings,
+                message=msg,
             )
             if target != cache_file():
                 raise ValueError("行情已更新，请重新运行")

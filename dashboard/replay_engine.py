@@ -112,6 +112,55 @@ class _Portfolio:
     year_trades: int = 0
     annual: list[dict[str, Any]] = field(default_factory=list)
     extra_cost_rate: float = 0.0
+    # PIT 逐日简称查询 name_at(day_ms, code)；返回 None 表示当日不在股票池。未提供时沿用信号内静态简称。
+    name_at: Any = None
+    # 退市最后可交易日 {code: ms}，用于零回收核销停牌退市持仓。
+    exits: dict[str, int] = field(default_factory=dict)
+    writeoff_count: int = 0
+    writeoff_amount: float = 0.0
+
+    def _day_name(self, day_ms: int, code: str, fallback: str) -> str | None:
+        """当日有效简称；无 PIT 查询时返回 fallback，PIT 查询为 None 时返回 None。"""
+        if self.name_at is None:
+            return fallback
+        return self.name_at(day_ms, code)
+
+    def _writeoff_delisted(self, day_ms: int, day_str: str, prepared_map: Mapping[str, _PreparedStock]) -> None:
+        """超过最后可交易日且无行情的持仓按零回收核销（不伪造成交，计为 -100% 亏损）。"""
+        if not self.exits or not self.positions:
+            return
+        for code in sorted(self.positions):
+            last_day = self.exits.get(code)
+            if last_day is None or day_ms <= last_day:
+                continue
+            stock = prepared_map.get(code)
+            if stock is not None and _extract_valid_bar(stock, day_ms) is not None:
+                continue
+            pos = self.positions.pop(code)
+            loss = _round2(pos.buy_cost)
+            self.writeoff_count += 1
+            self.writeoff_amount = _round2(self.writeoff_amount + pos.shares * pos.last_close)
+            self.year_trades += 1
+            self.closed_trades.append(
+                {
+                    "code": pos.code,
+                    "name": pos.name,
+                    "strategy": pos.strategy,
+                    "signal_date": pos.signal_date,
+                    "entry_date": pos.entry_date,
+                    "exit_date": day_str,
+                    "entry": pos.entry,
+                    "stop": pos.stop,
+                    "target": pos.target,
+                    "exit": 0.0,
+                    "shares": pos.shares,
+                    "fees": _round2(pos.buy_cost - pos.shares * pos.entry),
+                    "net_pnl": -loss,
+                    "exit_reason": "delisted_writeoff",
+                    "return_pct": -100.0,
+                    "reason": pos.reason,
+                }
+            )
 
     def _flush_year(self) -> None:
         if self.current_year is None:
@@ -174,6 +223,15 @@ class _Portfolio:
                 bar = _extract_valid_bar(stock, day_ms)
                 if bar is None:
                     continue
+                sig_name = str(sig.get("name") or "")
+                day_name = self._day_name(day_ms, code, sig_name)
+                if self.name_at is not None and (
+                    not day_name or "ST" in day_name.upper() or "退" in day_name
+                ):
+                    # 开盘生效的 ST/退市整理状态禁止新买（不限制卖出）。
+                    continue
+                if day_name:
+                    sig_name = day_name
                 o, c, h, l, v = bar
                 entry = float(sig["entry"])
                 stop = float(sig["stop"])
@@ -186,7 +244,6 @@ class _Portfolio:
                     continue
 
                 prev_c = _extract_prev_close(stock, day_ms)
-                sig_name = str(sig.get("name") or "")
                 if o >= entry - _EPS:
                     can_buy, _ = trade_guard.check_open_execution(
                         side="buy",
@@ -231,7 +288,7 @@ class _Portfolio:
                 self.cash = _round2(self.cash - buy_cost)
                 self.positions[code] = _Position(
                     code=code,
-                    name=str(sig["name"]),
+                    name=sig_name or str(sig["name"]),
                     strategy=str(sig["strategy"]),
                     reason=str(sig.get("reason") or ""),
                     signal_date=date_strs[sig_idx],
@@ -246,6 +303,9 @@ class _Portfolio:
                     last_close=c,
                 )
             self.pending_signals = []
+
+        # 1.5 退市零回收核销：停牌至退市的持仓不再永久沿用停牌前收盘价虚挂净值
+        self._writeoff_delisted(day_ms, day_str, prepared_map)
 
         # 2. 已有持仓（满足 T+1，即 entry_idx < day_idx）的退出判定
         to_close: list[tuple[str, float, str]] = []
@@ -262,6 +322,7 @@ class _Portfolio:
             if pos.entry_idx >= day_idx:
                 continue
             prev_c = _extract_prev_close(stock, day_ms) if stock is not None else None
+            pos_name = self._day_name(day_ms, code, pos.name) or pos.name
 
             if o <= pos.stop:
                 can_sell_open, _ = trade_guard.check_open_execution(
@@ -270,7 +331,7 @@ class _Portfolio:
                     volume=v,
                     prev_close=prev_c,
                     code=code,
-                    name=pos.name,
+                    name=pos_name,
                 )
                 if can_sell_open:
                     to_close.append((code, o, "gap_stop"))
@@ -281,7 +342,7 @@ class _Portfolio:
                     volume=v,
                     prev_close=prev_c,
                     code=code,
-                    name=pos.name,
+                    name=pos_name,
                 )
                 if can_sell_open:
                     to_close.append((code, o, "take_profit"))
@@ -295,7 +356,7 @@ class _Portfolio:
                     volume=v,
                     prev_close=prev_c,
                     code=code,
-                    name=pos.name,
+                    name=pos_name,
                 )
                 if can_sell_bar:
                     to_close.append((code, pos.stop, "stop_loss"))
@@ -308,7 +369,7 @@ class _Portfolio:
                     volume=v,
                     prev_close=prev_c,
                     code=code,
-                    name=pos.name,
+                    name=pos_name,
                 )
                 if can_sell_bar:
                     to_close.append((code, pos.target, "take_profit"))
@@ -321,7 +382,7 @@ class _Portfolio:
                     volume=v,
                     prev_close=prev_c,
                     code=code,
-                    name=pos.name,
+                    name=pos_name,
                 )
                 if can_sell_bar:
                     to_close.append((code, c, "time_exit"))
@@ -411,6 +472,8 @@ class _Portfolio:
                 "win_rate": win_rate,
                 "return_pct": total_return_pct,
                 "max_drawdown": _round2(self.max_drawdown_pct),
+                **({"writeoff_count": self.writeoff_count, "writeoff_amount": self.writeoff_amount}
+                   if self.writeoff_count else {}),
             },
             "trades": self.closed_trades,
             "annual": self.annual,

@@ -24,6 +24,32 @@ def window(day, years):
         return end.replace(year=end.year-years,day=28)
 
 
+def compiled_pool_available(folder):
+    """已编译 PIT 成员面板（membership.json）是否存在，决定是否可无幸存者偏差地回测。"""
+    if __package__:
+        from .historical_pool import archive
+    else:
+        from historical_pool import archive
+    return archive(folder).exists()
+
+
+def _pit_names(names):
+    """支持逐日名称查询的股票池（已编译 Pool 或实现 at/can_enter 的对象）时返回 True。"""
+    return callable(getattr(names, "at", None)) and callable(getattr(names, "can_enter", None))
+
+
+def _neutral_names(names):
+    """给信号扫描用的去未来化名称：把今日 ST/退市简称替换为代码，避免静态名称剔除早年正常交易日。
+
+    真正的 ST/退市判定改在 evaluate() 里逐日用 names.can_enter(day, code) 完成。"""
+    if __package__:
+        from . import pick_strategy
+    else:
+        import pick_strategy
+    return {code: (code if pick_strategy._is_excluded_name(str(name)) else str(name))
+            for code, name in dict.items(names)}
+
+
 def prepare(folder, progress, *, historical=False):
     root = feed.CACHE/"history"/folder.name
     root.mkdir(parents=True,exist_ok=True)
@@ -109,13 +135,26 @@ def evaluate(paths,names,dates,years,day,progress):
     if start_idx<60 or len(dates)-start_idx < years*220:
         raise ValueError("交易日历或预热期不足")
     end = dates[-1-engine.HOLD_HORIZON_DAYS]
-    signals = signal_cache.collect(paths,names,int(window(day,5).timestamp()*1000),end,progress)
+    pit = _pit_names(names)
+    signals = signal_cache.collect(paths,_neutral_names(names) if pit else names,
+                                   int(window(day,5).timestamp()*1000),end,progress)
     progress("筛选三组候选并核对日线覆盖")
-    portfolios = {s:engine._Portfolio(strategy=s) for s in engine.VALID_STRATEGIES}
+    name_at = names.at if pit else None
+    exits = {str(c):int(d) for c,d in getattr(names,"exits",{}).items()} if pit else {}
+    portfolios = {s:engine._Portfolio(strategy=s,name_at=name_at,exits=exits) for s in engine.VALID_STRATEGIES}
     queues = {}
     selected = set()
     for ms,rows in signals.items():
         if start<=ms<=end:
+            if pit:
+                # 逐日 PIT 判定：信号日名称含 ST/退市或不在当日股票池则不进候选；
+                # 同时将候选名修正为信号日真实简称，避免显示去未来化后的代码占位。
+                filtered = []
+                for r in rows:
+                    if names.can_enter(ms,r["code"]):
+                        day_nm = names.at(ms,r["code"])
+                        filtered.append({**r, "name": day_nm} if day_nm else r)
+                rows = filtered
             ranked = sorted(rows,key=lambda r:(-r["score"],r["code"]))
             for strategy in portfolios:
                 top = [r for r in ranked if strategy=="all" or r["strategy"]==strategy][:engine.DAILY_TOP_K]
@@ -133,7 +172,7 @@ def evaluate(paths,names,dates,years,day,progress):
             count += 1
             early += bars[0]["date_ms"]<=dates[start_idx]
             if code in selected:
-                stock = engine._prepare_stock(code,names[code],bars,skip_excluded_name=True,
+                stock = engine._prepare_stock(code,names[code],bars,skip_excluded_name=not pit,
                                               first_needed_ms=start,last_needed_ms=dates[-1])
                 if stock:
                     prepared[code] = stock

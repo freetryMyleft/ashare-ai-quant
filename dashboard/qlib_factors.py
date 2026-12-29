@@ -110,10 +110,60 @@ def _sell_fee(gross: float) -> float:
 
 def _rank_array(arr: np.ndarray) -> np.ndarray:
     """快速计算一维向量平均秩（用于 Spearman RankIC，处理相等值）。"""
+    arr = np.asarray(arr)
+    n = len(arr)
     order = np.argsort(arr, kind="mergesort")
-    ranks = np.empty(len(arr), dtype=np.float64)
-    ranks[order] = np.arange(1, len(arr) + 1, dtype=np.float64)
+    ranks = np.empty(n, dtype=np.float64)
+    if n == 0:
+        return ranks
+    sorted_arr = arr[order]
+    # 相同元素区间 [start, end) 统一赋平均秩，避免受原始顺序污染
+    boundaries = np.concatenate(([0], np.flatnonzero(sorted_arr[1:] != sorted_arr[:-1]) + 1, [n]))
+    starts = boundaries[:-1]
+    ends = boundaries[1:]
+    avg = (starts + 1 + ends) / 2.0  # 1 起始秩的区间均值 = (start+1 + end)/2
+    ranks[order] = np.repeat(avg, ends - starts)
     return ranks
+
+
+def _name_on(names: Mapping[str, str], day_ms: int, code: str) -> str | None:
+    """返回 day_ms 当日有效简称。
+
+    历史股票池 Pool 走逐日 at()（None 表示当日不在池内）；普通映射沿用静态名称。
+    """
+    at = getattr(names, "at", None)
+    if callable(at):
+        try:
+            nm = at(day_ms, code)
+        except KeyError:
+            nm = None
+        if nm is None and not getattr(names, "compiled", None):
+            nm = names.get(code)
+        return nm
+    return names.get(code, "")
+
+
+def _trade_name(names: Mapping[str, str], day_ms: int, code: str) -> str:
+    nm = _name_on(names, day_ms, code)
+    return nm or str(names.get(code, code) or code)
+
+
+def _name_blocks_entry(name: str | None) -> bool:
+    nm = str(name or "").upper()
+    return name is None or "ST" in nm or "退" in nm
+
+
+def _extract_exits(names: Any) -> dict[str, int]:
+    """提取 Pool.exits {代码: 最后可交易日ms}，与 rolling_sim 口径一致。"""
+    raw = getattr(names, "exits", None)
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, int] = {}
+    for code, day in raw.items():
+        val = _to_finite(day)
+        if str(code).strip() and val is not None:
+            out[str(code).strip()] = int(val)
+    return out
 
 
 def _spearman_ic(x: np.ndarray, y: np.ndarray) -> float | None:
@@ -864,6 +914,11 @@ def evaluate_long_history(
     fut10_map = {t: sorted_dates[date_pos[t] + 10] for t in sample_dates}
     exec_map = {t: sorted_dates[date_pos[t] + 1] for t in sample_dates}
     exec_set = set(exec_map.values())
+    # 逐日盯市窗口：首个调仓执行日到最后一个调仓执行日，仅为该窗口保存逐日收盘价。
+    base_idx = date_pos[exec_map[sample_dates[0]]]
+    last_idx = date_pos[exec_map[sample_dates[-1]]]
+    n_win = last_idx - base_idx + 1
+    daily_close: dict[str, np.ndarray] = {}
 
     cross_factors: dict[int, list[list[float]]] = {t: [] for t in sample_dates}
     cross_fut5: dict[int, list[float]] = {t: [] for t in sample_dates}
@@ -898,6 +953,17 @@ def evaluate_long_history(
                 continue
             seen_codes.add(code)
 
+            close_arr = np.full(n_win, np.nan, dtype=np.float64)
+            for ms_i, bi in d2i.items():
+                p = date_pos.get(ms_i)
+                if p is None or p < base_idx or p > last_idx:
+                    continue
+                c_day = _to_finite(bars[bi].get("close_price"))
+                if c_day is not None and c_day > 0:
+                    close_arr[p - base_idx] = c_day
+            if np.isfinite(close_arr).any():
+                daily_close[code] = close_arr
+
             for e_ms in exec_set:
                 ei = d2i.get(e_ms)
                 if ei is None:
@@ -931,7 +997,9 @@ def evaluate_long_history(
                 )
                 if fac is None:
                     continue
-                if (not clean_filter) or _passes_universe_filter(names.get(code, ""), bars, ti):
+                # 逐日按当日有效简称判定 ST/退市，避免用截止日名称反向剔除历史正常交易日。
+                day_name = _name_on(names, t_ms, code)
+                if (not clean_filter) or (day_name is not None and _passes_universe_filter(day_name, bars, ti)):
                     cross_ranked[t_ms].append((fac["alpha_score"], code))
                 # 未来报价只用于评价，不得参与当日排名。
                 i5 = d2i.get(fut5_map[t_ms])
@@ -1101,11 +1169,13 @@ def evaluate_long_history(
     cash = float(initial_cash)
     holdings: dict[str, dict[str, Any]] = {}
     trades: list[dict[str, Any]] = []
+    writeoffs: list[dict[str, Any]] = []
     nav_curve: list[dict[str, Any]] = []
     peak_equity = cash
     max_drawdown = 0.0
     closed_trades = 0
     win_trades = 0
+    exits = _extract_exits(names)
     long_dd_guard = trade_guard.DrawdownCircuitGuard(
         initial_equity=cash,
         drawdown_circuit_pct=drawdown_circuit_pct,
@@ -1120,6 +1190,7 @@ def evaluate_long_history(
         "blocked_limit_down": 0,
         "blocked_suspension": 0,
         "blocked_risk_gate": 0,
+        "blocked_st_delisting": 0,
         "scaled_buys": 0,
         "drawdown_circuit_pct": drawdown_circuit_pct if enable_risk_guard else None,
         "circuit_recovery_enabled": bool(enable_circuit_recovery) if enable_risk_guard else False,
@@ -1127,7 +1198,10 @@ def evaluate_long_history(
         "circuit_probe_scale": round(long_dd_guard.probe_scale_factor, 2) if (enable_risk_guard and enable_circuit_recovery) else None,
         "circuit_triggers": 0,
         "circuit_recoveries": 0,
+        "circuit_trigger_dates": [],
         "probe_buys": 0,
+        "writeoff_count": 0,
+        "writeoff_amount": 0.0,
         "final_risk_state": "normal" if enable_risk_guard else "disabled",
         "final_risk_peak_equity": round(cash, 2),
     }
@@ -1138,8 +1212,11 @@ def evaluate_long_history(
         drawdown_scale_pct=12.0,
         drawdown_circuit_pct=drawdown_circuit_pct,
     )
+    exec_to_sample = {e: t for t, e in exec_map.items()}
 
-    for t_ms in sample_dates:
+    def _rebalance(t_ms: int) -> None:
+        """仅在 sample_dates 的次日开盘调仓；净值与回撤由外层逐日盯市推进。"""
+        nonlocal cash, closed_trades, win_trades
         e_ms = exec_map[t_ms]
         e_ymd = _ms_to_ymd(e_ms)
         ranked = sorted(cross_ranked[t_ms], key=lambda x: (-x[0], x[1]))
@@ -1164,7 +1241,7 @@ def evaluate_long_history(
                 volume=bar[4],
                 prev_close=bar[5],
                 code=code,
-                name=names.get(code, code),
+                name=_trade_name(names, e_ms, code),
             )
             if not can_sell:
                 if "跌停" in block_reason:
@@ -1183,17 +1260,23 @@ def evaluate_long_history(
             closed_trades += 1
             if pnl > 0:
                 win_trades += 1
+            rp = rank_pos.get(code)
+            sell_reason = (
+                f"跌出前{topk}名（#{rp + 1}）换弱卖出"
+                if rp is not None
+                else f"移出可买池（ST/退市或停牌）卖出"
+            )
             trades.append(
                 {
                     "date": e_ymd,
                     "side": "sell",
                     "code": code,
-                    "name": names.get(code, code),
+                    "name": _trade_name(names, e_ms, code),
                     "price": round(open_p, 2),
                     "shares": shares,
                     "fee": fee,
                     "pnl": pnl,
-                    "reason": f"跌出前{topk}名（#{rank_pos.get(code, 0) + 1}）换弱卖出",
+                    "reason": sell_reason,
                 }
             )
 
@@ -1208,13 +1291,17 @@ def evaluate_long_history(
                 bar = day_bars.get(code)
                 if not bar:
                     continue
+                if clean_filter and _name_blocks_entry(_name_on(names, e_ms, code)):
+                    # 信号日后、开盘生效的 ST/退市整理状态：禁止新买。
+                    exec_stats["blocked_st_delisting"] += 1
+                    continue
                 can_buy, block_reason = trade_guard.check_open_execution(
                     side="buy",
                     open_price=bar[0],
                     volume=bar[4],
                     prev_close=bar[5],
                     code=code,
-                    name=names.get(code, code),
+                    name=_trade_name(names, e_ms, code),
                 )
                 if not can_buy:
                     if "涨停" in block_reason:
@@ -1263,6 +1350,7 @@ def evaluate_long_history(
                     "cost": (gross + fee) / shares,
                     "last_price": open_p,
                     "buy_date_ms": e_ms,
+                    "last_quote_ms": e_ms,
                 }
                 slots -= 1
                 trades.append(
@@ -1270,7 +1358,7 @@ def evaluate_long_history(
                         "date": e_ymd,
                         "side": "buy",
                         "code": code,
-                        "name": names.get(code, code),
+                        "name": _trade_name(names, e_ms, code),
                         "price": round(open_p, 2),
                         "shares": shares,
                         "fee": fee,
@@ -1279,11 +1367,53 @@ def evaluate_long_history(
                     }
                 )
 
+    # 逐日盯市：调仓仍只在 sample_dates 次日开盘，但持仓市值、净值、回撤与熔断状态机每个交易日推进。
+    for di in range(base_idx, last_idx + 1):
+        d_ms = sorted_dates[di]
+        d_ymd = _ms_to_ymd(d_ms)
+        t_ms = exec_to_sample.get(d_ms)
+        if t_ms is not None:
+            _rebalance(t_ms)
+
         mv = 0.0
-        for code, pos in holdings.items():
-            bar = day_bars.get(code)
-            if bar:
-                pos["last_price"] = bar[1]
+        for code in sorted(holdings):
+            pos = holdings[code]
+            arr = daily_close.get(code)
+            px = float(arr[di - base_idx]) if arr is not None else float("nan")
+            if math.isfinite(px) and px > 0:
+                pos["last_price"] = px
+                pos["last_quote_ms"] = d_ms
+            else:
+                last_day_ms = exits.get(code)
+                if last_day_ms is not None and d_ms > last_day_ms:
+                    # 超过最后可交易日且无行情：按退市零回收压力测试核销，不伪造成交。
+                    held_shares = int(pos["shares"])
+                    last_price = float(pos["last_price"])
+                    writeoff_amount = round(held_shares * last_price, 2)
+                    cost_amount = round(float(pos["cost"]) * held_shares, 2)
+                    last_quote_ms = int(pos.get("last_quote_ms", pos["buy_date_ms"]))
+                    last_ymd = _ms_to_ymd(last_quote_ms)
+                    holdings.pop(code)
+                    writeoffs.append(
+                        {
+                            "date": d_ymd,
+                            "date_ms": d_ms,
+                            "code": code,
+                            "name": _trade_name(names, last_day_ms, code),
+                            "shares": held_shares,
+                            "last_price": round(last_price, 2),
+                            "amount": writeoff_amount,
+                            "cost_amount": cost_amount,
+                            "pnl": round(-cost_amount, 2),
+                            "recovery": 0.0,
+                            "last_tradable_date": last_ymd,
+                            "reason": f"超过最后可交易日({_ms_to_ymd(last_day_ms)})且无行情，按退市零回收压力测试核销",
+                        }
+                    )
+                    exec_stats["writeoff_count"] += 1
+                    exec_stats["writeoff_amount"] = round(exec_stats["writeoff_amount"] + writeoff_amount, 2)
+                    closed_trades += 1  # 核销视作一笔亏损平仓，计入胜率分母
+                    continue
             mv += pos["shares"] * pos["last_price"]
         equity = round(cash + mv, 2)
         if equity > peak_equity:
@@ -1292,8 +1422,10 @@ def evaluate_long_history(
         if dd > max_drawdown:
             max_drawdown = dd
         if enable_risk_guard:
-            long_dd_guard.on_period_end(equity, has_holdings=bool(holdings))
-        nav_curve.append({"date": e_ymd, "equity": equity})
+            guard_step = long_dd_guard.on_period_end(equity, has_holdings=bool(holdings))
+            if guard_step["event"] in ("circuit_triggered", "circuit_retriggered"):
+                exec_stats["circuit_trigger_dates"].append(d_ymd)
+        nav_curve.append({"date": d_ymd, "equity": equity})
 
     if enable_risk_guard:
         exec_stats.update(long_dd_guard.snapshot())
@@ -1306,6 +1438,7 @@ def evaluate_long_history(
         "clean_filter": bool(clean_filter),
         "years": years,
         "rebalance_step": step,
+        "mtm_frequency": "daily",
         "topk": topk,
         "n_drop": n_drop,
         "initial_cash": round(initial_cash, 2),
@@ -1318,6 +1451,7 @@ def evaluate_long_history(
         "execution_stats": exec_stats,
         "nav_curve": nav_curve,
         "trades": trades[-80:][::-1],
+        "writeoffs": writeoffs[-40:][::-1],
         "universe": len(seen_codes),
     }
     return factor_report, topk_report
