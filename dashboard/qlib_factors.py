@@ -26,9 +26,11 @@ else:
 SH_TZ = timezone(timedelta(hours=8))
 MIN_BARS = 25
 LOT_SIZE = 100
-COMMISSION_RATE = 0.00025
-MIN_COMMISSION = 5.0
-STAMP_TAX_RATE = 0.0005
+COMMISSION_RATE = trade_guard.COMMISSION_RATE
+MIN_COMMISSION = trade_guard.MIN_COMMISSION
+STAMP_TAX_RATE = trade_guard.STAMP_TAX_RATE_CURRENT
+TRANSFER_FEE_RATE = trade_guard.TRANSFER_FEE_RATE
+DEFAULT_SLIPPAGE_BPS = trade_guard.DEFAULT_SLIPPAGE_BPS
 
 FACTOR_META: tuple[dict[str, Any], ...] = (
     {"key": "roc_5", "label": "5日动量 (ROC5)", "direction": 1, "desc": "近5日收盘涨跌幅(%)，衡量短期动量"},
@@ -72,6 +74,10 @@ def _passes_universe_filter(
     win = bars[max(0, idx - 4) : idx + 1]
     turnovers: list[float] = []
     for b in win:
+        amt = _to_finite(b.get("amount"))
+        if amt is not None and amt > 0:
+            turnovers.append(amt)
+            continue
         cp = _to_finite(b.get("close_price"))
         vol = _to_finite(b.get("volume"))
         if cp is not None and vol is not None and cp > 0 and vol > 0:
@@ -98,14 +104,25 @@ def _ms_to_ymd(date_ms: int) -> str:
     return datetime.fromtimestamp(date_ms / 1000.0, tz=SH_TZ).strftime("%Y-%m-%d")
 
 
-def _buy_fee(gross: float) -> float:
-    return round(max(MIN_COMMISSION, gross * COMMISSION_RATE), 2)
+def _buy_fee(gross: float, trade_date_ymd: str | None = None, code: str = "") -> float:
+    return trade_guard.calc_ashare_total_fee("buy", gross, trade_date_ymd=trade_date_ymd, code=code)
 
 
-def _sell_fee(gross: float) -> float:
-    comm = max(MIN_COMMISSION, gross * COMMISSION_RATE)
-    tax = gross * STAMP_TAX_RATE
-    return round(comm + tax, 2)
+def _sell_fee(gross: float, trade_date_ymd: str | None = None, code: str = "") -> float:
+    return trade_guard.calc_ashare_total_fee("sell", gross, trade_date_ymd=trade_date_ymd, code=code)
+
+
+def _extract_list_date(names: Any, code: str) -> str | None:
+    """从 Pool.members[code][1] 提取可选上市日期（YYYY-MM-DD）。"""
+    members = getattr(names, "members", None)
+    if not isinstance(members, Mapping):
+        return None
+    rec = members.get(code)
+    if isinstance(rec, Sequence) and not isinstance(rec, (str, bytes)) and len(rec) >= 2:
+        val = rec[1]
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
 
 
 def _rank_array(arr: np.ndarray) -> np.ndarray:
@@ -571,7 +588,7 @@ def backtest_topk_dropout(
     enable_risk_guard: bool = True,
     drawdown_circuit_pct: float = 20.0,
     max_daily_buys: int = 3,
-    slippage_bps: float = 0.0,
+    slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
     enable_circuit_recovery: bool = True,
     circuit_cooldown_steps: int = 3,
     circuit_probe_scale: float = 0.5,
@@ -614,6 +631,7 @@ def backtest_topk_dropout(
         "blocked_suspension": 0,
         "blocked_risk_gate": 0,
         "scaled_buys": 0,
+        "slippage_bps": float(slippage_bps),
         "drawdown_circuit_pct": drawdown_circuit_pct if enable_risk_guard else None,
         "circuit_recovery_enabled": bool(enable_circuit_recovery) if enable_risk_guard else False,
         "circuit_cooldown_steps": dd_guard.cooldown_steps if (enable_risk_guard and enable_circuit_recovery) else None,
@@ -682,6 +700,8 @@ def backtest_topk_dropout(
                 prev_close=prev_c,
                 code=code,
                 name=names.get(code, code),
+                list_date=_extract_list_date(names, code),
+                trade_date=exec_ymd,
             )
             if not can_sell:
                 if "跌停" in block_reason:
@@ -694,7 +714,7 @@ def backtest_topk_dropout(
             pos = holdings.pop(code)
             shares = int(pos["shares"])
             gross = round(open_p * shares, 2)
-            fee = _sell_fee(gross)
+            fee = _sell_fee(gross, trade_date_ymd=exec_ymd, code=code)
             net_in = round(gross - fee, 2)
             pnl = round(net_in - pos["cost"] * shares, 2)
             cash = round(cash + net_in, 2)
@@ -745,6 +765,8 @@ def backtest_topk_dropout(
                     prev_close=prev_c,
                     code=code,
                     name=names.get(code, code),
+                    list_date=_extract_list_date(names, code),
+                    trade_date=exec_ymd,
                 )
                 if not can_buy:
                     if "涨停" in block_reason:
@@ -779,13 +801,13 @@ def backtest_topk_dropout(
                 if shares < LOT_SIZE:
                     continue
                 gross = round(open_p * shares, 2)
-                fee = _buy_fee(gross)
+                fee = _buy_fee(gross, trade_date_ymd=exec_ymd, code=code)
                 if gross + fee > cash:
                     shares -= LOT_SIZE
                     if shares < LOT_SIZE:
                         continue
                     gross = round(open_p * shares, 2)
-                    fee = _buy_fee(gross)
+                    fee = _buy_fee(gross, trade_date_ymd=exec_ymd, code=code)
                 cash = round(cash - gross - fee, 2)
                 day_buys += 1
                 if enable_risk_guard:
@@ -874,7 +896,7 @@ def evaluate_long_history(
     enable_risk_guard: bool = True,
     drawdown_circuit_pct: float = 20.0,
     max_daily_buys: int = 3,
-    slippage_bps: float = 0.0,
+    slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
     enable_circuit_recovery: bool = True,
     circuit_cooldown_steps: int = 2,
     circuit_probe_scale: float = 0.5,
@@ -1192,6 +1214,7 @@ def evaluate_long_history(
         "blocked_risk_gate": 0,
         "blocked_st_delisting": 0,
         "scaled_buys": 0,
+        "slippage_bps": float(slippage_bps),
         "drawdown_circuit_pct": drawdown_circuit_pct if enable_risk_guard else None,
         "circuit_recovery_enabled": bool(enable_circuit_recovery) if enable_risk_guard else False,
         "circuit_cooldown_steps": long_dd_guard.cooldown_steps if (enable_risk_guard and enable_circuit_recovery) else None,
@@ -1242,6 +1265,8 @@ def evaluate_long_history(
                 prev_close=bar[5],
                 code=code,
                 name=_trade_name(names, e_ms, code),
+                list_date=_extract_list_date(names, code),
+                trade_date=e_ymd,
             )
             if not can_sell:
                 if "跌停" in block_reason:
@@ -1253,7 +1278,7 @@ def evaluate_long_history(
             pos = holdings.pop(code)
             shares = int(pos["shares"])
             gross = round(open_p * shares, 2)
-            fee = _sell_fee(gross)
+            fee = _sell_fee(gross, trade_date_ymd=e_ymd, code=code)
             net_in = round(gross - fee, 2)
             pnl = round(net_in - pos["cost"] * shares, 2)
             cash = round(cash + net_in, 2)
@@ -1302,6 +1327,8 @@ def evaluate_long_history(
                     prev_close=bar[5],
                     code=code,
                     name=_trade_name(names, e_ms, code),
+                    list_date=_extract_list_date(names, code),
+                    trade_date=e_ymd,
                 )
                 if not can_buy:
                     if "涨停" in block_reason:
@@ -1334,13 +1361,13 @@ def evaluate_long_history(
                 if shares < LOT_SIZE:
                     continue
                 gross = round(open_p * shares, 2)
-                fee = _buy_fee(gross)
+                fee = _buy_fee(gross, trade_date_ymd=e_ymd, code=code)
                 if gross + fee > cash:
                     shares -= LOT_SIZE
                     if shares < LOT_SIZE:
                         continue
                     gross = round(open_p * shares, 2)
-                    fee = _buy_fee(gross)
+                    fee = _buy_fee(gross, trade_date_ymd=e_ymd, code=code)
                 cash = round(cash - gross - fee, 2)
                 day_buys += 1
                 if enable_risk_guard:

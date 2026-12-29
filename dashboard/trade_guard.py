@@ -11,7 +11,27 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Mapping, Sequence
+
+SH_TZ = timezone(timedelta(hours=8))
+
+COMMISSION_RATE = 0.00025
+MIN_COMMISSION = 5.0
+TRANSFER_FEE_RATE = 0.00001
+STAMP_TAX_CUTOFF_YMD = "2023-08-28"
+STAMP_TAX_RATE_LEGACY = 0.001
+STAMP_TAX_RATE_CURRENT = 0.0005
+DEFAULT_SLIPPAGE_BPS = 10.0
+IPO_NO_LIMIT_DAYS = 5
+
+_DEC_TWO = Decimal("0.01")
+_DEC_COMM_RATE = Decimal("0.00025")
+_DEC_MIN_COMM = Decimal("5.00")
+_DEC_TRANSFER_RATE = Decimal("0.00001")
+_DEC_STAMP_LEGACY = Decimal("0.001")
+_DEC_STAMP_CURRENT = Decimal("0.0005")
 
 
 def _to_float(value: Any) -> float | None:
@@ -19,6 +39,135 @@ def _to_float(value: Any) -> float | None:
         return None
     val = float(value)
     return val if math.isfinite(val) else None
+
+
+def _round_money(val: Decimal) -> Decimal:
+    return val.quantize(_DEC_TWO, rounding=ROUND_HALF_UP)
+
+
+def _normalize_ymd(raw: Any) -> str | None:
+    """将日期字符串、date/datetime 或毫秒时间戳归一化为 YYYY-MM-DD。"""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, datetime):
+        dt = raw.astimezone(SH_TZ) if raw.tzinfo else raw
+        return dt.strftime("%Y-%m-%d")
+    if isinstance(raw, date):
+        return raw.isoformat()
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val) or val <= 0:
+            return None
+        sec = val / 1000.0 if val >= 1e11 else val
+        try:
+            return datetime.fromtimestamp(sec, tz=SH_TZ).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(raw, str):
+        text = raw.strip().replace("/", "-")
+        if len(text) == 8 and text.isdigit():
+            text = f"{text[:4]}-{text[4:6]}-{text[6:8]}"
+        if len(text) >= 10:
+            cand = text[:10]
+            try:
+                return date.fromisoformat(cand).isoformat()
+            except ValueError:
+                return None
+    return None
+
+
+def calc_ashare_fees(
+    side: str,
+    gross: float | int | Decimal,
+    trade_date_ymd: str | None = None,
+    code: str = "",
+) -> dict[str, float]:
+    """统一 A 股交易费用计算：佣金万 2.5（最低 5 元）、双边过户费 0.001%、分段卖出印花税。
+
+    印花税按 2023-08-28 分段：
+    - trade_date_ymd < "2023-08-28"：0.1%（千一）
+    - trade_date_ymd >= "2023-08-28" 或未传：0.05%（万五）
+    """
+    del code  # 保留 code 参数供未来分市场费率扩展
+    clean_side = str(side or "").strip().lower()
+    if clean_side not in ("buy", "sell"):
+        raise ValueError("交易方向必须为 buy 或 sell")
+    if isinstance(gross, bool):
+        raise ValueError("成交金额必须为有效数值")
+    gross_dec = gross if isinstance(gross, Decimal) else Decimal(str(gross))
+    if not gross_dec.is_finite() or gross_dec < 0:
+        raise ValueError("成交金额必须为非负有限数")
+    if gross_dec == 0:
+        return {"commission": 0.0, "stamp_tax": 0.0, "transfer_fee": 0.0, "total": 0.0}
+
+    commission = _round_money(gross_dec * _DEC_COMM_RATE)
+    if commission < _DEC_MIN_COMM:
+        commission = _DEC_MIN_COMM
+    transfer_fee = _round_money(gross_dec * _DEC_TRANSFER_RATE)
+
+    if clean_side == "sell":
+        ymd = _normalize_ymd(trade_date_ymd)
+        stamp_rate = _DEC_STAMP_LEGACY if (ymd is not None and ymd < STAMP_TAX_CUTOFF_YMD) else _DEC_STAMP_CURRENT
+        stamp_tax = _round_money(gross_dec * stamp_rate)
+    else:
+        stamp_tax = Decimal("0.00")
+
+    total = _round_money(commission + stamp_tax + transfer_fee)
+    return {
+        "commission": float(commission),
+        "stamp_tax": float(stamp_tax),
+        "transfer_fee": float(transfer_fee),
+        "total": float(total),
+    }
+
+
+def calc_ashare_total_fee(
+    side: str,
+    gross: float | int | Decimal,
+    trade_date_ymd: str | None = None,
+    code: str = "",
+) -> float:
+    """返回 A 股单笔交易总费用（佣金 + 过户费 + 分段印花税）。"""
+    return calc_ashare_fees(side, gross, trade_date_ymd=trade_date_ymd, code=code)["total"]
+
+
+def _business_days_inclusive(start_d: date, end_d: date) -> int:
+    """计算 [start_d, end_d] 内的工作日数量（含起止日），用作无交易日历时的近似交易日数。"""
+    if end_d < start_d:
+        return 0
+    total_days = (end_d - start_d).days + 1
+    full_weeks, rem = divmod(total_days, 7)
+    bd = full_weeks * 5
+    start_wd = start_d.weekday()
+    for i in range(rem):
+        if (start_wd + i) % 7 < 5:
+            bd += 1
+    return bd
+
+
+def is_ipo_no_limit(
+    *,
+    list_date: Any = None,
+    trade_date: Any = None,
+    trading_days_since_list: int | None = None,
+) -> bool:
+    """判断标的当日是否处于新股上市前 5 个交易日无涨跌幅限制豁免期。"""
+    if trading_days_since_list is not None and not isinstance(trading_days_since_list, bool):
+        days = int(trading_days_since_list)
+        return 0 <= days <= IPO_NO_LIMIT_DAYS
+    list_ymd = _normalize_ymd(list_date)
+    trade_ymd = _normalize_ymd(trade_date)
+    if not list_ymd or not trade_ymd:
+        return False
+    if trade_ymd < list_ymd:
+        return False
+    start_d = date.fromisoformat(list_ymd)
+    end_d = date.fromisoformat(trade_ymd)
+    # 快速路径：自然日差超过 18 天必然已过前 5 个交易日
+    if (end_d - start_d).days > 18:
+        return False
+    bd = _business_days_inclusive(start_d, end_d)
+    return 1 <= bd <= IPO_NO_LIMIT_DAYS
 
 
 def limit_ratio_for_code(code: str, name: str = "") -> float:
@@ -45,15 +194,21 @@ def is_one_word_limit_up(
     prev_close: float | None,
     code: str,
     name: str = "",
+    *,
+    list_date: Any = None,
+    trade_date: Any = None,
+    trading_days_since_list: int | None = None,
 ) -> bool:
     """判断当日是否开盘一字涨停封死（RQAlpha 买单无法成交边界）。"""
     if prev_close is None or prev_close <= 0 or open_price <= 0:
         return False
+    if is_ipo_no_limit(list_date=list_date, trade_date=trade_date, trading_days_since_list=trading_days_since_list):
+        return False
     ratio = limit_ratio_for_code(code, name)
     limit_up = prev_close * (1.0 + ratio)
-    tol = max(0.015, prev_close * 0.002)
+    tol = prev_close * 0.002
     locked_at_open = low_price >= limit_up - tol and open_price >= limit_up - tol
-    tiny_range = (high_price - low_price) <= max(0.01, open_price * 0.001)
+    tiny_range = (high_price - low_price) <= open_price * 0.001
     return locked_at_open and tiny_range
 
 
@@ -64,15 +219,21 @@ def is_one_word_limit_down(
     prev_close: float | None,
     code: str,
     name: str = "",
+    *,
+    list_date: Any = None,
+    trade_date: Any = None,
+    trading_days_since_list: int | None = None,
 ) -> bool:
     """判断当日是否开盘一字跌停封死（RQAlpha 卖单无法成交边界）。"""
     if prev_close is None or prev_close <= 0 or open_price <= 0:
         return False
+    if is_ipo_no_limit(list_date=list_date, trade_date=trade_date, trading_days_since_list=trading_days_since_list):
+        return False
     ratio = limit_ratio_for_code(code, name)
     limit_down = prev_close * (1.0 - ratio)
-    tol = max(0.015, prev_close * 0.002)
+    tol = prev_close * 0.002
     locked_at_open = high_price <= limit_down + tol and open_price <= limit_down + tol
-    tiny_range = (high_price - low_price) <= max(0.01, open_price * 0.001)
+    tiny_range = (high_price - low_price) <= open_price * 0.001
     return locked_at_open and tiny_range
 
 
@@ -81,13 +242,19 @@ def is_open_limit_up(
     prev_close: float | None,
     code: str,
     name: str = "",
+    *,
+    list_date: Any = None,
+    trade_date: Any = None,
+    trading_days_since_list: int | None = None,
 ) -> bool:
     """判断开盘价是否处于涨停封板（仅使用开盘已知信息，禁止用日内高低点预判开板）。"""
     if prev_close is None or prev_close <= 0 or open_price <= 0:
         return False
+    if is_ipo_no_limit(list_date=list_date, trade_date=trade_date, trading_days_since_list=trading_days_since_list):
+        return False
     ratio = limit_ratio_for_code(code, name)
     limit_up = prev_close * (1.0 + ratio)
-    tol = max(0.015, prev_close * 0.002)
+    tol = prev_close * 0.002
     return open_price >= limit_up - tol
 
 
@@ -96,13 +263,19 @@ def is_open_limit_down(
     prev_close: float | None,
     code: str,
     name: str = "",
+    *,
+    list_date: Any = None,
+    trade_date: Any = None,
+    trading_days_since_list: int | None = None,
 ) -> bool:
     """判断开盘价是否处于跌停封板（仅使用开盘已知信息，禁止用日内高低点预判开板）。"""
     if prev_close is None or prev_close <= 0 or open_price <= 0:
         return False
+    if is_ipo_no_limit(list_date=list_date, trade_date=trade_date, trading_days_since_list=trading_days_since_list):
+        return False
     ratio = limit_ratio_for_code(code, name)
     limit_down = prev_close * (1.0 - ratio)
-    tol = max(0.015, prev_close * 0.002)
+    tol = prev_close * 0.002
     return open_price <= limit_down + tol
 
 
@@ -114,6 +287,9 @@ def check_open_execution(
     prev_close: Any,
     code: str,
     name: str = "",
+    list_date: Any = None,
+    trade_date: Any = None,
+    trading_days_since_list: int | None = None,
 ) -> tuple[bool, str]:
     """开盘撮合边界检查：仅用开盘已知信息检查停牌无量、开盘涨停买与开盘跌停卖。"""
     vol = _to_float(volume)
@@ -122,9 +298,25 @@ def check_open_execution(
 
     if vol is None or vol <= 0 or op is None or op <= 0:
         return False, "停牌或无有效成交量"
-    if side == "buy" and is_open_limit_up(op, pc, code, name):
+    if side == "buy" and is_open_limit_up(
+        op,
+        pc,
+        code,
+        name,
+        list_date=list_date,
+        trade_date=trade_date,
+        trading_days_since_list=trading_days_since_list,
+    ):
         return False, "开盘涨停封板，无法买入成交"
-    if side == "sell" and is_open_limit_down(op, pc, code, name):
+    if side == "sell" and is_open_limit_down(
+        op,
+        pc,
+        code,
+        name,
+        list_date=list_date,
+        trade_date=trade_date,
+        trading_days_since_list=trading_days_since_list,
+    ):
         return False, "开盘跌停封板，无法卖出成交"
     return True, ""
 
@@ -139,6 +331,9 @@ def check_bar_execution(
     prev_close: Any,
     code: str,
     name: str = "",
+    list_date: Any = None,
+    trade_date: Any = None,
+    trading_days_since_list: int | None = None,
 ) -> tuple[bool, str]:
     """RQAlpha 风格拟真撮合边界检查：停牌无量、一字涨停买、一字跌停卖。"""
     vol = _to_float(volume)
@@ -154,9 +349,29 @@ def check_bar_execution(
     if lp is None or lp <= 0:
         lp = op
 
-    if side == "buy" and is_one_word_limit_up(op, hp, lp, pc, code, name):
+    if side == "buy" and is_one_word_limit_up(
+        op,
+        hp,
+        lp,
+        pc,
+        code,
+        name,
+        list_date=list_date,
+        trade_date=trade_date,
+        trading_days_since_list=trading_days_since_list,
+    ):
         return False, "一字涨停封板，无法买入成交"
-    if side == "sell" and is_one_word_limit_down(op, hp, lp, pc, code, name):
+    if side == "sell" and is_one_word_limit_down(
+        op,
+        hp,
+        lp,
+        pc,
+        code,
+        name,
+        list_date=list_date,
+        trade_date=trade_date,
+        trading_days_since_list=trading_days_since_list,
+    ):
         return False, "一字跌停封板，无法卖出成交"
     return True, ""
 

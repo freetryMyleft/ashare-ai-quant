@@ -43,11 +43,17 @@ _STRATEGY_LABELS = {
 
 INITIAL_CASH = 100_000.0
 MAX_POSITION_WEIGHT = 0.20
+CPR_RISK_RATIO = 0.02
+CPR_MAX_SINGLE_WEIGHT = 0.30
+MIN_CPR_ORDER_AMOUNT = 2500.0
+VALID_SIZING_MODES = ("fixed_weight", "cpr_risk")
 LOT_SIZE = 100
 
-COMMISSION_RATE = 0.00025
-MIN_COMMISSION = 5.0
-STAMP_TAX_RATE = 0.0005
+COMMISSION_RATE = trade_guard.COMMISSION_RATE
+MIN_COMMISSION = trade_guard.MIN_COMMISSION
+STAMP_TAX_RATE = trade_guard.STAMP_TAX_RATE_CURRENT
+TRANSFER_FEE_RATE = trade_guard.TRANSFER_FEE_RATE
+DEFAULT_SLIPPAGE_BPS = trade_guard.DEFAULT_SLIPPAGE_BPS
 
 _EPS = 1e-9
 _DEFAULT_EVALUATE = pick_strategy.evaluate
@@ -90,6 +96,7 @@ class _Position:
     shares: int
     buy_cost: float
     last_close: float
+    partial_taken: bool = False
 
 
 @dataclass(slots=True)
@@ -112,12 +119,22 @@ class _Portfolio:
     year_trades: int = 0
     annual: list[dict[str, Any]] = field(default_factory=list)
     extra_cost_rate: float = 0.0
+    slippage_bps: float = DEFAULT_SLIPPAGE_BPS
+    sizing_mode: str = "fixed_weight"
+    partial_take_profit: bool = False
     # PIT 逐日简称查询 name_at(day_ms, code)；返回 None 表示当日不在股票池。未提供时沿用信号内静态简称。
     name_at: Any = None
+    # 可选上市日期查询 list_date_at(code) -> "YYYY-MM-DD" | None，用于新股首 5 日无涨跌幅豁免。
+    list_date_at: Any = None
     # 退市最后可交易日 {code: ms}，用于零回收核销停牌退市持仓。
     exits: dict[str, int] = field(default_factory=dict)
     writeoff_count: int = 0
     writeoff_amount: float = 0.0
+
+    def _list_date(self, code: str) -> str | None:
+        if callable(self.list_date_at):
+            return self.list_date_at(code)
+        return None
 
     def _day_name(self, day_ms: int, code: str, fallback: str) -> str | None:
         """当日有效简称；无 PIT 查询时返回 fallback，PIT 查询为 None 时返回 None。"""
@@ -203,8 +220,9 @@ class _Portfolio:
         if self.pending_signals:
             current_equity = self.cash + sum(p.shares * p.last_close for p in self.positions.values())
             day_buys = 0
+            max_single_pct = (CPR_MAX_SINGLE_WEIGHT * 100.0) if self.sizing_mode == "cpr_risk" else 25.0
             risk_limits = trade_guard.RiskLimits(
-                max_single_position_pct=25.0,
+                max_single_position_pct=max_single_pct,
                 max_sector_positions=0,
                 max_daily_buys=DAILY_TOP_K,
                 drawdown_scale_pct=15.0,
@@ -243,31 +261,31 @@ class _Portfolio:
                 if o > entry or h < entry:
                     continue
 
+                # 统一仅使用开盘已知信息检查停牌/涨停封板，消除用全天 high/low 判定一字板的前视偏差
                 prev_c = _extract_prev_close(stock, day_ms)
-                if o >= entry - _EPS:
-                    can_buy, _ = trade_guard.check_open_execution(
-                        side="buy",
-                        open_price=o,
-                        volume=v,
-                        prev_close=prev_c,
-                        code=code,
-                        name=sig_name,
-                    )
-                else:
-                    can_buy, _ = trade_guard.check_bar_execution(
-                        side="buy",
-                        open_price=o,
-                        high_price=h,
-                        low_price=l,
-                        volume=v,
-                        prev_close=prev_c,
-                        code=code,
-                        name=sig_name,
-                    )
+                can_buy, _ = trade_guard.check_open_execution(
+                    side="buy",
+                    open_price=o,
+                    volume=v,
+                    prev_close=prev_c,
+                    code=code,
+                    name=sig_name,
+                    list_date=self._list_date(code),
+                    trade_date=day_str,
+                )
                 if not can_buy:
                     continue
 
-                budget = min(self.cash, current_equity * MAX_POSITION_WEIGHT)
+                fill_entry = _round2(trade_guard.apply_slippage(entry, "buy", self.slippage_bps))
+                if self.sizing_mode == "cpr_risk":
+                    risk_per_share = fill_entry - stop
+                    if risk_per_share <= 0:
+                        continue
+                    risk_budget = current_equity * CPR_RISK_RATIO
+                    risk_amount = (risk_budget / risk_per_share) * fill_entry
+                    budget = min(self.cash, current_equity * CPR_MAX_SINGLE_WEIGHT, risk_amount)
+                else:
+                    budget = min(self.cash, current_equity * MAX_POSITION_WEIGHT)
                 gate = trade_guard.evaluate_pre_trade_risk(
                     code=code,
                     planned_amount=budget,
@@ -279,8 +297,17 @@ class _Portfolio:
                 if not gate["allowed"]:
                     continue
                 budget *= min(gate["scale_factor"],self.circuit.position_scale_cap or 1.0)
-                shares, buy_cost = _calc_buy_shares(budget, self.cash, entry, self.extra_cost_rate)
+                shares, buy_cost = _calc_buy_shares(
+                    budget,
+                    self.cash,
+                    fill_entry,
+                    self.extra_cost_rate,
+                    trade_date_ymd=day_str,
+                    code=code,
+                )
                 if shares <= 0:
+                    continue
+                if self.sizing_mode == "cpr_risk" and (shares * fill_entry) < MIN_CPR_ORDER_AMOUNT:
                     continue
 
                 day_buys += 1
@@ -295,12 +322,13 @@ class _Portfolio:
                     entry_date=day_str,
                     entry_idx=day_idx,
                     max_exit_idx=sig_idx + HOLD_HORIZON_DAYS,
-                    entry=_round2(entry),
+                    entry=fill_entry,
                     stop=_round2(stop),
                     target=_round2(target),
                     shares=shares,
                     buy_cost=buy_cost,
                     last_close=c,
+                    partial_taken=False,
                 )
             self.pending_signals = []
 
@@ -318,85 +346,78 @@ class _Portfolio:
             else:
                 continue
 
-            # T+1 限制与涨跌停/停牌限制：开盘退出仅按开盘已知信息检查，非开盘退出保留全天一字跌停检查
+            # T+1 限制与涨跌停/停牌限制：统一仅按开盘已知信息检查跌停/停牌，杜绝全天 high/low 前视
             if pos.entry_idx >= day_idx:
                 continue
             prev_c = _extract_prev_close(stock, day_ms) if stock is not None else None
             pos_name = self._day_name(day_ms, code, pos.name) or pos.name
+            can_sell_open, _ = trade_guard.check_open_execution(
+                side="sell",
+                open_price=o,
+                volume=v,
+                prev_close=prev_c,
+                code=code,
+                name=pos_name,
+                list_date=self._list_date(code),
+                trade_date=day_str,
+            )
+            if not can_sell_open:
+                continue
 
             if o <= pos.stop:
-                can_sell_open, _ = trade_guard.check_open_execution(
-                    side="sell",
-                    open_price=o,
-                    volume=v,
-                    prev_close=prev_c,
-                    code=code,
-                    name=pos_name,
-                )
-                if can_sell_open:
-                    to_close.append((code, o, "gap_stop"))
-            elif o >= pos.target:
-                can_sell_open, _ = trade_guard.check_open_execution(
-                    side="sell",
-                    open_price=o,
-                    volume=v,
-                    prev_close=prev_c,
-                    code=code,
-                    name=pos_name,
-                )
-                if can_sell_open:
-                    to_close.append((code, o, "take_profit"))
+                to_close.append((code, o, "gap_stop"))
+            elif o >= pos.target and (not pos.partial_taken or not self.partial_take_profit):
+                to_close.append((code, o, "take_profit"))
             elif l <= pos.stop:
-                # 同日双触止损与止盈时优先止损（非开盘成交，保留盘中/全天检查）
-                can_sell_bar, _ = trade_guard.check_bar_execution(
-                    side="sell",
-                    open_price=o,
-                    high_price=h,
-                    low_price=l,
-                    volume=v,
-                    prev_close=prev_c,
-                    code=code,
-                    name=pos_name,
-                )
-                if can_sell_bar:
-                    to_close.append((code, pos.stop, "stop_loss"))
-            elif h >= pos.target:
-                can_sell_bar, _ = trade_guard.check_bar_execution(
-                    side="sell",
-                    open_price=o,
-                    high_price=h,
-                    low_price=l,
-                    volume=v,
-                    prev_close=prev_c,
-                    code=code,
-                    name=pos_name,
-                )
-                if can_sell_bar:
-                    to_close.append((code, pos.target, "take_profit"))
+                # 同日双触止损与止盈时优先止损
+                to_close.append((code, pos.stop, "stop_loss"))
+            elif h >= pos.target and (not pos.partial_taken or not self.partial_take_profit):
+                to_close.append((code, pos.target, "take_profit"))
             elif day_idx >= pos.max_exit_idx:
-                can_sell_bar, _ = trade_guard.check_bar_execution(
-                    side="sell",
-                    open_price=o,
-                    high_price=h,
-                    low_price=l,
-                    volume=v,
-                    prev_close=prev_c,
-                    code=code,
-                    name=pos_name,
-                )
-                if can_sell_bar:
-                    to_close.append((code, c, "time_exit"))
+                to_close.append((code, c, "time_exit"))
 
         for code, exit_price, exit_reason in to_close:
-            pos = self.positions.pop(code)
-            exit_px = _round2(exit_price)
-            sell_notional = pos.shares * exit_px
-            sell_fee = _sell_fee(sell_notional) + _round2(sell_notional * self.extra_cost_rate)
+            pos = self.positions.get(code)
+            if pos is None:
+                continue
+            raw_exit_px = trade_guard.apply_slippage(exit_price, "sell", self.slippage_bps)
+            exit_px = _round2(raw_exit_px)
+
+            do_partial = False
+            sell_shares = pos.shares
+            if self.partial_take_profit and exit_reason == "take_profit" and not pos.partial_taken:
+                half_shares = (pos.shares // LOT_SIZE // 2) * LOT_SIZE
+                if LOT_SIZE <= half_shares < pos.shares:
+                    do_partial = True
+                    sell_shares = half_shares
+
+            recorded_stop = pos.stop
+            if do_partial:
+                alloc_buy_cost = _round2(pos.buy_cost * (sell_shares / pos.shares))
+                rem_shares = pos.shares - sell_shares
+                rem_buy_cost = _round2(pos.buy_cost - alloc_buy_cost)
+                pos.shares = rem_shares
+                pos.buy_cost = rem_buy_cost
+                # 剩余仓位止损上移至每股含费成本价保护（不低于原止损）
+                breakeven_stop = _round2(rem_buy_cost / rem_shares)
+                if breakeven_stop > pos.stop:
+                    pos.stop = breakeven_stop
+                pos.partial_taken = True
+                actual_reason = "partial_take_profit"
+            else:
+                self.positions.pop(code, None)
+                alloc_buy_cost = pos.buy_cost
+                actual_reason = exit_reason
+
+            sell_notional = sell_shares * exit_px
+            sell_fee = _sell_fee(sell_notional, trade_date_ymd=day_str, code=code) + _round2(
+                sell_notional * self.extra_cost_rate
+            )
             sell_net = _round2(sell_notional - sell_fee)
             self.cash = _round2(self.cash + sell_net)
             self.year_trades += 1
 
-            trade_ret_pct = _round2((sell_net - pos.buy_cost) / pos.buy_cost * 100.0)
+            trade_ret_pct = _round2((sell_net - alloc_buy_cost) / alloc_buy_cost * 100.0)
             self.closed_trades.append(
                 {
                     "code": pos.code,
@@ -406,13 +427,13 @@ class _Portfolio:
                     "entry_date": pos.entry_date,
                     "exit_date": day_str,
                     "entry": pos.entry,
-                    "stop": pos.stop,
+                    "stop": recorded_stop,
                     "target": pos.target,
                     "exit": exit_px,
-                    "shares": pos.shares,
-                    "fees": _round2(pos.buy_cost - pos.shares * pos.entry + sell_fee),
-                    "net_pnl": _round2(sell_net - pos.buy_cost),
-                    "exit_reason": exit_reason,
+                    "shares": sell_shares,
+                    "fees": _round2(alloc_buy_cost - sell_shares * pos.entry + sell_fee),
+                    "net_pnl": _round2(sell_net - alloc_buy_cost),
+                    "exit_reason": actual_reason,
                     "return_pct": trade_ret_pct,
                     "reason": pos.reason,
                 }
@@ -510,14 +531,12 @@ def _round2(value: float) -> float:
     return round(float(value), 2)
 
 
-def _buy_fee(notional: float) -> float:
-    return max(MIN_COMMISSION, _round2(notional * COMMISSION_RATE))
+def _buy_fee(notional: float, trade_date_ymd: str | None = None, code: str = "") -> float:
+    return trade_guard.calc_ashare_total_fee("buy", notional, trade_date_ymd=trade_date_ymd, code=code)
 
 
-def _sell_fee(notional: float) -> float:
-    commission = max(MIN_COMMISSION, _round2(notional * COMMISSION_RATE))
-    stamp_tax = _round2(notional * STAMP_TAX_RATE)
-    return _round2(commission + stamp_tax)
+def _sell_fee(notional: float, trade_date_ymd: str | None = None, code: str = "") -> float:
+    return trade_guard.calc_ashare_total_fee("sell", notional, trade_date_ymd=trade_date_ymd, code=code)
 
 
 def _find_bar_window_bounds(
@@ -865,8 +884,16 @@ def _extract_prev_close(stock: _PreparedStock, date_ms: int) -> float | None:
     return float(pc) if pc > 0 else None
 
 
-def _calc_buy_shares(budget: float, cash: float, entry: float, extra_cost_rate: float = 0.0) -> tuple[int, float]:
-    """按 100 股整数倍计算可买股数与含佣金总成本，严格不超过预算与可用现金。"""
+def _calc_buy_shares(
+    budget: float,
+    cash: float,
+    entry: float,
+    extra_cost_rate: float = 0.0,
+    *,
+    trade_date_ymd: str | None = None,
+    code: str = "",
+) -> tuple[int, float]:
+    """按 100 股整数倍计算可买股数与含费用总成本，严格不超过预算与可用现金。"""
     cap = min(budget, cash)
     if cap <= MIN_COMMISSION or entry <= 0:
         return 0, 0.0
@@ -875,7 +902,11 @@ def _calc_buy_shares(budget: float, cash: float, entry: float, extra_cost_rate: 
     while lots > 0:
         shares = lots * LOT_SIZE
         notional = shares * entry
-        total_cost = _round2(notional + _buy_fee(notional) + _round2(notional * extra_cost_rate))
+        total_cost = _round2(
+            notional
+            + _buy_fee(notional, trade_date_ymd=trade_date_ymd, code=code)
+            + _round2(notional * extra_cost_rate)
+        )
         if total_cost <= cap + 1e-9:
             return shares, total_cost
         lots -= 1
@@ -902,7 +933,7 @@ def _build_assumptions(*, strategy: str = "all", start_ms: int | None = None) ->
         "仅在信号次日检查入场条件：次日开盘价 <= 触发价且盘中最高价 >= 触发价时按触发价成交；若次日向上跳空、停牌无量或开盘涨停封板则放弃；开盘止损/止盈遇开盘跌停或停牌顺延，非开盘卖出遇一字跌停顺延至下一可成交交易日。",
         "严格执行 A 股 T+1 制度（买入当日不可卖出），单票不重复建仓；各策略独立核算初始资金 10 万元，单笔目标仓位不超过当前组合总权益的 20% 且不超过可用现金，按 100 股整数倍买入，并在组合回撤 >= 15% 时自动减半仓、>= 25% 触发事前风控暂停新开仓。",
         "退出判定按优先级执行：跳空低开至止损位及以下按开盘价止损（gap_stop）；盘中同时触及止损与止盈时优先按止损价止损（stop_loss）；未触止损且触及止盈位按止盈价卖出（跳空高开越过止盈位按开盘价，take_profit）；持有至信号后第 10 个交易日收盘仍未触发则按当日收盘价退出（time_exit）。",
-        "交易成本按双边佣金万分之 2.5（单笔最低 5 元）与卖出印花税万分之 5 计提；组合净值、最大回撤及分年度 annual 收益均按日收盘持仓盯市计算（按东八区日历年，以上年末总权益为次年基数，trades 按平仓年份统计），无有效数据或无成交时统计指标返回 null 不伪造。",
+        "交易成本按双边佣金万分之 2.5（单笔最低 5 元）、双边过户费 0.001%、卖出印花税（2023-08-28 前 0.1%，此后 0.05%）及默认单边滑点 10 bps 计提；组合净值、最大回撤及分年度 annual 收益均按日收盘持仓盯市计算（按东八区日历年，以上年末总权益为次年基数，trades 按平仓年份统计），无有效数据或无成交时统计指标返回 null 不伪造。",
     ]
 
 
@@ -949,7 +980,12 @@ def _run_backtest(
     *,
     start_ms: int | None,
     strategies: tuple[str, ...],
+    slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    sizing_mode: str = "fixed_weight",
+    partial_take_profit: bool = False,
 ) -> dict[str, dict[str, Any]]:
+    if sizing_mode not in VALID_SIZING_MODES:
+        raise ValueError(f"Unsupported sizing_mode {sizing_mode!r}; expected one of {VALID_SIZING_MODES}")
     valid_start_ms: int | None = None
     if start_ms is not None:
         valid_start_ms = _to_valid_date_ms(start_ms)
@@ -1002,7 +1038,26 @@ def _run_backtest(
     date_strs = [_ms_to_ymd(ms) for ms in date_list]
     date_years = [int(s[:4]) for s in date_strs]
 
-    portfolios = {s: _Portfolio(strategy=s) for s in strategies}
+    members_map = getattr(names, "members", None)
+    def _list_date_lookup(code: str) -> str | None:
+        if not isinstance(members_map, Mapping):
+            return None
+        rec = members_map.get(code)
+        if isinstance(rec, Sequence) and not isinstance(rec, (str, bytes)) and len(rec) >= 2:
+            val = rec[1]
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return None
+    portfolios = {
+        s: _Portfolio(
+            strategy=s,
+            slippage_bps=slippage_bps,
+            sizing_mode=sizing_mode,
+            partial_take_profit=partial_take_profit,
+            list_date_at=_list_date_lookup if isinstance(members_map, Mapping) else None,
+        )
+        for s in strategies
+    }
     want_all = "all" in portfolios
     want_breakout = "breakout" in portfolios
     want_pullback = "pullback" in portfolios
@@ -1081,6 +1136,9 @@ def backtest(
     *,
     start_ms: int | None = None,
     strategy: str = "all",
+    slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    sizing_mode: str = "fixed_weight",
+    partial_take_profit: bool = False,
 ) -> dict[str, Any]:
     """执行历史形态策略滚动回放并返回汇总统计、逐笔成交、年度盯市与假设说明。"""
     clean_strategy = _validate_strategy(strategy)
@@ -1090,6 +1148,9 @@ def backtest(
         dates,
         start_ms=start_ms,
         strategies=(clean_strategy,),
+        slippage_bps=slippage_bps,
+        sizing_mode=sizing_mode,
+        partial_take_profit=partial_take_profit,
     )
     return results[clean_strategy]
 
@@ -1099,6 +1160,10 @@ def backtest_all(
     names: Mapping[str, str] | None,
     dates: Sequence[int] | None,
     start_ms: int | None = None,
+    *,
+    slippage_bps: float = DEFAULT_SLIPPAGE_BPS,
+    sizing_mode: str = "fixed_weight",
+    partial_take_profit: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """共享单次信号扫描，同时返回 all / breakout / pullback 三种策略的独立回放结果。"""
     return _run_backtest(
@@ -1107,4 +1172,7 @@ def backtest_all(
         dates,
         start_ms=start_ms,
         strategies=VALID_STRATEGIES,
+        slippage_bps=slippage_bps,
+        sizing_mode=sizing_mode,
+        partial_take_profit=partial_take_profit,
     )

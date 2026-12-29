@@ -12,7 +12,7 @@ else:
     import qlib_factors as q
 
 
-def features(a):
+def features(a, amount=None):
     o,c,h,l,v = a.T
     n = len(c)
     scores = np.full(n,np.nan)
@@ -45,7 +45,12 @@ def features(a):
              -.05*np.tanh((position-.5)/.35)
              -.03*np.tanh((upper-.25)/.20))
         vol[20:] = windows(np.diff(c)/c[:-1],20).std(1)
-        liquidity = w(c*v,5).sum(1)/np.maximum(1,w(v>0,5).sum(1))
+        if amount is not None:
+            amt = np.asarray(amount, float)
+            turn = np.where(np.isfinite(amt) & (amt > 0), amt, c * v)
+        else:
+            turn = c * v
+        liquidity = w(turn,5).sum(1)/np.maximum(1,w(v>0,5).sum(1))
         ok = (v[20:]>0)&(last>=q.DEFAULT_MIN_PRICE)&(liquidity>=q.DEFAULT_MIN_AVG_TURNOVER)
         scores[20:] = np.where(ok,np.round(50+48*np.tanh(z*1.45),3),np.nan)
     scores[:q.MIN_BARS-1] = np.nan
@@ -83,9 +88,10 @@ def prepare(paths,names,calendar,progress):
             i = idx[code]
             days = [dates[r["date_ms"]] for r in rows]
             a = np.array([[r.get(k) for k in ("open_price","close_price","high_price","low_price","volume")] for r in rows],float)
+            amt = np.array([float(r["amount"]) if (r.get("amount") is not None and not isinstance(r.get("amount"), bool)) else np.nan for r in rows], float)
             prices[days,i,:5] = a
             prices[days[1:],i,5] = a[:-1,1]
-            s,v,b = features(a)
+            s,v,b = features(a, amount=amt)
             default = getattr(names,"current",names).get(code)
             if snapshots or compiled:
                 allowed = np.full(len(days), eligible(default))

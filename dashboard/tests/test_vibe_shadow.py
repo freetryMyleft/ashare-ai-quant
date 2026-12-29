@@ -113,13 +113,13 @@ class VibeShadowTests(unittest.TestCase):
             trades = raw_account["trades"]
 
         res = replay(trades, 10)  # 10 bps = 0.1%
-        # 买入 10000 -> extra 10.00, 费用 5.00
-        # 卖出 11000 -> extra 11.00, 费用 5.00 + 5.50 = 10.50
+        # 买入 10000 -> extra 10.00, 费用 5.00 + 过户费 0.10 = 5.10
+        # 卖出 11000 -> extra 11.00, 费用 5.00 + 5.50 + 过户费 0.11 = 10.61
         self.assertEqual(res["count"], 2)
         self.assertEqual(res["gross"], 21000.0)
-        self.assertEqual(res["fees"], 15.5)
+        self.assertEqual(res["fees"], 15.71)
         self.assertEqual(res["extra"], 21.0)
-        self.assertEqual(res["shadow_fees"], 36.5)
+        self.assertEqual(res["shadow_fees"], 36.71)
         self.assertEqual(
             res["by_code"],
             [{"code": "600519.SH", "count": 2, "extra": 21.0}],

@@ -98,6 +98,19 @@ def _extract_exits(names: Any) -> dict[str, int]:
     return exits
 
 
+def _extract_list_date(names: Any, code: str) -> str | None:
+    """安全提取可选的 names.members[code][1] 上市日期（YYYY-MM-DD）。"""
+    members = getattr(names, "members", None)
+    if not isinstance(members, Mapping):
+        return None
+    rec = members.get(code)
+    if isinstance(rec, Sequence) and not isinstance(rec, (str, bytes)) and len(rec) >= 2:
+        val = rec[1]
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 def _bar_open_price(bar: Sequence[Any] | None) -> float | None:
     if not bar or len(bar) < 1:
         return None
@@ -190,7 +203,7 @@ def simulate(
     drawdown_circuit_pct: float = 20.0,
     drawdown_scale_pct: float = 12.0,
     max_daily_buys: int | None = None,
-    slippage_bps: float = 0.0,
+    slippage_bps: float = trade_guard.DEFAULT_SLIPPAGE_BPS,
     enable_circuit_recovery: bool = True,
     circuit_cooldown_steps: int = 3,
     circuit_probe_scale: float = 0.5,
@@ -365,6 +378,8 @@ def simulate(
             prev_close=bar[5],
             code=code,
             name=security_name(exec_ms, code),
+            list_date=_extract_list_date(names, code),
+            trade_date=exec_ymd,
         )
         if not can_sell:
             if "跌停" in block_reason:
@@ -380,7 +395,7 @@ def simulate(
             return False
 
         gross = round(open_p * qty, 2)
-        fee = qlib_factors._sell_fee(gross)
+        fee = qlib_factors._sell_fee(gross, trade_date_ymd=exec_ymd, code=code)
         net_in = round(gross - fee, 2)
         pnl = round(net_in - float(pos["cost"]) * qty, 2)
         cash = round(cash + net_in, 2)
@@ -533,6 +548,8 @@ def simulate(
                         prev_close=bar[5],
                         code=code,
                         name=security_name(d_ms, code),
+                        list_date=_extract_list_date(names, code),
+                        trade_date=d_ymd,
                     )
                     if not can_buy:
                         if "涨停" in block_reason:
@@ -594,13 +611,13 @@ def simulate(
                         continue
 
                     gross = round(open_p * shares, 2)
-                    fee = qlib_factors._buy_fee(gross)
+                    fee = qlib_factors._buy_fee(gross, trade_date_ymd=d_ymd, code=code)
                     if gross + fee > cash:
                         shares -= lot_size
                         if shares < lot_size:
                             continue
                         gross = round(open_p * shares, 2)
-                        fee = qlib_factors._buy_fee(gross)
+                        fee = qlib_factors._buy_fee(gross, trade_date_ymd=d_ymd, code=code)
                         if gross + fee > cash:
                             continue
 

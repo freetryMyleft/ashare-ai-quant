@@ -15,7 +15,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 SH_TZ = timezone(timedelta(hours=8))
-TRADING_DAYS_PER_YEAR = 252
+TRADING_DAYS_PER_YEAR = 242
 BENCHMARK_CODE = "000300.SH"
 DEFAULT_RF_ANNUAL = 0.02
 _EPS = 1e-12

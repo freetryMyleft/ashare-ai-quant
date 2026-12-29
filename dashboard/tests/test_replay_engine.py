@@ -331,7 +331,7 @@ class TestReplayEngine(unittest.TestCase):
             return None
 
         with mock.patch.object(pick_strategy, "evaluate", side_effect=fake_eval):
-            res = replay_engine.backtest(histories, names, dates)
+            res = replay_engine.backtest(histories, names, dates, slippage_bps=0.0)
 
         self.assertEqual(res["summary"]["trades"], 4)
         self.assertEqual(res["summary"]["win_rate"], 50.0)
@@ -365,22 +365,21 @@ class TestReplayEngine(unittest.TestCase):
         sig_ms = dates[sig_idx]
 
         # 初始资金 100,000，单票上限 20% = 20,000。
-        # entry = 10.0 -> 可买 1900 股（2000*10 + 5 = 20005 > 20000，故买 1900 股，成交额 19,000，买入佣金 5.0，总成本 19,005.0）
+        # entry = 10.0 -> 可买 1900 股（成交额 19,000，买入佣金 5.0 + 过户费 0.19 = 5.19，总成本 19,005.19）
         bars = _make_flat_history(dates, 10.0)
-        # d+1 买入，收盘 10.0 -> 权益 100,000 - 19,005 + 19,000 = 99,995
+        # d+1 买入，收盘 10.0 -> 权益 100,000 - 19,005.19 + 19,000 = 99,994.81
         bars[sig_idx + 1] = _make_bar(dates[sig_idx + 1], 9.9, 10.0, 10.1, 9.85)
-        # d+2 浮盈拉升至收盘 10.90（未到 target 11.0）-> 权益 80,995 + 1900*10.90 = 101,705 (peak)
+        # d+2 浮盈拉升至收盘 10.90（未到 target 11.0）-> 权益 80,994.81 + 1900*10.90 = 101,704.81 (peak)
         bars[sig_idx + 2] = _make_bar(dates[sig_idx + 2], 10.1, 10.9, 10.95, 10.0)
-        # d+3 回调至收盘 9.60（未破 stop 9.5）-> 权益 80,995 + 1900*9.60 = 99,235
-        # 盯市回撤 = (101,705 - 99,235) / 101,705 * 100 = 2.42859... -> 2.43%
+        # d+3 回调至收盘 9.60（未破 stop 9.5）-> 权益 80,994.81 + 1900*9.60 = 99,234.81
+        # 盯市回撤 = (101,704.81 - 99,234.81) / 101,704.81 * 100 = 2.42859... -> 2.43%
         bars[sig_idx + 3] = _make_bar(dates[sig_idx + 3], 10.8, 9.6, 10.8, 9.55)
-        # d+4 反弹触及 target 11.0 止盈卖出：
+        # d+4 反弹触及 target 11.0 止盈卖出（显式 slippage_bps=0.0 验证纯手续费模型）：
         # 卖出成交额 = 1900 * 11.0 = 20,900
-        # 卖出佣金 = max(5, round(20900 * 0.00025, 2)) = 5.23
-        # 卖出印花税 = round(20900 * 0.0005, 2) = 10.45
-        # 卖出净额 = 20,900 - 15.68 = 20,884.32
-        # 单笔净收益% = (20,884.32 - 19,005.0) / 19,005.0 * 100 = 9.88855... -> 9.89%
-        # 最终权益 = 80,995 + 20,884.32 = 101,879.32 -> 组合收益% = 1.88%
+        # 卖出佣金 = 5.23 + 印花税 10.45 + 过户费 0.21 = 15.89
+        # 卖出净额 = 20,900 - 15.89 = 20,884.11
+        # 单笔净收益% = (20,884.11 - 19,005.19) / 19,005.19 * 100 = 9.886... -> 9.89%
+        # 最终权益 = 80,994.81 + 20,884.11 = 101,878.92 -> 组合收益% = 1.88%
         bars[sig_idx + 4] = _make_bar(dates[sig_idx + 4], 9.7, 11.1, 11.2, 9.65)
 
         def fake_eval(code: str, name: str, sliced: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -389,7 +388,7 @@ class TestReplayEngine(unittest.TestCase):
             return None
 
         with mock.patch.object(pick_strategy, "evaluate", side_effect=fake_eval):
-            res = replay_engine.backtest({"000001.SZ": bars}, {"000001.SZ": "平安银行"}, dates)
+            res = replay_engine.backtest({"000001.SZ": bars}, {"000001.SZ": "平安银行"}, dates, slippage_bps=0.0)
 
         self.assertEqual(res["summary"]["trades"], 1)
         self.assertEqual(res["summary"]["win_rate"], 100.0)
@@ -754,6 +753,7 @@ class TestReplayEngine(unittest.TestCase):
                 {"000001.SZ": "平安银行"},
                 dates,
                 start_ms=dates[5],
+                slippage_bps=0.0,
             )
 
         self.assertEqual(res["summary"]["trades"], 1)
@@ -761,7 +761,7 @@ class TestReplayEngine(unittest.TestCase):
         self.assertEqual(
             res["annual"],
             [
-                {"year": 2024, "return_pct": 0.95, "trades": 0},
+                {"year": 2024, "return_pct": 0.94, "trades": 0},
                 {"year": 2025, "return_pct": 0.93, "trades": 1},
             ],
         )

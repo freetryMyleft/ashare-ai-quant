@@ -45,9 +45,10 @@ DEFAULT_INITIAL_CASH = Decimal("100000.00")
 MIN_INITIAL_CASH = Decimal("10000.00")
 MAX_INITIAL_CASH = Decimal("100000000.00")
 
-COMMISSION_RATE = Decimal("0.00025")
-MIN_COMMISSION = Decimal("5.00")
-STAMP_TAX_RATE = Decimal("0.0005")
+COMMISSION_RATE = Decimal(str(trade_guard.COMMISSION_RATE))
+MIN_COMMISSION = Decimal(str(trade_guard.MIN_COMMISSION))
+STAMP_TAX_RATE = Decimal(str(trade_guard.STAMP_TAX_RATE_CURRENT))
+TRANSFER_FEE_RATE = Decimal(str(trade_guard.TRANSFER_FEE_RATE))
 MIN_PROPOSAL_ORDER_AMOUNT = Decimal("2500.00")
 
 # 实时报价新鲜度：盘中超过 5 分钟视为过期；非盘中沿用最近一次报价但不得早于 4 天
@@ -218,20 +219,38 @@ def _d2f(val: Decimal) -> float:
     return 0.0 if num == 0.0 else num
 
 
-def calc_fees(side: str, gross: Decimal) -> tuple[Decimal, Decimal, Decimal]:
-    """计算模拟成交费用，返回 (commission, stamp_tax, total_fee)。"""
+def calc_fees_detail(
+    side: str,
+    gross: Decimal,
+    trade_date_ymd: str | None = None,
+    code: str = "",
+) -> dict[str, Decimal]:
+    """委托 trade_guard.calc_ashare_fees 计算模拟成交费用明细（Decimal）。"""
     if side not in ("buy", "sell"):
         raise ValueError("交易方向必须为 buy 或 sell")
     if gross <= 0:
         raise ValueError("成交金额必须为正数")
+    detail = trade_guard.calc_ashare_fees(side, gross, trade_date_ymd=trade_date_ymd, code=code)
+    return {
+        "commission": _q2(Decimal(str(detail["commission"]))),
+        "stamp_tax": _q2(Decimal(str(detail["stamp_tax"]))),
+        "transfer_fee": _q2(Decimal(str(detail["transfer_fee"]))),
+        "total": _q2(Decimal(str(detail["total"]))),
+    }
 
-    commission = _q2(gross * COMMISSION_RATE)
-    if commission < MIN_COMMISSION:
-        commission = MIN_COMMISSION
 
-    stamp_tax = _q2(gross * STAMP_TAX_RATE) if side == "sell" else Decimal("0.00")
-    total_fee = _q2(commission + stamp_tax)
-    return commission, stamp_tax, total_fee
+def calc_fees(
+    side: str,
+    gross: Decimal,
+    trade_date_ymd: str | None = None,
+    code: str = "",
+) -> tuple[Decimal, Decimal, Decimal]:
+    """计算模拟成交费用，返回 (commission, stamp_tax, total_fee)。
+
+    注：total_fee 已包含双边过户费（0.001%）与按 2023-08-28 分段的卖出印花税。
+    """
+    detail = calc_fees_detail(side, gross, trade_date_ymd=trade_date_ymd, code=code)
+    return detail["commission"], detail["stamp_tax"], detail["total"]
 
 
 def available_shares(position: dict[str, Any], today_str: str) -> int:
@@ -400,7 +419,11 @@ def execute_trade(
         before = dict(positions.get(code) or {})
         events = journal(account)
         gross = _q2(price_dec * Decimal(qty))
-        commission, stamp_tax, total_fee = calc_fees(clean_side, gross)
+        fee_detail = calc_fees_detail(clean_side, gross, trade_date_ymd=today_str, code=code)
+        commission = fee_detail["commission"]
+        stamp_tax = fee_detail["stamp_tax"]
+        transfer_fee = fee_detail["transfer_fee"]
+        total_fee = fee_detail["total"]
 
         if clean_side == "buy":
             if qty % LOT_SIZE != 0:
@@ -533,6 +556,7 @@ def execute_trade(
             "gross": _d2f(gross),
             "commission": _d2f(commission),
             "stamp_tax": _d2f(stamp_tax),
+            "transfer_fee": _d2f(transfer_fee),
             "total_fee": _d2f(total_fee),
             "net_amount": net_amount,
             "realized_pnl": realized_pnl,
@@ -859,6 +883,7 @@ def build_portfolio_view(
             "commission_rate": float(COMMISSION_RATE),
             "min_commission": float(MIN_COMMISSION),
             "stamp_tax_rate": float(STAMP_TAX_RATE),
+            "transfer_fee_rate": float(TRANSFER_FEE_RATE),
         },
     }
 
@@ -1305,7 +1330,7 @@ def generate_ai_proposals(
             t1_locked = avail <= 0 and locked > 0
             sell_qty = avail if avail > 0 else 0
             est_gross = _q2(Decimal(str(last_price)) * Decimal(sell_qty)) if sell_qty > 0 else Decimal("0.00")
-            _, _, est_fee = calc_fees("sell", est_gross) if sell_qty > 0 else (Decimal("0.00"), Decimal("0.00"), Decimal("0.00"))
+            _, _, est_fee = calc_fees("sell", est_gross, trade_date_ymd=today_str, code=code) if sell_qty > 0 else (Decimal("0.00"), Decimal("0.00"), Decimal("0.00"))
             pos_pct = round(float(Decimal(str(pos["market_value"])) / total_equity * Decimal("100")), 1) if total_equity > 0 else 0.0
             half_sell_shares = (avail // 2 // LOT_SIZE) * LOT_SIZE if avail >= LOT_SIZE * 2 else avail
             sell_ratio_pct = 50 if (trigger == "take_profit" and half_sell_shares >= LOT_SIZE and half_sell_shares < avail) else 100
@@ -1433,7 +1458,7 @@ def generate_ai_proposals(
 
         affordable = suggested_shares >= LOT_SIZE
         est_gross = _q2(use_price * Decimal(suggested_shares)) if affordable else Decimal("0.00")
-        est_comm, _, _ = calc_fees("buy", est_gross) if affordable else (Decimal("0.00"), Decimal("0.00"), Decimal("0.00"))
+        _, _, est_comm = calc_fees("buy", est_gross, trade_date_ymd=today_str, code=code) if affordable else (Decimal("0.00"), Decimal("0.00"), Decimal("0.00"))
         est_total = _q2(est_gross + est_comm) if affordable else Decimal("0.00")
         buy_pos_pct = round(float(est_gross / total_equity * Decimal("100")), 1) if affordable and total_equity > 0 else 0.0
 

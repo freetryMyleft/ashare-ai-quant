@@ -361,7 +361,7 @@ class TestReplayEngineOpenMatchingAndIntradayPreserved(unittest.TestCase):
             }
 
         with mock.patch.object(pick_strategy, "evaluate", side_effect=fake_eval):
-            res = replay_engine.backtest(histories, names, dates)
+            res = replay_engine.backtest(histories, names, dates, slippage_bps=0.0)
 
         by_code = {t["code"]: t for t in res["trades"]}
         # 000001 开盘涨停虽盘中炸板，必须放弃买入
@@ -384,7 +384,7 @@ class TestReplayEngineOpenMatchingAndIntradayPreserved(unittest.TestCase):
         for low in (9.3, 10.0):
             bars_intraday[sig_idx+2] = _make_bar(dates[sig_idx+2], o=11.6, c=10.3, h=11.8, l=low)
             with mock.patch.object(pick_strategy, "evaluate", side_effect=fake_eval):
-                result = replay_engine.backtest(histories, names, dates)
+                result = replay_engine.backtest(histories, names, dates, slippage_bps=0.0)
             trade = next(t for t in result["trades"] if t["code"] == "000003.SZ")
             self.assertEqual((trade["exit"], trade["exit_reason"]), (11.6, "take_profit"))
 

@@ -82,26 +82,28 @@ class TestSimPortfolioCore(unittest.TestCase):
                 account_path=self.account_path, now=self.day1,
             )
 
-        # 买入 1000 股 @ 10.00 -> 成交额 10000，佣金 5.00（最低 5 元）
+        # 买入 1000 股 @ 10.00 -> 成交额 10000，佣金 5.00 + 过户费 0.10 = 5.10
         res1 = sim.execute_trade(
             side="buy", thscode="601727.SH", name="上海电气", shares=1000, price=10.0,
             stop_price=9.2, target_price=11.6, source="ai", strategy="pullback",
             account_path=self.account_path, now=self.day1,
         )
         self.assertEqual(res1["trade"]["commission"], 5.0)
+        self.assertEqual(res1["trade"]["transfer_fee"], 0.1)
         self.assertEqual(res1["trade"]["stamp_tax"], 0.0)
-        self.assertEqual(res1["account"]["cash"], 89995.0)
+        self.assertEqual(res1["account"]["cash"], 89994.9)
 
-        # 再次买入 2000 股 @ 20.00 -> 成交额 40000，万 2.5 佣金为 10.00
+        # 再次买入 2000 股 @ 20.00 -> 成交额 40000，万 2.5 佣金 10.00 + 过户费 0.40 = 10.40
         res2 = sim.execute_trade(
             side="buy", thscode="601727.SH", name="上海电气", shares=2000, price=20.0,
             account_path=self.account_path, now=self.day2,
         )
         self.assertEqual(res2["trade"]["commission"], 10.0)
-        self.assertEqual(res2["account"]["cash"], 49985.0)
+        self.assertEqual(res2["trade"]["transfer_fee"], 0.4)
+        self.assertEqual(res2["account"]["cash"], 49984.5)
         pos = res2["account"]["positions"]["601727.SH"]
         self.assertEqual(pos["shares"], 3000)
-        # 总投入 10005 + 40010 = 50015 / 3000 = 16.672
+        # 总投入 10005.1 + 40010.4 = 50015.5 / 3000 = 16.672
         self.assertEqual(pos["avg_cost"], 16.672)
 
         # 资金不足拦截
@@ -142,16 +144,17 @@ class TestSimPortfolioCore(unittest.TestCase):
                 account_path=self.account_path, now=self.day2,
             )
 
-        # 次日卖出 1000 股 @ 18.00 -> 成交额 18000，佣金 5.00，印花税 9.00，净回笼 17986.00
+        # 次日卖出 1000 股 @ 18.00 -> 成交额 18000，佣金 5.00 + 过户费 0.18 + 印花税 9.00 = 14.18，净回笼 17985.82
         sell_res = sim.execute_trade(
             side="sell", thscode="002039.SZ", shares=1000, price=18.0,
             account_path=self.account_path, now=self.day2,
         )
         tr = sell_res["trade"]
         self.assertEqual(tr["commission"], 5.0)
+        self.assertEqual(tr["transfer_fee"], 0.18)
         self.assertEqual(tr["stamp_tax"], 9.0)
-        self.assertEqual(tr["total_fee"], 14.0)
-        self.assertEqual(tr["net_amount"], 17986.0)
+        self.assertEqual(tr["total_fee"], 14.18)
+        self.assertEqual(tr["net_amount"], 17985.82)
         pos = sell_res["account"]["positions"]["002039.SZ"]
         self.assertEqual(pos["shares"], 500)
         self.assertEqual(sim.available_shares(pos, "2026-12-17"), 0)
