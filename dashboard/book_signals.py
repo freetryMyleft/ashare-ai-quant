@@ -29,6 +29,105 @@ RULES = {
     "21b": "外包日收跌，次日向上突破",
 }
 
+PROXY_NOTE = "纯量价代理版（缺 PIT 财务）"
+FUNDAMENTAL_PROXY_RULES = frozenset({"00a", "00b", "01a", "01b"})
+RS_LOOKBACK_DAYS = 120
+DEFAULT_RS_MIN = 80.0
+
+
+def get_rule_meta(key):
+    """返回书籍规则元信息，显式标注纯量价代理口径。"""
+    title = RULES.get(key)
+    has_gap = key in FUNDAMENTAL_PROXY_RULES
+    return {
+        "key": key,
+        "title": title,
+        "proxy_note": PROXY_NOTE if has_gap else None,
+        "has_fundamental_gap": has_gap,
+    }
+
+
+def _average_rank_percentiles(values):
+    """对单日截面有效收益率计算 1-based 平均秩百分位（0~100），严格处理相等值。"""
+    m = len(values)
+    if m == 0:
+        return np.empty(0, dtype=float)
+    order = np.argsort(values, kind="mergesort")
+    sorted_vals = values[order]
+    ranks = np.empty(m, dtype=float)
+    start = 0
+    while start < m:
+        end = start + 1
+        while end < m and sorted_vals[end] == sorted_vals[start]:
+            end += 1
+        avg_rank = 0.5 * (start + 1 + end)
+        ranks[order[start:end]] = (avg_rank / m) * 100.0
+        start = end
+    return ranks
+
+
+def compute_rs_percentile(close_matrix, lookback=RS_LOOKBACK_DAYS):
+    """严格按信号当日截面计算 lookback 日相对强度百分位（0~100），绝无未来数据。
+
+    Args:
+        close_matrix:
+            - 二维 numpy 数组或序列（形状 T x N，行为交易日升序、列为标的）；或
+            - Mapping[str, Sequence[float]]（标的 -> 等长升序收盘价序列）。
+        lookback: 相对强度回看交易日数（默认 120）。
+
+    Returns:
+        与输入同构：二维 np.ndarray（形状 T x N）或 dict[str, np.ndarray]。
+    """
+    if lookback <= 0:
+        raise ValueError("lookback 必须为正整数")
+
+    mapping_keys = None
+    if isinstance(close_matrix, dict):
+        mapping_keys = list(close_matrix.keys())
+        if not mapping_keys:
+            return {}
+        cols = [np.asarray(close_matrix[k], dtype=float) for k in mapping_keys]
+        lengths = {len(col) for col in cols}
+        if len(lengths) != 1:
+            raise ValueError("close_matrix 各标的收盘价序列长度必须一致")
+        mat = np.column_stack(cols)
+    else:
+        mat = np.asarray(close_matrix, dtype=float)
+        if mat.ndim != 2:
+            raise ValueError("close_matrix 必须为二维数组或 dict[str, Sequence[float]]")
+
+    t_len, n_cols = mat.shape
+    out = np.full((t_len, n_cols), np.nan, dtype=float)
+    if t_len <= lookback or n_cols == 0:
+        if mapping_keys is not None:
+            return {k: out[:, i] for i, k in enumerate(mapping_keys)}
+        return out
+
+    # 逐日独立截面排名，仅使用 t 与 t - lookback 两行数据，绝不引用未来行
+    for t in range(lookback, t_len):
+        cur = mat[t]
+        base = mat[t - lookback]
+        valid = np.isfinite(cur) & np.isfinite(base) & (cur > 0.0) & (base > 0.0)
+        idx = np.flatnonzero(valid)
+        if idx.size == 0:
+            continue
+        ret = cur[idx] / base[idx] - 1.0
+        out[t, idx] = _average_rank_percentiles(ret)
+
+    if mapping_keys is not None:
+        return {k: out[:, i] for i, k in enumerate(mapping_keys)}
+    return out
+
+
+def filter_by_rs(mask, rs_pct, rs_min=DEFAULT_RS_MIN):
+    """按截面相对强度百分位过滤单标信号布尔掩码（缺值视为不通过）。"""
+    m = np.asarray(mask, dtype=bool)
+    rs = np.asarray(rs_pct, dtype=float)
+    if m.shape != rs.shape:
+        raise ValueError("mask 与 rs_pct 形状必须一致")
+    return m & np.isfinite(rs) & (rs >= float(rs_min))
+
+
 def lag(x, n=1):
     out = np.full(len(x), np.nan)
     out[n:] = x[:-n]

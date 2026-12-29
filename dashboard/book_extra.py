@@ -1,6 +1,44 @@
 """按书目核对后追加的入场假设，统一使用实验账户的退出规则。"""
 import numpy as np
-from .book_signals import lag, window
+from .book_signals import (
+    DEFAULT_RS_MIN,
+    PROXY_NOTE,
+    filter_by_rs,
+    lag,
+    window,
+)
+
+FUNDAMENTAL_PROXY_RULES = frozenset({"00c", "01c"})
+
+
+def get_rule_meta(key):
+    """返回扩展书籍规则元信息，显式标注纯量价代理口径。"""
+    title = RULES.get(key)
+    has_gap = key in FUNDAMENTAL_PROXY_RULES
+    return {
+        "key": key,
+        "title": title,
+        "proxy_note": PROXY_NOTE if has_gap else None,
+        "has_fundamental_gap": has_gap,
+    }
+
+
+def apply_prefilters(signal_masks, *, rs_pct=None, rs_min=DEFAULT_RS_MIN, sig04_allow=None):
+    """对规则信号掩码字典叠加可选 RS 百分位与 SIG-04 大盘允许开仓过滤。"""
+    allow = None
+    if sig04_allow is not None:
+        allow = np.asarray(sig04_allow, dtype=bool)
+    filtered = {}
+    for key, mask in signal_masks.items():
+        cur = np.asarray(mask, dtype=bool)
+        if rs_pct is not None and rs_min is not None:
+            cur = filter_by_rs(cur, rs_pct, rs_min=rs_min)
+        if allow is not None:
+            if cur.shape != allow.shape:
+                raise ValueError("signal mask 与 sig04_allow 形状必须一致")
+            cur = cur & allow
+        filtered[key] = cur
+    return filtered
 
 RULES = {
     '00c':'上升150日线、60日新高、量比≥2、60日涨幅超20%',
