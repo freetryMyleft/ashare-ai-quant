@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import sys
 import urllib.error
 import urllib.parse
@@ -22,6 +23,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC_HTML = ROOT / "dashboard" / "index.html"
+DIST_DIR = ROOT / "dashboard" / "dist"
 DOCS_DIR = ROOT / "docs"
 BASE_URL = "http://127.0.0.1:8787"
 SH_TZ = timezone(timedelta(hours=8))
@@ -882,8 +884,15 @@ DEMO_SHIM_JS = r"""/* GitHub Pages 在线 Demo 拦截层：纯静态读取 demo-
   }
 
   function okJson(data, status = 200) {
+    let asOf = null;
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      const raw = data.as_of_date || data.as_of || data.trade_date || data.date || "";
+      if (typeof raw === "string" && raw.trim()) {
+        asOf = raw.trim();
+      }
+    }
     return new Response(
-      JSON.stringify({ ok: true, data, error: null, fetched_at: nowStr() + " +0800" }),
+      JSON.stringify({ ok: true, data, error: null, as_of: asOf, fetched_at: nowStr() + " +0800" }),
       { status, headers: { "Content-Type": "application/json; charset=utf-8" } }
     );
   }
@@ -2174,6 +2183,49 @@ DEMO_SHIM_JS = r"""/* GitHub Pages 在线 Demo 拦截层：纯静态读取 demo-
     // ---- 选股与 AI 分析 ----
     if (path === "/api/daily-picks") return okJson(data.daily_picks);
     if (path === "/api/strong-picks") return okJson(data.strong_picks);
+    if (path === "/api/stock-insight") {
+      const qCode = String(parsed.searchParams.get("code") || parsed.searchParams.get("thscode") || "600519.SH").trim().toUpperCase();
+      const picks = (data.daily_picks && Array.isArray(data.daily_picks.items) && data.daily_picks.items) || [];
+      const found = picks.find((x) => x && String(x.code || "").toUpperCase() === qCode);
+      const sc = found && Number.isFinite(Number(found.score)) ? Number(found.score) : 68.5;
+      const mo = data.market_overview || {};
+      const br = mo.breadth || {};
+      const med = Number(br.median_pct);
+      const mktStatus = Number.isFinite(med) && med <= -1.5 ? "red" : Number.isFinite(med) && med < 0 ? "yellow" : "green";
+      return okJson({
+        code: qCode,
+        total_score: +sc.toFixed(1),
+        verdict: sc >= 72 ? "结构占优 · 仍需按防守位控制风险" : "中性观察 · 等待放量确认",
+        layers: [
+          { key: "market", label: "大盘环境", status: mktStatus },
+          { key: "sentiment", label: "短线情绪", status: "yellow" },
+          { key: "stock", label: "个股结构", status: found ? "green" : "yellow" },
+          { key: "position", label: "仓位额度", status: "yellow" },
+        ],
+        demo: true,
+      });
+    }
+    if (path === "/api/kronos/eval" || path === "/api/kronos/eval/reconcile") {
+      const emptySummary = {
+        sample_count: 0,
+        mae_pct: null,
+        direction_hit_rate_pct: null,
+        in_band_rate_pct: null,
+        benchmark_mae: null,
+        excess_hit_rate: null,
+      };
+      const emptyCal = { active: false, sample_count: 0, bias_pct: 0, scale: 1, confidence: 1, note: "离线演示模式不含本机误差账本" };
+      return okJson({
+        summary: emptySummary,
+        intraday_summary: emptySummary,
+        by_date: [],
+        by_scope: { all: emptySummary, market: emptySummary, holdings: emptySummary },
+        records: [],
+        available_dates: [],
+        updated_at: data.generated_at || (nowStr() + " +0800"),
+        calibration: { all: emptyCal, market: emptyCal, holdings: emptyCal },
+      });
+    }
     if (path === "/api/picks/horizons") {
       return okJson({
         total_records: 0,
@@ -2588,132 +2640,220 @@ def scan_demo_data(demo_data: dict[str, Any]) -> tuple[list[str], list[str], boo
     return secret_hits, priv_hits, radar_mine_leak
 
 
+def _build_demo_assets_from_dist() -> tuple[int, int]:
+    """从 dashboard/dist 构建 docs/index.html 与 docs/assets，并彻底剔除硬编码自选种子。"""
+    assets_src = DIST_DIR / "assets"
+    assets_dst = DOCS_DIR / "assets"
+    if assets_dst.exists():
+        shutil.rmtree(assets_dst)
+    shutil.copytree(assets_src, assets_dst)
+
+    demo_seed_expr = (
+        '[["demo_wl_v1",["600519.SH","518850.SH","300033.SZ"]]]'
+    )
+    demo_default_expr = '["600519.SH","518850.SH","300033.SZ"]'
+    js_total_bytes = 0
+    for js_file in sorted(assets_dst.glob("*.js")):
+        txt = js_file.read_text(encoding="utf-8")
+        # 替换 Vite 压缩后的 WATCHLIST_SEEDS（匹配 hithink_dashboard_watchlist_seed_20261217_v1 所在二维数组）
+        txt_new, n_seed = re.subn(
+            r'\[\["hithink_dashboard_watchlist_seed_20261217_v1",\[[^\]]*\]\](?:,\["hithink_dashboard_watchlist_seed_[^"]+",\[[^\]]*\]\])*\]',
+            demo_seed_expr,
+            txt,
+            count=1,
+        )
+        # 替换紧随其后的 DEFAULT_WATCHLIST 种子数组（包含私人自选代码）
+        txt_new, n_def = re.subn(
+            r'Array\.from\(new Set\(\["518850\.SH","002195\.SZ","002685\.SZ","000981\.SZ","600519\.SH","300033\.SZ",\.\.\.[A-Za-z0-9_$]+\.flatMap\(\([^)]*\)=>[A-Za-z0-9_$]+\)\]\)\)',
+            demo_default_expr,
+            txt_new,
+            count=1,
+        )
+        if n_seed == 0 or n_def == 0:
+            # 兜底：若变量名或压缩形态变化，直接用未压缩正则尝试
+            txt_new = re.sub(
+                r'const WATCHLIST_SEEDS = \[[\s\S]*?\];',
+                f'const WATCHLIST_SEEDS = {demo_seed_expr};',
+                txt_new,
+                count=1,
+            )
+            txt_new = re.sub(
+                r'const DEFAULT_WATCHLIST = Array\.from\(new Set\(\[[\s\S]*?\]\)\);',
+                f'const DEFAULT_WATCHLIST = {demo_default_expr};',
+                txt_new,
+                count=1,
+            )
+        # 严格校验脱敏后 JS 不含任何私有代码或真实 Webhook URL（前端代码允许 UI 文案中的 "Webhook" 字段名）
+        lower_js = txt_new.lower()
+        url_secret_hits = [pat for pat in ("feishu.cn", "open.feishu", "larksuite") if pat in lower_js]
+        if re.search(r"https?://[^\s\"'`]*webhook", lower_js):
+            url_secret_hits.append("webhook_url")
+        priv_hits = [code for code in PRIVATE_ONLY_CODES if code in txt_new]
+        if url_secret_hits or priv_hits:
+            raise RuntimeError(
+                f"docs/assets/{js_file.name} 脱敏校验失败: secrets={url_secret_hits}, priv_codes={priv_hits}"
+            )
+        js_file.write_text(txt_new, encoding="utf-8")
+        js_total_bytes += len(txt_new.encode("utf-8"))
+
+    html = (DIST_DIR / "index.html").read_text(encoding="utf-8")
+    shim_tag = '<script src="demo-shim.js"></script>\n  '
+    if "demo-shim.js" not in html:
+        if "<script" in html:
+            html = re.sub(r"(<script)", shim_tag + r"\1", html, count=1)
+        else:
+            html = html.replace("</head>", shim_tag + "</head>", 1)
+    html = html.replace('href="/?review=1"', 'href="?review=1"')
+    html = html.replace(
+        'placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."',
+        'placeholder="本地部署后可在此填入自定义机器人地址"',
+    )
+    html = html.replace("飞书自定义机器人 Webhook", "飞书自定义机器人提醒地址")
+    html = html.replace("飞书 Webhook", "飞书提醒地址")
+    lower_html = html.lower()
+    html_secret_hits = [pat for pat in SECRET_PATTERNS if pat in lower_html]
+    html_priv_hits = [code for code in PRIVATE_ONLY_CODES if code in html]
+    if html_secret_hits or html_priv_hits:
+        raise RuntimeError(
+            f"docs/index.html 脱敏校验失败: secrets={html_secret_hits}, priv_codes={html_priv_hits}"
+        )
+    (DOCS_DIR / "index.html").write_text(html, encoding="utf-8")
+    return len(html.encode("utf-8")), js_total_bytes
+
+
 def main() -> int:
+    reuse_data = "--reuse-data" in sys.argv[1:]
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
     now_iso = _now_iso()
 
-    print(">>> 拉取纯公开市场数据（绝不读取私人持仓/账本/Webhook）...")
-    market_overview = _fetch_json("/api/market-overview") or {}
-    market_radar = sanitize_market_radar(_fetch_json("/api/market-radar?public=1") or {})
-    kronos_market = _fetch_json("/api/kronos/market/latest")
-    if not kronos_market:
-        kronos_market = _fetch_json("/api/kronos/market?days=5&model=Kronos-small", timeout=60.0) or {}
-
-    stocks: dict[str, dict[str, Any]] = {}
-    kronos_forecasts: dict[str, Any] = {}
-    for code, name in DEMO_STOCKS:
-        st = _fetch_json(f"/api/stock?thscode={urllib.parse.quote(code)}&days=250")
-        stocks[code] = _trim_stock(st, code, name)
-        kf = _fetch_json(f"/api/kronos/forecast?thscode={urllib.parse.quote(code)}&days=5&model=Kronos-small", timeout=60.0)
-        if kf:
-            kronos_forecasts[code] = kf
-
-    intel_sectors = _fetch_json("/api/intel/sectors?tag=industry") or {}
-    intel_sectors_concept = _fetch_json("/api/intel/sectors?tag=cn_concept") or {}
-    intel_sector_stocks = _build_demo_sector_stocks(intel_sectors, intel_sectors_concept)
-    intel_news = _fetch_json("/api/intel/news") or {}
-    intel_signals = _fetch_json("/api/intel/signals") or {}
-    intel_stock = _fetch_json("/api/intel/stock?thscode=600519.SH") or {}
-    limit_up = _trim_list(_fetch_json("/api/limit-up") or {}, "item", 40)
-    ladder = _fetch_json("/api/ladder") or {}
-    hot = _trim_list(_fetch_json("/api/hot?limit=50") or {}, "item", 50)
-    dragon_tiger = _trim_list(_fetch_json("/api/dragon-tiger") or {}, "item", 30)
-
-    # 公开策略/因子/回测研究快照（不含任何私人持仓或账户）
-    strong_picks = _fetch_json("/api/strong-picks", private_hdr=True)
-    if not isinstance(strong_picks, dict) or not strong_picks.get("strategies"):
-        strong_picks = {
-            "as_of": now_iso[:10],
-            "message": "演示模式未命中严选条件",
-            "items": [],
-            "watch": [{"code": "600519.SH", "name": "贵州茅台", "reason": "演示观察样本"}],
-            "strategies": [],
-        }
-
-    demo_rolling = _fetch_json("/api/review/rolling", private_hdr=True)
-    if not isinstance(demo_rolling, dict) or demo_rolling.get("status") != "ready":
-        demo_rolling = {"status": "ready", "as_of": now_iso[:10], "message": "在线 Demo 展示只读滚动验证示例。", "regime": {"state": "neutral", "exposure": 0.5, "breadth": 0.48}, "windows": [], "assumptions": []}
-
-    demo_backtest = _fetch_json("/api/review/backtest?years=0&strategy=all", private_hdr=True)
-    if not isinstance(demo_backtest, dict) or demo_backtest.get("status") != "ready":
-        demo_backtest = _build_demo_backtest_fallback(now_iso)
-    elif isinstance(demo_backtest.get("trades"), list) and len(demo_backtest["trades"]) > 25:
-        demo_backtest["trades"] = demo_backtest["trades"][:25]
-
-    demo_qlib = _fetch_json("/api/review/qlib?mode=reversal&years=0&topk=5&n_drop=1", private_hdr=True)
-    if not isinstance(demo_qlib, dict) or demo_qlib.get("status") != "ready":
-        demo_qlib = _build_demo_qlib_fallback()
+    if reuse_data and (DOCS_DIR / "demo-data.json").exists():
+        print(">>> --reuse-data 模式：复用现有 docs/demo-data.json 并重新执行脱敏与扫描...")
+        demo_data = json.loads((DOCS_DIR / "demo-data.json").read_text(encoding="utf-8"))
+        if isinstance(demo_data.get("market_radar"), dict):
+            demo_data["market_radar"] = sanitize_market_radar(demo_data["market_radar"])
     else:
-        fr = demo_qlib.get("factor_report")
-        if isinstance(fr, dict) and not fr.get("annual_stats"):
-            q_sum = fr.get("quantile_summary") or {}
-            best = max((fr.get("factors") or [{}]), key=lambda x: abs(float(x.get("ic_5d") or 0)))
-            year_num = int(str(demo_qlib.get("as_of") or now_iso)[:4])
-            fr["annual_stats"] = [
-                {
-                    "year": year_num,
-                    "sample_days": fr.get("sample_days") or 20,
-                    "alpha_ic_5d": best.get("ic_5d") if best else None,
-                    "q5_minus_q1_5d": q_sum.get("q5_minus_q1_5d"),
-                    "best_factor": (best or {}).get("label") or "--",
-                    "best_factor_ic": (best or {}).get("ic_5d"),
-                }
-            ]
-        tk = demo_qlib.get("topk_report")
-        if isinstance(tk, dict):
-            if isinstance(tk.get("trades"), list) and len(tk["trades"]) > 30:
-                tk["trades"] = tk["trades"][:30]
-            if isinstance(tk.get("nav_curve"), list) and len(tk["nav_curve"]) > 60:
-                tk["nav_curve"] = tk["nav_curve"][-60:]
+        print(">>> 拉取纯公开市场数据（绝不读取私人持仓/账本/Webhook）...")
+        market_overview = _fetch_json("/api/market-overview") or {}
+        market_radar = sanitize_market_radar(_fetch_json("/api/market-radar?public=1") or {})
+        kronos_market = _fetch_json("/api/kronos/market/latest")
+        if not kronos_market:
+            kronos_market = _fetch_json("/api/kronos/market?days=5&model=Kronos-small", timeout=60.0) or {}
 
-    demo_vibe = _build_demo_vibe_meta(_fetch_json("/api/review/vibe", private_hdr=True))
-    demo_vibe_books = _build_demo_vibe_books(_fetch_json("/api/review/vibe?part=books", private_hdr=True))
+        stocks: dict[str, dict[str, Any]] = {}
+        kronos_forecasts: dict[str, Any] = {}
+        for code, name in DEMO_STOCKS:
+            st = _fetch_json(f"/api/stock?thscode={urllib.parse.quote(code)}&days=250")
+            stocks[code] = _trim_stock(st, code, name)
+            kf = _fetch_json(f"/api/kronos/forecast?thscode={urllib.parse.quote(code)}&days=5&model=Kronos-small", timeout=60.0)
+            if kf:
+                kronos_forecasts[code] = kf
 
-    demo_picks = _build_demo_picks(stocks, now_iso)
-    demo_holdings = _build_demo_holdings(stocks, now_iso)
-    demo_sim_account = _build_demo_sim_account(stocks, now_iso)
-    demo_review = _build_demo_review(stocks, now_iso)
-    demo_warehouse = _build_demo_warehouse(now_iso)
-    demo_analytics = _build_demo_analytics(now_iso)
+        intel_sectors = _fetch_json("/api/intel/sectors?tag=industry") or {}
+        intel_sectors_concept = _fetch_json("/api/intel/sectors?tag=cn_concept") or {}
+        intel_sector_stocks = _build_demo_sector_stocks(intel_sectors, intel_sectors_concept)
+        intel_news = _fetch_json("/api/intel/news") or {}
+        intel_signals = _fetch_json("/api/intel/signals") or {}
+        intel_stock = _fetch_json("/api/intel/stock?thscode=600519.SH") or {}
+        limit_up = _trim_list(_fetch_json("/api/limit-up") or {}, "item", 40)
+        ladder = _fetch_json("/api/ladder") or {}
+        hot = _trim_list(_fetch_json("/api/hot?limit=50") or {}, "item", 50)
+        dragon_tiger = _trim_list(_fetch_json("/api/dragon-tiger") or {}, "item", 30)
 
-    demo_data: dict[str, Any] = {
-        "generated_at": now_iso,
-        "market_overview": market_overview,
-        "market_radar": market_radar,
-        "kronos_market": kronos_market,
-        "stocks": stocks,
-        "kronos_forecasts": kronos_forecasts,
-        "intel_sectors": intel_sectors,
-        "intel_sectors_concept": intel_sectors_concept,
-        "intel_sector_stocks": intel_sector_stocks,
-        "intel_news": intel_news,
-        "intel_signals": intel_signals,
-        "intel_stock": intel_stock,
-        "limit_up": limit_up,
-        "ladder": ladder,
-        "hot": hot,
-        "dragon_tiger": dragon_tiger,
-        "daily_picks": demo_picks,
-        "strong_picks": strong_picks,
-        "demo_holdings": demo_holdings,
-        "demo_sim_account": demo_sim_account,
-        "demo_sim_proposals": _build_demo_sim_proposals(stocks, now_iso),
-        "demo_sim_perf": _build_demo_sim_perf(now_iso),
-        "demo_daily_brief": {
-            "title": f"A股每日决策简报（在线演示 · {now_iso[:10]}）",
-            "markdown": f"### 在线演示简报\n- 本页基于公开脱敏市场快照生成，仅供体验界面交互。\n- 克隆到本地运行 `python3 -B dashboard/server.py` 即可接入实时行情与飞书定时推送。",
-            "feishu_text": "在线演示模式不推送飞书。",
-        },
-        "demo_review": demo_review,
-        "demo_review_ai": _build_demo_review_ai(now_iso),
-        "demo_backtest": demo_backtest,
-        "demo_rolling": demo_rolling,
-        "demo_qlib": demo_qlib,
-        "demo_vibe": demo_vibe,
-        "demo_vibe_books": demo_vibe_books,
-        "demo_warehouse": demo_warehouse,
-        "demo_analytics": demo_analytics,
-    }
+        # 公开策略/因子/回测研究快照（不含任何私人持仓或账户）
+        strong_picks = _fetch_json("/api/strong-picks", private_hdr=True)
+        if not isinstance(strong_picks, dict) or not strong_picks.get("strategies"):
+            strong_picks = {
+                "as_of": now_iso[:10],
+                "message": "演示模式未命中严选条件",
+                "items": [],
+                "watch": [{"code": "600519.SH", "name": "贵州茅台", "reason": "演示观察样本"}],
+                "strategies": [],
+            }
+
+        demo_rolling = _fetch_json("/api/review/rolling", private_hdr=True)
+        if not isinstance(demo_rolling, dict) or demo_rolling.get("status") != "ready":
+            demo_rolling = {"status": "ready", "as_of": now_iso[:10], "message": "在线 Demo 展示只读滚动验证示例。", "regime": {"state": "neutral", "exposure": 0.5, "breadth": 0.48}, "windows": [], "assumptions": []}
+
+        demo_backtest = _fetch_json("/api/review/backtest?years=0&strategy=all", private_hdr=True)
+        if not isinstance(demo_backtest, dict) or demo_backtest.get("status") != "ready":
+            demo_backtest = _build_demo_backtest_fallback(now_iso)
+        elif isinstance(demo_backtest.get("trades"), list) and len(demo_backtest["trades"]) > 25:
+            demo_backtest["trades"] = demo_backtest["trades"][:25]
+
+        demo_qlib = _fetch_json("/api/review/qlib?mode=reversal&years=0&topk=5&n_drop=1", private_hdr=True)
+        if not isinstance(demo_qlib, dict) or demo_qlib.get("status") != "ready":
+            demo_qlib = _build_demo_qlib_fallback()
+        else:
+            fr = demo_qlib.get("factor_report")
+            if isinstance(fr, dict) and not fr.get("annual_stats"):
+                q_sum = fr.get("quantile_summary") or {}
+                best = max((fr.get("factors") or [{}]), key=lambda x: abs(float(x.get("ic_5d") or 0)))
+                year_num = int(str(demo_qlib.get("as_of") or now_iso)[:4])
+                fr["annual_stats"] = [
+                    {
+                        "year": year_num,
+                        "sample_days": fr.get("sample_days") or 20,
+                        "alpha_ic_5d": best.get("ic_5d") if best else None,
+                        "q5_minus_q1_5d": q_sum.get("q5_minus_q1_5d"),
+                        "best_factor": (best or {}).get("label") or "--",
+                        "best_factor_ic": (best or {}).get("ic_5d"),
+                    }
+                ]
+            tk = demo_qlib.get("topk_report")
+            if isinstance(tk, dict):
+                if isinstance(tk.get("trades"), list) and len(tk["trades"]) > 30:
+                    tk["trades"] = tk["trades"][:30]
+                if isinstance(tk.get("nav_curve"), list) and len(tk["nav_curve"]) > 60:
+                    tk["nav_curve"] = tk["nav_curve"][-60:]
+
+        demo_vibe = _build_demo_vibe_meta(_fetch_json("/api/review/vibe", private_hdr=True))
+        demo_vibe_books = _build_demo_vibe_books(_fetch_json("/api/review/vibe?part=books", private_hdr=True))
+
+        demo_picks = _build_demo_picks(stocks, now_iso)
+        demo_holdings = _build_demo_holdings(stocks, now_iso)
+        demo_sim_account = _build_demo_sim_account(stocks, now_iso)
+        demo_review = _build_demo_review(stocks, now_iso)
+        demo_warehouse = _build_demo_warehouse(now_iso)
+        demo_analytics = _build_demo_analytics(now_iso)
+
+        demo_data = {
+            "generated_at": now_iso,
+            "market_overview": market_overview,
+            "market_radar": market_radar,
+            "kronos_market": kronos_market,
+            "stocks": stocks,
+            "kronos_forecasts": kronos_forecasts,
+            "intel_sectors": intel_sectors,
+            "intel_sectors_concept": intel_sectors_concept,
+            "intel_sector_stocks": intel_sector_stocks,
+            "intel_news": intel_news,
+            "intel_signals": intel_signals,
+            "intel_stock": intel_stock,
+            "limit_up": limit_up,
+            "ladder": ladder,
+            "hot": hot,
+            "dragon_tiger": dragon_tiger,
+            "daily_picks": demo_picks,
+            "strong_picks": strong_picks,
+            "demo_holdings": demo_holdings,
+            "demo_sim_account": demo_sim_account,
+            "demo_sim_proposals": _build_demo_sim_proposals(stocks, now_iso),
+            "demo_sim_perf": _build_demo_sim_perf(now_iso),
+            "demo_daily_brief": {
+                "title": f"A股每日决策简报（在线演示 · {now_iso[:10]}）",
+                "markdown": f"### 在线演示简报\n- 本页基于公开脱敏市场快照生成，仅供体验界面交互。\n- 克隆到本地运行 `python3 -B dashboard/server.py` 即可接入实时行情与飞书定时推送。",
+                "feishu_text": "在线演示模式不推送飞书。",
+            },
+            "demo_review": demo_review,
+            "demo_review_ai": _build_demo_review_ai(now_iso),
+            "demo_backtest": demo_backtest,
+            "demo_rolling": demo_rolling,
+            "demo_qlib": demo_qlib,
+            "demo_vibe": demo_vibe,
+            "demo_vibe_books": demo_vibe_books,
+            "demo_warehouse": demo_warehouse,
+            "demo_analytics": demo_analytics,
+        }
 
     raw_json = json.dumps(demo_data, ensure_ascii=False, separators=(",", ":"))
     size_bytes = len(raw_json.encode("utf-8"))
@@ -2736,6 +2876,16 @@ def main() -> int:
     (DOCS_DIR / "demo-data.json").write_text(raw_json, encoding="utf-8")
     (DOCS_DIR / "demo-shim.js").write_text(DEMO_SHIM_JS, encoding="utf-8")
     (DOCS_DIR / ".nojekyll").write_text("", encoding="utf-8")
+
+    if (DIST_DIR / "index.html").exists() and (DIST_DIR / "assets").is_dir():
+        html_bytes, js_bytes = _build_demo_assets_from_dist()
+        print(
+            f"OK (dist): 生成 docs/index.html ({html_bytes / 1024:.1f} KB), "
+            f"docs/assets/*.js ({js_bytes / 1024:.1f} KB), "
+            f"docs/demo-shim.js ({len(DEMO_SHIM_JS.encode('utf-8')) / 1024:.1f} KB), "
+            f"docs/demo-data.json ({size_bytes / 1024:.1f} KB), docs/.nojekyll"
+        )
+        return 0
 
     html = SRC_HTML.read_text(encoding="utf-8")
     shim_tag = '<script src="demo-shim.js"></script>\n  '

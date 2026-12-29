@@ -40,8 +40,15 @@
   }
 
   function okJson(data, status = 200) {
+    let asOf = null;
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      const raw = data.as_of_date || data.as_of || data.trade_date || data.date || "";
+      if (typeof raw === "string" && raw.trim()) {
+        asOf = raw.trim();
+      }
+    }
     return new Response(
-      JSON.stringify({ ok: true, data, error: null, fetched_at: nowStr() + " +0800" }),
+      JSON.stringify({ ok: true, data, error: null, as_of: asOf, fetched_at: nowStr() + " +0800" }),
       { status, headers: { "Content-Type": "application/json; charset=utf-8" } }
     );
   }
@@ -1332,6 +1339,49 @@
     // ---- 选股与 AI 分析 ----
     if (path === "/api/daily-picks") return okJson(data.daily_picks);
     if (path === "/api/strong-picks") return okJson(data.strong_picks);
+    if (path === "/api/stock-insight") {
+      const qCode = String(parsed.searchParams.get("code") || parsed.searchParams.get("thscode") || "600519.SH").trim().toUpperCase();
+      const picks = (data.daily_picks && Array.isArray(data.daily_picks.items) && data.daily_picks.items) || [];
+      const found = picks.find((x) => x && String(x.code || "").toUpperCase() === qCode);
+      const sc = found && Number.isFinite(Number(found.score)) ? Number(found.score) : 68.5;
+      const mo = data.market_overview || {};
+      const br = mo.breadth || {};
+      const med = Number(br.median_pct);
+      const mktStatus = Number.isFinite(med) && med <= -1.5 ? "red" : Number.isFinite(med) && med < 0 ? "yellow" : "green";
+      return okJson({
+        code: qCode,
+        total_score: +sc.toFixed(1),
+        verdict: sc >= 72 ? "结构占优 · 仍需按防守位控制风险" : "中性观察 · 等待放量确认",
+        layers: [
+          { key: "market", label: "大盘环境", status: mktStatus },
+          { key: "sentiment", label: "短线情绪", status: "yellow" },
+          { key: "stock", label: "个股结构", status: found ? "green" : "yellow" },
+          { key: "position", label: "仓位额度", status: "yellow" },
+        ],
+        demo: true,
+      });
+    }
+    if (path === "/api/kronos/eval" || path === "/api/kronos/eval/reconcile") {
+      const emptySummary = {
+        sample_count: 0,
+        mae_pct: null,
+        direction_hit_rate_pct: null,
+        in_band_rate_pct: null,
+        benchmark_mae: null,
+        excess_hit_rate: null,
+      };
+      const emptyCal = { active: false, sample_count: 0, bias_pct: 0, scale: 1, confidence: 1, note: "离线演示模式不含本机误差账本" };
+      return okJson({
+        summary: emptySummary,
+        intraday_summary: emptySummary,
+        by_date: [],
+        by_scope: { all: emptySummary, market: emptySummary, holdings: emptySummary },
+        records: [],
+        available_dates: [],
+        updated_at: data.generated_at || (nowStr() + " +0800"),
+        calibration: { all: emptyCal, market: emptyCal, holdings: emptyCal },
+      });
+    }
     if (path === "/api/picks/horizons") {
       return okJson({
         total_records: 0,
