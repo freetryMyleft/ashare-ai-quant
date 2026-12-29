@@ -95,7 +95,7 @@ export function initDashboardCore() {
     ];
 
     const state = {
-      activeTab: "stock",
+      activeTab: REVIEW_MODE ? "stock" : "home",
       currentCode: "600519.SH",
       currentName: "贵州茅台",
       currentDays: 120,
@@ -139,6 +139,10 @@ export function initDashboardCore() {
       marketHotThemes: [],
       lastPicksData: null,
       lastPicksFetchedAt: null,
+      lastPicksEnvelopeAsOf: null,
+      pickExpandedCode: null,
+      pickInsightCache: {},
+      posExpandedCode: null,
       reviewSubTab: "portfolio",
       warehouseStatus: null,
       warehouseLoading: false,
@@ -482,6 +486,60 @@ export function initDashboardCore() {
       return "+";
     }
 
+    function pctArrow(val) {
+      const n = Number(val);
+      if (val === null || val === undefined || val === "" || Number.isNaN(n) || !Number.isFinite(n)) return "";
+      if (n > 0) return "▲ ";
+      if (n < 0) return "▼ ";
+      return "";
+    }
+
+    function fmtPctArrow(val, digits = 2, withWord = false) {
+      if (val === null || val === undefined || val === "" || Number.isNaN(Number(val)) || !Number.isFinite(Number(val))) return "—";
+      const n = Number(val);
+      const word = withWord ? (n > 0 ? "涨 " : n < 0 ? "跌 " : "平 ") : "";
+      return `${pctArrow(n)}${word}${signPrefix(n)}${n.toFixed(digits)}%`;
+    }
+
+    function shanghaiDateStr(ms = Date.now()) {
+      try {
+        const parts = new Intl.DateTimeFormat("en-CA", {
+          timeZone: "Asia/Shanghai",
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+        }).formatToParts(new Date(ms));
+        const y = parts.find((p) => p.type === "year")?.value;
+        const m = parts.find((p) => p.type === "month")?.value;
+        const d = parts.find((p) => p.type === "day")?.value;
+        if (y && m && d) return `${y}-${m}-${d}`;
+      } catch {}
+      return "";
+    }
+
+    function extractDateYmd(raw) {
+      if (!raw) return "";
+      const s = String(raw).trim();
+      const m = s.match(/(\d{4})[-/](\d{2})[-/](\d{2})/);
+      return m ? `${m[1]}-${m[2]}-${m[3]}` : "";
+    }
+
+    function resolveAsOf(data, envelopeAsOf) {
+      const d = data && typeof data === "object" ? data : {};
+      const ymd = extractDateYmd(d.as_of_date) || extractDateYmd(d.as_of) || extractDateYmd(d.trade_date) || extractDateYmd(d.date) || extractDateYmd(envelopeAsOf);
+      const label = String(d.as_of || d.as_of_date || envelopeAsOf || d.date || "").trim();
+      return { ymd, label };
+    }
+
+    function isDateStale(ymd, session) {
+      if (!ymd) return false;
+      const today = shanghaiDateStr();
+      if (!today) return false;
+      if (ymd >= today) return false;
+      // 盘前/休市时仅在非今日且已有明确交易日期时标记为“非当日行情”
+      return true;
+    }
+
     function getTickFlashClass(key, price) {
       const p = Number(price);
       if (!key || !(p > 0)) return "";
@@ -638,7 +696,7 @@ export function initDashboardCore() {
       pillEl.className = `stock-change-pill num ${cls}`;
       if (snap.price_change !== undefined && snap.price_change !== null) {
         const chg = `${signPrefix(snap.price_change)}${fmtPrice(snap.price_change, data.thscode)}`;
-        const pct = `${signPrefix(snap.price_change_ratio_pct)}${fmtNum(snap.price_change_ratio_pct)}%`;
+        const pct = fmtPctArrow(snap.price_change_ratio_pct, 2, true);
         pillEl.textContent = `${chg} (${pct})`;
       } else {
         pillEl.textContent = "--";
@@ -776,7 +834,7 @@ export function initDashboardCore() {
         <span>高 <strong class="up">${fmtPrice(b.high_price)}</strong></span>
         <span>低 <strong class="down">${fmtPrice(b.low_price)}</strong></span>
         <span>收 <strong class="${cls}">${fmtPrice(b.close_price)}</strong></span>
-        <span>涨跌 <strong class="${cls}">${signPrefix(pct)}${fmtNum(pct)}%</strong></span>
+        <span>涨跌 <strong class="${cls}">${esc(fmtPctArrow(pct, 2, false))}</strong></span>
         <span>成交量 <strong>${fmtVol(b.volume)}</strong></span>
         <span>成交额 <strong>${fmtMoney(b.turnover)}</strong></span>
         <span style="color:var(--ma5)">MA5 ${fmtPrice(ma5)}</span>
@@ -1605,7 +1663,7 @@ export function initDashboardCore() {
               </td>
               <td class="num">
                 <div>${x.last_price !== undefined && x.last_price !== null ? fmtPrice(x.last_price, x.thscode) : "--"}</div>
-                <div class="${pxCls}" style="font-size:11.5px;">${x.pct_change !== undefined && x.pct_change !== null ? signPrefix(x.pct_change) + fmtNum(x.pct_change, 2) + "%" : "--"}</div>
+                <div class="${pxCls}" style="font-size:11.5px;">${x.pct_change !== undefined && x.pct_change !== null ? fmtPctArrow(x.pct_change, 2, false) : "—"}</div>
               </td>
               <td class="num">
                 <div class="${mainF.cls}"><strong>${esc(mainF.text)}</strong> <span style="font-size:11px;opacity:0.85;">(${esc(mainPct)})</span></div>
@@ -1703,7 +1761,7 @@ export function initDashboardCore() {
             return `
               <tr class="clickable" data-code="${esc(x.thscode)}" data-name="${esc(x.name)}">
                 <td><strong>${esc(x.name)}</strong> <span class="stock-code num">${esc(x.thscode)}</span></td>
-                <td class="num ${pctCls}">${pct === null ? "--" : signPrefix(pct) + fmtNum(pct) + "%"}</td>
+                <td class="num ${pctCls}">${pct === null ? "—" : esc(fmtPctArrow(pct, 2, false))}</td>
                 <td class="num ${netCls}">${fmtMoney(x.net_value)}</td>
                 <td class="num up">${fmtMoney(x.buy_value)}</td>
                 <td class="num down">${fmtMoney(x.sell_value)}</td>
@@ -1746,7 +1804,7 @@ export function initDashboardCore() {
               <td><strong>${esc(name)}</strong> <span class="stock-code num">${esc(x.thscode)}</span></td>
               <td class="num ${cls} ${tickCls}">${fmtPrice(x.last_price, x.thscode)}</td>
               <td class="num ${cls}">${signPrefix(x.price_change)}${fmtPrice(x.price_change, x.thscode)}</td>
-              <td class="num ${cls}">${signPrefix(x.price_change_ratio_pct)}${fmtNum(x.price_change_ratio_pct)}%</td>
+              <td class="num ${cls}">${esc(fmtPctArrow(x.price_change_ratio_pct, 2, false))}</td>
               <td class="num">${fmtPrice(x.open_price, x.thscode)}</td>
               <td class="num">${fmtPrice(x.high_price, x.thscode)}</td>
               <td class="num">${fmtPrice(x.low_price, x.thscode)}</td>
@@ -1757,10 +1815,19 @@ export function initDashboardCore() {
         })
         .join("");
 
-      tbody.querySelectorAll("tr.clickable").forEach((tr) => {
+      tbody.querySelectorAll("tr.pos-main-row").forEach((tr) => {
         tr.addEventListener("click", (e) => {
           if (e.target.closest("button")) return;
-          openStock(tr.dataset.code, tr.dataset.name);
+          const code = tr.dataset.code;
+          state.posExpandedCode = state.posExpandedCode === code ? null : code;
+          renderPositionsTableOnly();
+        });
+      });
+
+      tbody.querySelectorAll(".kline-pos-btn").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          openStock(btn.dataset.code, btn.dataset.name);
         });
       });
       tbody.querySelectorAll(".remove-watch-btn").forEach((btn) => {
@@ -1835,7 +1902,7 @@ export function initDashboardCore() {
         return `<span class="risk-amount-below">已跌破超额 ${fmtNum(excess)} 元（-${fmtNum(excess)}）</span>`;
       }
       if (status === "touch") {
-        return `<span class="risk-amount-touch">已触及（0.00 元）</span>`;
+        return `<span class="risk-amount-touch">已触及防守位</span>`;
       }
       return `<span class="risk-amount-above">安全空间 +${fmtNum(numAmt)} 元</span>`;
     }
@@ -1947,6 +2014,7 @@ export function initDashboardCore() {
     }
 
     function renderRiskAlerts() {
+      renderHomeRiskBar();
       const container = document.getElementById("posRiskAlerts");
       if (!container) return;
 
@@ -2436,7 +2504,9 @@ export function initDashboardCore() {
         }
       }
 
-      panel.hidden = false;
+      panel.hidden = autoCollapsed;
+      const kBtn = document.getElementById("marketKronosBtn");
+      if (kBtn && !marketKronosLoading) kBtn.textContent = panel.hidden ? "大盘预测 ▾" : "收起大盘预测";
       panel.innerHTML = `
         <div class="evidence-header">
           <div>
@@ -2507,6 +2577,146 @@ export function initDashboardCore() {
       const reloadBtn = document.getElementById("reloadExpBtn");
       if (reloadBtn) {
         reloadBtn.addEventListener("click", () => fetchRiskExplanation(code));
+      }
+    }
+
+    function setPosFormOpen(open) {
+      const drawer = document.getElementById("posFormDrawer");
+      const btn = document.getElementById("posFormToggleBtn");
+      if (!drawer) return;
+      drawer.hidden = !open;
+      if (btn) {
+        btn.setAttribute("aria-expanded", open ? "true" : "false");
+        btn.textContent = open ? "收起记账表单" : "+ 记一笔持仓";
+      }
+    }
+
+    function updateTopRiskBadge(belowCount, unsetCount) {
+      const badge = document.getElementById("topRiskBadge");
+      const btn = document.getElementById("topRiskBtn");
+      if (!badge || !btn) return;
+      const total = belowCount + unsetCount;
+      if (total > 0) {
+        badge.hidden = false;
+        badge.textContent = String(belowCount > 0 ? belowCount : unsetCount);
+        btn.classList.toggle("is-alert", belowCount > 0);
+        btn.classList.toggle("is-warn", belowCount === 0 && unsetCount > 0);
+      } else {
+        badge.hidden = true;
+        btn.classList.remove("is-alert", "is-warn");
+      }
+    }
+
+    function renderHomeRiskBar() {
+      const bar = document.getElementById("homeRiskBar");
+      const txt = document.getElementById("homeRiskText");
+      if (!bar || !txt) return;
+      if (REVIEW_MODE) {
+        bar.className = "risk-notice-bar is-neutral";
+        txt.textContent = "只读看盘模式：不读取本地持仓与风控计划。";
+        updateTopRiskBadge(0, 0);
+        return;
+      }
+      const list = Array.isArray(state.positions) ? state.positions : [];
+      if (!list.length) {
+        bar.className = "risk-notice-bar is-neutral";
+        txt.textContent = "暂无本地持仓记录。可在「持仓风险」中添加持仓并设定防守位。";
+        updateTopRiskBadge(0, 0);
+        return;
+      }
+      const belowNames = [];
+      let unsetCount = 0;
+      let staleCount = 0;
+      let touchCount = 0;
+      for (const pos of list) {
+        const def = getRiskDefense(pos.thscode);
+        const name = (state.posNames && state.posNames[pos.thscode]) || pos.name || pos.thscode;
+        if (def === null) { unsetCount += 1; continue; }
+        const rk = state.posRiskMap && state.posRiskMap[pos.thscode];
+        if (!rk) continue;
+        if (rk.status === "below") belowNames.push(`${name}（防守 ${fmtPrice(def, pos.thscode)}）`);
+        else if (rk.status === "touch") touchCount += 1;
+        else if (rk.status === "stale") staleCount += 1;
+      }
+      updateTopRiskBadge(belowNames.length, unsetCount);
+      const parts = [];
+      if (belowNames.length) parts.push(`${belowNames.length} 只已跌破防守位：${belowNames.slice(0, 2).join("、")}${belowNames.length > 2 ? "等" : ""}`);
+      if (touchCount) parts.push(`${touchCount} 只触及防守位`);
+      if (unsetCount) parts.push(`${unsetCount} 只未设防守位`);
+      if (staleCount) parts.push(`${staleCount} 只行情已过期`);
+      if (belowNames.length) {
+        bar.className = "risk-notice-bar is-danger";
+        txt.textContent = parts.join(" · ");
+      } else if (touchCount || unsetCount || staleCount) {
+        bar.className = "risk-notice-bar is-warn";
+        txt.textContent = parts.join(" · ");
+      } else {
+        bar.className = "risk-notice-bar is-ok";
+        txt.textContent = `${list.length} 只持仓均高于防守位，暂未触发预警。`;
+      }
+    }
+
+    function renderHomePicks() {
+      const listEl = document.getElementById("homePickList");
+      const metaEl = document.getElementById("homePicksMeta");
+      const statusEl = document.getElementById("homePicksStatus");
+      if (!listEl) return;
+      const data = state.lastPicksData;
+      if (!data) {
+        if (statusEl) { statusEl.className = "badge pick-closed"; statusEl.textContent = "加载中…"; }
+        if (metaEl) metaEl.textContent = "正在读取今日候选股简表…";
+        listEl.innerHTML = `<div class="cand-empty">正在加载候选股数据…</div>`;
+        return;
+      }
+      const status = typeof data.status === "string" ? data.status : "error";
+      const meta = getPickStatusMeta(status);
+      if (statusEl) { statusEl.className = `badge ${meta.cls}`; statusEl.textContent = meta.label; }
+      const { ymd: asOfYmd, label: asOfLabel } = resolveAsOf(data, state.lastPicksEnvelopeAsOf);
+      const stale = isDateStale(asOfYmd, "after");
+      if (metaEl) {
+        const itemsCnt = Array.isArray(data.items) ? data.items.length : 0;
+        metaEl.innerHTML = `数据日期：<span class="num">${esc(asOfLabel || asOfYmd || "—")}</span> · 共 ${itemsCnt} 只跨板块精选` +
+          (stale ? ` <span class="stale-badge">⚠ 非当日快照（${esc(asOfYmd)}）</span>` : "");
+      }
+      const items = Array.isArray(data.items) ? data.items.slice(0, 5) : [];
+      if (!items.length) {
+        listEl.innerHTML = `<div class="cand-empty">${esc(data.message || "暂无符合条件的候选股。")}</div>`;
+        return;
+      }
+      renderCandidateList(listEl, items, data, status, { scope: "home" });
+    }
+
+    let homePicksPending = false;
+    async function loadHomeBrief(refresh = false) {
+      if (REVIEW_MODE) return;
+      renderHomeRiskBar();
+      renderHomePicks();
+      if (state.positions.length && (refresh || !Object.keys(state.posSnapMap).length)) {
+        loadPositionsView(refresh, { silent: true }).then(() => renderHomeRiskBar()).catch(() => {});
+      }
+      if (homePicksPending) return;
+      if (!refresh && state.lastPicksData) return;
+      homePicksPending = true;
+      try {
+        const res = await fetch(`/api/daily-picks${refresh ? "?refresh=1" : ""}`, { cache: "no-store" });
+        let body = null;
+        try { body = await res.json(); } catch { body = null; }
+        if (!res.ok || !body || !body.ok || !body.data) throw new Error((body && body.error) || `HTTP ${res.status}`);
+        state.lastPicksData = body.data;
+        state.lastPicksFetchedAt = body.fetched_at || null;
+        state.lastPicksEnvelopeAsOf = body.as_of || null;
+        state.loadedTabs.add("home");
+        renderHomePicks();
+      } catch (err) {
+        const listEl = document.getElementById("homePickList");
+        const statusEl = document.getElementById("homePicksStatus");
+        if (statusEl) { statusEl.className = "badge pick-error"; statusEl.textContent = "加载失败"; }
+        if (listEl && !state.lastPicksData) {
+          listEl.innerHTML = `<div class="cand-empty">候选股暂未获取：${esc((err && err.message) || err)} <button class="btn sm" type="button" id="homePicksRetryBtn">重试</button></div>`;
+          document.getElementById("homePicksRetryBtn")?.addEventListener("click", () => loadHomeBrief(true));
+        }
+      } finally {
+        homePicksPending = false;
       }
     }
 
@@ -2613,20 +2823,21 @@ export function initDashboardCore() {
       if (location.port !== "8787" || location.hostname !== "127.0.0.1") {
         const link = document.createElement("a");
         link.href = "http://127.0.0.1:8787/?tab=positions";
-        link.textContent = " 返回原地址查看持仓";
+        link.className = "origin-link";
+        link.textContent = "返回原地址查看持仓";
         origin.append(link);
       }
       const tbody = document.getElementById("posBody");
       const summaryEl = document.getElementById("posSummary");
       if (!state.positions.length) {
         summaryEl.innerHTML = `
-          <div class="summary-card"><div class="label">总持仓市值</div><div class="value num">0.00</div></div>
-          <div class="summary-card"><div class="label">总持仓成本</div><div class="value num">0.00</div></div>
-          <div class="summary-card"><div class="label">累计浮动盈亏</div><div class="value num flat">0.00</div></div>
-          <div class="summary-card"><div class="label">当日参考盈亏（按昨收估算）</div><div class="value num flat">0.00</div></div>
+          <div class="summary-card"><div class="label">总持仓市值</div><div class="value num flat">—</div></div>
+          <div class="summary-card"><div class="label">总持仓成本</div><div class="value num flat">—</div></div>
+          <div class="summary-card"><div class="label">累计浮动盈亏</div><div class="value num flat">—</div></div>
+          <div class="summary-card"><div class="label">当日参考盈亏（按昨收估算）</div><div class="value num flat">—（暂无）</div></div>
         `;
         document.getElementById("posTime").textContent = "时间: --";
-        tbody.innerHTML = `<tr><td colspan="15" class="empty-box">暂无持仓记录，请在上方填写代码、股数和成本价保存</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" class="empty-box">暂无持仓记录，点击上方「+ 记一笔持仓」填写代码、股数和成本价保存</td></tr>`;
         return;
       }
 
@@ -2653,7 +2864,8 @@ export function initDashboardCore() {
 
           const lastPrice = Number(snap.last_price) > 0 && Number.isFinite(+snap.last_price) ? +snap.last_price : null;
           const prevPrice = Number(snap.prev_price) > 0 && Number.isFinite(+snap.prev_price) ? +snap.prev_price : null;
-          const pct = snap.price_change_ratio_pct !== undefined && snap.price_change_ratio_pct !== null ? Number(snap.price_change_ratio_pct) : null;
+          const inactiveQuote = lastPrice !== null && prevPrice !== null && Math.abs(lastPrice - prevPrice) < 1e-6 && Number(snap.open_price || 0) === 0 && Number(snap.volume || 0) === 0;
+          const pct = (!inactiveQuote && snap.price_change_ratio_pct !== undefined && snap.price_change_ratio_pct !== null) ? Number(snap.price_change_ratio_pct) : null;
 
           let mktVal = null;
           let totalPnl = null;
@@ -2666,7 +2878,7 @@ export function initDashboardCore() {
             totalPnl = mktVal - costTotal;
             totalPnlPct = costTotal > 0 ? (totalPnl / costTotal) * 100 : null;
             totalMarketVal += mktVal;
-            if (prevPrice !== null) {
+            if (prevPrice !== null && !inactiveQuote) {
               dailyCount++;
               dayPnl = shares * (lastPrice - prevPrice);
               totalDayPnl += dayPnl;
@@ -2693,34 +2905,50 @@ export function initDashboardCore() {
             statusBadgeHtml = `<span class="badge risk-unknown">待评估</span>`;
           }
 
+          const isRowOpen = state.posExpandedCode === pos.thscode;
           const isEvidenceOpen = state.openEvidenceCode === pos.thscode;
           const tickCls = getTickFlashClass(`pos:${pos.thscode}`, lastPrice);
+          const rowRiskCls = riskItem && riskItem.status === "below" ? " pos-row-alert" : "";
+          const quoteTsText = snap.quote_ts ? fmtTs(snap.quote_ts) : "—";
+
+          const detailRow = isRowOpen
+            ? `<tr class="pos-detail-row" data-detail-for="${esc(pos.thscode)}"><td colspan="7">
+                <div class="pos-detail-box">
+                  <div class="pos-detail-item"><span class="k">当日参考盈亏</span><span class="v num ${dayCls}">${dayPnl === null ? "—（盘前/缺昨收）" : signPrefix(dayPnl) + fmtNum(dayPnl) + " 元"}</span></div>
+                  <div class="pos-detail-item"><span class="k">行情时间</span><span class="v num">${esc(quoteTsText)}</span></div>
+                  <div class="pos-detail-item"><span class="k">备注</span><span class="v">${esc(pos.note || "—")}</span></div>
+                  <div class="pos-detail-item pos-detail-kronos"><span class="k">Kronos 5日预测</span><span class="v">${renderKronosCellHtml(pos.thscode, name, "positions")}</span></div>
+                </div>
+              </td></tr>`
+            : "";
 
           return `
-            <tr class="clickable" data-code="${esc(pos.thscode)}" data-name="${esc(name)}">
-              <td><strong>${esc(name)}</strong> <span class="stock-code num">${esc(pos.thscode)}</span></td>
-              <td class="wrap-cell">${esc(positionAdvice(pos, riskItem, defense, lastPrice))}</td>
-              <td>${renderKronosCellHtml(pos.thscode, name, "positions")}</td>
-              <td class="num">${esc(shares)}</td>
-              <td class="num">${fmtNum(cost, 3)}</td>
-              <td class="num ${pctCls} ${tickCls}">${fmtPrice(lastPrice, pos.thscode)}</td>
-              <td class="num ${pctCls}">${pct === null ? "--" : signPrefix(pct) + fmtNum(pct) + "%"}</td>
-              <td class="num">${mktVal === null ? "--" : fmtNum(mktVal)}</td>
-              <td class="num ${pnlCls}">
-                ${totalPnl === null ? "--" : signPrefix(totalPnl) + fmtNum(totalPnl)}
-                ${totalPnlPct === null ? "" : ` (${signPrefix(totalPnlPct)}${fmtNum(totalPnlPct)}%)`}
+            <tr class="clickable pos-main-row${rowRiskCls}${isRowOpen ? " is-expanded" : ""}" data-code="${esc(pos.thscode)}" data-name="${esc(name)}">
+              <td data-label="股票 / 股数">
+                <div class="pos-cell-main"><span class="row-caret">${isRowOpen ? "▾" : "▸"}</span><strong>${esc(name)}</strong> <span class="stock-code num">${esc(pos.thscode)}</span></div>
+                <div class="pos-cell-sub num">${esc(shares)} 股</div>
               </td>
-              <td class="num ${dayCls}">${dayPnl === null ? "--" : signPrefix(dayPnl) + fmtNum(dayPnl)}</td>
-              <td class="num">${defense === null ? "--" : fmtPrice(defense, pos.thscode)}</td>
-              <td>${statusBadgeHtml}</td>
-              <td class="num">${formatRiskAmountHtml(riskItem)}</td>
-              <td class="wrap-cell">${esc(pos.note || "--")}</td>
-              <td>
-                <button class="btn sm evidence-pos-btn ${isEvidenceOpen ? "active" : ""}" data-code="${esc(pos.thscode)}" type="button">${isEvidenceOpen ? "收起依据" : "查看依据"}</button>
-                <button class="btn sm edit-pos-btn" data-code="${esc(pos.thscode)}" type="button">编辑</button>
+              <td data-label="现价 / 成本" class="num">
+                <div class="pos-cell-main ${pctCls} ${tickCls}">${lastPrice === null ? "—" : fmtPrice(lastPrice, pos.thscode)} <span class="pos-pct">${pct === null ? "— 暂无" : esc(fmtPctArrow(pct, 2, false))}</span></div>
+                <div class="pos-cell-sub">成本 ${fmtNum(cost, 3)}</div>
+              </td>
+              <td data-label="累计盈亏 / 市值" class="num">
+                <div class="pos-cell-main ${pnlCls}">${totalPnl === null ? "—" : pctArrow(totalPnl) + signPrefix(totalPnl) + fmtNum(totalPnl)}${totalPnlPct === null ? "" : ` (${signPrefix(totalPnlPct)}${fmtNum(totalPnlPct)}%)`}</div>
+                <div class="pos-cell-sub">市值 ${mktVal === null ? "—" : fmtNum(mktVal)}</div>
+              </td>
+              <td data-label="防守位" class="num pos-col-key">
+                <div class="pos-cell-main">${defense === null ? "—（未设置）" : fmtPrice(defense, pos.thscode)}</div>
+                <div class="pos-cell-sub">${formatRiskAmountHtml(riskItem)}</div>
+              </td>
+              <td data-label="风控状态" class="pos-col-key">${statusBadgeHtml}</td>
+              <td data-label="持仓建议" class="wrap-cell pos-advice-cell">${esc(positionAdvice(pos, riskItem, defense, lastPrice))}</td>
+              <td data-label="操作" class="pos-ops-cell">
+                <button class="btn sm evidence-pos-btn ${isEvidenceOpen ? "active" : ""}" data-code="${esc(pos.thscode)}" type="button">${isEvidenceOpen ? "收起依据" : "依据"}</button>
+                <button class="btn sm edit-pos-btn" data-code="${esc(pos.thscode)}" type="button">${defense === null ? "设防守" : "编辑"}</button>
+                <button class="btn sm kline-pos-btn" data-code="${esc(pos.thscode)}" data-name="${esc(name)}" type="button">K线</button>
                 <button class="btn sm del-pos-btn" data-code="${esc(pos.thscode)}" type="button">删除</button>
               </td>
-            </tr>`;
+            </tr>${detailRow}`;
         })
         .join("");
 
@@ -2729,13 +2957,14 @@ export function initDashboardCore() {
       if (!complete && !state.posRiskLoading) origin.append(" · 行情不全，缺 " + (state.positions.length-hasPriceCount) + " 只报价");
       const totalPnlPct = totalPnl !== null && totalCostVal > 0 ? (totalPnl / totalCostVal) * 100 : null;
       const totalPnlCls = colorClass(totalPnl);
-      const dayPnlCls = colorClass(totalDayPnl);
+      const dayPnlComplete = dailyCount === state.positions.length;
+      const dayPnlCls = dayPnlComplete ? colorClass(totalDayPnl) : "flat";
 
       summaryEl.innerHTML = `
-        <div class="summary-card"><div class="label">总持仓市值（元）</div><div class="value num">${complete ? fmtNum(totalMarketVal) : "--"}</div></div>
+        <div class="summary-card"><div class="label">总持仓市值（元）</div><div class="value num">${complete ? fmtNum(totalMarketVal) : "—"}</div></div>
         <div class="summary-card"><div class="label">总持仓成本（元）</div><div class="value num">${fmtNum(totalCostVal)}</div></div>
-        <div class="summary-card"><div class="label">累计浮动盈亏</div><div class="value num ${totalPnlCls}">${totalPnl === null ? "--" : signPrefix(totalPnl) + fmtNum(totalPnl)}${totalPnlPct === null ? "" : ` (${signPrefix(totalPnlPct)}${fmtNum(totalPnlPct)}%)`}</div></div>
-        <div class="summary-card"><div class="label">当日参考盈亏（按昨收估算）</div><div class="value num ${dayPnlCls}">${dailyCount === state.positions.length ? signPrefix(totalDayPnl) + fmtNum(totalDayPnl) : "--"}</div></div>
+        <div class="summary-card"><div class="label">累计浮动盈亏</div><div class="value num ${totalPnlCls}">${totalPnl === null ? "—" : pctArrow(totalPnl) + signPrefix(totalPnl) + fmtNum(totalPnl)}${totalPnlPct === null ? "" : ` (${signPrefix(totalPnlPct)}${fmtNum(totalPnlPct)}%)`}</div></div>
+        <div class="summary-card"><div class="label">当日参考盈亏（按昨收估算）</div><div class="value num ${dayPnlCls}">${dayPnlComplete ? pctArrow(totalDayPnl) + signPrefix(totalDayPnl) + fmtNum(totalDayPnl) : "—（暂无）"}</div></div>
       `;
 
       tbody.innerHTML = rowsHtml;
@@ -2770,6 +2999,7 @@ export function initDashboardCore() {
           document.getElementById("posNoteInput").value = p.note || "";
           document.getElementById("posSaveBtn").textContent = "更新持仓";
           document.getElementById("posCancelEditBtn").style.display = "inline-block";
+          setPosFormOpen(true);
           document.getElementById("posSharesInput").focus();
         });
       });
@@ -3352,11 +3582,14 @@ export function initDashboardCore() {
       badgeEl.className = `badge ${meta.cls}`;
       badgeEl.textContent = meta.label;
 
-      const asOf = data && data.as_of ? String(data.as_of) : "--";
+      const { ymd: asOfYmd, label: asOfLabel } = resolveAsOf(data, state.lastPicksEnvelopeAsOf);
+      const asOf = asOfLabel || asOfYmd || "—";
+      const pickIsStale = isDateStale(asOfYmd, "after");
       const msg = data && data.message ? String(data.message) : "";
       const syncHint = fetchedAt ? ` · 最近同步 ${String(fetchedAt).slice(11, 19)}` : "";
       progressEl.innerHTML = `
-        <span>基准时间：<strong class="num" style="color:var(--text)">${esc(asOf)}</strong></span>
+        <span>数据日期：<strong class="num" style="color:var(--text)">${esc(asOf)}</strong></span>
+        ${pickIsStale ? `<span class="stale-badge">⚠ 非当日快照（${esc(asOfYmd)}）</span>` : ""}
         ${msg ? `<span>· ${esc(msg)}</span>` : ""}
         ${syncHint ? `<span class="num">${esc(syncHint)}</span>` : ""}
       `;
@@ -3570,13 +3803,87 @@ export function initDashboardCore() {
         return;
       }
 
+      renderCandidateList(listEl, rawItems, data, status, { scope: "picks" });
+    }
+
+    function fetchPickInsightCached(code) {
+      const key = String(code || "").trim().toUpperCase();
+      if (!key) return Promise.resolve(null);
+      const cached = state.pickInsightCache[key];
+      if (cached && cached.status === "loaded") return Promise.resolve(cached.data);
+      if (cached && cached.status === "loading" && cached.promise) return cached.promise;
+      const promise = apiGet(`/api/stock-insight?code=${encodeURIComponent(key)}`, { silent: true })
+        .then((data) => {
+          state.pickInsightCache[key] = { status: "loaded", data };
+          return data;
+        })
+        .catch((err) => {
+          state.pickInsightCache[key] = { status: "error", error: (err && err.message) || String(err) };
+          return null;
+        });
+      state.pickInsightCache[key] = { status: "loading", promise };
+      return promise;
+    }
+
+    function renderInsightSlotHtml(code) {
+      const key = String(code || "").trim().toUpperCase();
+      const entry = state.pickInsightCache[key];
+      if (!entry || entry.status === "loading") {
+        return `<div class="cand-insight-line">四层入场门控：正在按需加载…</div>`;
+      }
+      if (entry.status === "error" || !entry.data) {
+        return `<div class="cand-insight-line">四层入场门控：暂未获取（点击「看 K 线」可重试）</div>`;
+      }
+      const d = entry.data;
+      const layers = Array.isArray(d.layers) ? d.layers : (Array.isArray(d.gates) ? d.gates : []);
+      const gateHtml = layers.length
+        ? layers.slice(0, 4).map((l) => {
+            const label = l.label || l.name || "门控";
+            const st = String(l.status || l.tone || "").toLowerCase();
+            const txt = st === "pass" || st === "green" || st === "ok" ? "绿" : st === "fail" || st === "red" || st === "block" ? "红" : "黄";
+            const cls = txt === "绿" ? "gate-ok" : txt === "红" ? "gate-block" : "gate-warn";
+            return `<span class="cand-gate-pill ${cls}">${esc(label)}[${txt}]</span>`;
+          }).join("")
+        : "";
+      const total = d.total_score !== undefined && d.total_score !== null && Number.isFinite(Number(d.total_score)) ? Number(d.total_score).toFixed(1) : null;
+      const verdict = d.verdict || d.summary || d.action_label || "";
+      if (!gateHtml && total === null && !verdict) {
+        return `<div class="cand-insight-line">四层入场门控：暂无扩展评分</div>`;
+      }
+      return `<div class="cand-insight-line">
+        ${total !== null ? `<span class="num">诊断总分 <strong>${total}</strong></span>` : ""}
+        ${verdict ? `<span>${esc(verdict)}</span>` : ""}
+        ${gateHtml ? `<div class="cand-gates">${gateHtml}</div>` : ""}
+      </div>`;
+    }
+
+    function renderCandidateList(listEl, rawItems, data, status, { scope = "picks" } = {}) {
+      if (!listEl) return;
+      listEl.replaceChildren();
+      const { ymd: asOfYmd, label: asOfLabel } = resolveAsOf(data, state.lastPicksEnvelopeAsOf);
+      const staleNonToday = isDateStale(asOfYmd, "after");
+      const updateText = asOfLabel || asOfYmd || "—";
+
+      const rerender = () => {
+        if (scope === "home") renderHomePicks();
+        else renderCandidateList(listEl, rawItems, data, status, { scope });
+      };
+
+      const header = document.createElement("div");
+      header.className = "cand-head";
+      header.innerHTML = `<span>标的 / 现价涨跌</span><span>入选理由（策略 + 板块）</span><span>主要风险 / 止损防守</span><span>更新时间</span><span>快捷操作</span>`;
+      listEl.append(header);
+
       let rankIdx = 0;
       for (const item of rawItems) {
         rankIdx += 1;
         const code = String((item && item.code) || "").trim();
-        const name = String((item && item.name) || code || "--").trim();
+        const codeKey = code.toUpperCase();
+        const name = String((item && item.name) || code || "—").trim();
         const strat = getPickStrategyLabel(item && item.strategy);
-        const priceNum = item && item.price !== undefined && item.price !== null ? Number(item.price) : null;
+        const priceNum = item && item.price !== undefined && item.price !== null && Number.isFinite(Number(item.price)) ? Number(item.price) : null;
+        const pctRaw = item && (item.pct_change ?? item.change_pct ?? item.pct);
+        const pctNum = pctRaw !== undefined && pctRaw !== null && Number.isFinite(Number(pctRaw)) ? Number(pctRaw) : null;
         const entryNum = item && item.entry !== undefined && item.entry !== null ? Number(item.entry) : null;
         const stopNum = item && item.stop !== undefined && item.stop !== null ? Number(item.stop) : null;
         let targetNum = item && item.target !== undefined && item.target !== null ? Number(item.target) : null;
@@ -3585,196 +3892,204 @@ export function initDashboardCore() {
         }
         const buyPos = calcSuggestedBuyPosition(entryNum || priceNum, stopNum);
         const plan = describePickPlan({ ...item, target: targetNum }, { daily: true });
-        const scoreNum = item && item.score !== undefined && item.score !== null ? Number(item.score) : null;
-        const reviewLabel = item.ai_review?.mode === "neon" ? "AI 已复审" : "规则观察";
-        const scoreBadgeHtml = scoreNum !== null && Number.isFinite(scoreNum)
-          ? `<span class="badge source-tag num">综合分 ${scoreNum.toFixed(1)} / 100 · ${reviewLabel}</span>`
-          : "";
+        const scoreNum = item && item.score !== undefined && item.score !== null && Number.isFinite(Number(item.score)) ? Number(item.score) : null;
         const secName = item && item.sector_name ? String(item.sector_name) : "";
-        const secScoreNum = item && item.sector_score !== null && item.sector_score !== undefined ? Number(item.sector_score) : null;
-        const secBadgeHtml = secName
-          ? `<span class="badge source-tag">${esc(secName)}${secScoreNum !== null && Number.isFinite(secScoreNum) ? ` · 板块强 ${secScoreNum.toFixed(1)}` : ""}</span>`
-          : "";
+        const secScoreNum = item && item.sector_score !== null && item.sector_score !== undefined && Number.isFinite(Number(item.sector_score)) ? Number(item.sector_score) : null;
         const hotRank = item && item.hot_rank ? Number(item.hot_rank) : null;
-        const hotBadgeHtml = hotRank ? `<span class="badge pick-running num">热股 #${hotRank}</span>` : "";
+        const isHeld = !REVIEW_MODE && state.positions.some((p) => p.thscode === code);
+        const isExpanded = state.pickExpandedCode === codeKey;
+
+        const stopPct = stopNum && (entryNum || priceNum) && stopNum > 0
+          ? (((stopNum - (entryNum || priceNum)) / (entryNum || priceNum)) * 100).toFixed(1)
+          : null;
+        const riskLine = item?.ai_review?.risk
+          ? String(item.ai_review.risk)
+          : stopNum
+          ? `跌破止损位 ${fmtPrice(stopNum, code)} 退出`
+          : "暂未设定止损位";
+        const defenseLine = stopNum
+          ? `防守止损 ${fmtPrice(stopNum, code)}${stopPct !== null ? ` (${stopPct}%)` : ""}${targetNum ? ` · 目标 ${fmtPrice(targetNum, code)}` : ""}`
+          : "防守位：—（点击行查看）";
+
         const bd = item && item.score_breakdown && typeof item.score_breakdown === "object" ? item.score_breakdown : null;
         const peStr = item && item.pe_ttm !== null && item.pe_ttm !== undefined ? `PE(TTM) ${Number(item.pe_ttm).toFixed(1)}` : "";
         const pbStr = item && item.pb_mrq !== null && item.pb_mrq !== undefined ? `PB ${Number(item.pb_mrq).toFixed(2)}` : "";
         const valText = [peStr, pbStr].filter(Boolean).join(" / ");
-        const breakdownHtml = bd
-          ? `<div class="pick-breakdown-bar num">
-              <strong>多维评分拆解：</strong>
-              <span>量价 ${Number(bd.tech || 0).toFixed(1)}</span>
-              <span>板块 ${secScoreNum === null ? "未匹配" : fmtNum(bd.sector_bonus,1)}</span>
-              <span>估值 ${valText ? fmtNum(bd.valuation_bonus,1) : "未获取"}</span>
-              <span>热榜 ${hotRank ? fmtNum(bd.heat_bonus,1) : item.hot_checked ? "未进前 50" : "未获取"}</span>
-              ${valText ? `<span style="margin-left:auto;">${esc(valText)}</span>` : ""}
-            </div>`
-          : "";
-        const isHeld = !REVIEW_MODE && state.positions.some((p) => p.thscode === code);
-
-        const aiRev = item && item.ai_review && typeof item.ai_review === "object" && item.ai_review.mode === "neon"
-          ? item.ai_review
-          : null;
-        const modelNote = typeof (item && item.model_note) === "string" ? item.model_note.trim() : "";
-        const modelHtml = aiRev
-          ? `
-            <div class="ai-review-box">
-              <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:2px;">
-                <span class="badge pick-ready">AI 书本战法复审</span>
-                ${aiRev.ai_score ? `<span class="badge source-tag num">AI 复审分 ${Number(aiRev.ai_score).toFixed(1)}</span>` : ""}
-                ${Array.isArray(aiRev.books) ? aiRev.books.map(b => `<span class="badge">${esc(b)}</span>`).join("") : ""}
-              </div>
-              <div><strong>入选逻辑：</strong>${esc(aiRev.thesis || "")}</div>
-              <div><strong>反例风险：</strong>${esc(aiRev.risk || "")}</div>
-              <div><strong>次日确认：</strong>${esc(aiRev.confirm || "")}</div>
-            </div>
-          `
-          : modelNote
-          ? `
-            <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:4px;">
-              <span class="badge source-tag">模型状态：已附带模型解读</span>
-            </div>
-            <div>${esc(modelNote)}</div>
-          `
-          : `
-            <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
-              <span class="badge risk-unknown">模型状态：规则与多维数据生成（未开启大模型解读）</span>
-            </div>
-          `;
-
         const graph = item && item.graph && typeof item.graph === "object" ? item.graph : null;
-        const graphMode = graph && typeof graph.mode === "string" && graph.mode.trim() ? graph.mode.trim() : "未提供";
-        const graphBooks = Number.isInteger(graph?.books) ? graph.books : 0;
-        const graphEvidence = graph && Array.isArray(graph.evidence)
-          ? graph.evidence.filter((e) => e && typeof e === "object")
-          : [];
-
+        const graphEvidence = graph && Array.isArray(graph.evidence) ? graph.evidence.filter((e) => e && typeof e === "object") : [];
         const evidenceListHtml = graphEvidence.length
-          ? `<ul class="evidence-book-list" style="margin-top:6px;">${graphEvidence
-              .map((ev) => {
-                const book = typeof ev.book === "string" ? ev.book : "未知书目";
-                const locator = typeof ev.locator === "string" ? ev.locator : "";
-                const point = typeof ev.point === "string" ? ev.point : "";
-                return `<li><span class="evidence-book-meta">${esc(book)}${locator ? " " + esc(locator) : ""}</span>${point ? "：" + esc(point) : ""}</li>`;
-              })
-              .join("")}</ul>`
-          : `<div class="evidence-note" style="margin-top:4px;">暂无具体书籍段落定位条目。</div>`;
+          ? `<ul class="evidence-book-list">${graphEvidence.map((ev) => `<li><span class="evidence-book-meta">${esc(ev.book || "未知书目")}${ev.locator ? " " + esc(ev.locator) : ""}</span>${ev.point ? "：" + esc(ev.point) : ""}</li>`).join("")}</ul>`
+          : `<div class="cand-muted">暂无具体书籍段落定位条目。</div>`;
 
-        const kfPick = state.kronosBatchMap && state.kronosBatchMap[code.toUpperCase()];
-        const kfPickHtml = kfPick && kfPick.summary ? (() => {
-          const ksm = kfPick.summary;
-          const kpl = kfPick.plan || null;
-          const kret = Number(ksm.expected_return_pct || 0);
-          const kcls = kret > 0 ? "up" : kret < 0 ? "down" : "";
-          const kprob = Number(ksm.up_prob_pct || 0).toFixed(0);
-          const ktag = kfPick.engine === "kronos" ? kfPick.model : "统计基线";
-          return `<div class="kronos-pick-box" title="点击进入个股 K 线查看 Kronos 预测区间与关键价位">
-            <div class="kronos-pick-head">
-              <span class="kronos-badge ${kfPick.engine === "kronos" ? "" : "fallback"}">${esc(ktag)}</span>
-              <span>5日预期: <strong class="num ${kcls}">${kret >= 0 ? "+" : ""}${kret.toFixed(2)}%</strong> · ${esc(ksm.direction || "震荡")}</span>
-              <span>看涨概率 <strong class="num">${kprob}%</strong></span>
-              ${kpl ? `<span class="kronos-action-pill ${esc(kpl.action_tone || "neutral")}">${esc(kpl.action_label || "区间观望")}</span>` : ""}
-            </div>
-            ${kpl ? `<div class="num" style="color:var(--text-dim);">
-              防守 <strong style="color:#f97316;">${esc(fmtPrice(kpl.defense_price, code))}</strong> (${Number(kpl.defense_pct || 0).toFixed(1)}%)
-              · 止损 <strong class="down">${esc(fmtPrice(kpl.stop_loss_price, code))}</strong> (${Number(kpl.stop_loss_pct || 0).toFixed(1)}%)
-              · 止盈 <strong class="up">${esc(fmtPrice(kpl.take_profit_price, code))}</strong> (+${Number(kpl.take_profit_pct || 0).toFixed(1)}%)
-              · 盈亏比 <strong>${Number(kpl.risk_reward_ratio || 0).toFixed(2)}</strong>
-            </div>
-            <div style="color:var(--text);">${esc(kpl.position_hint || "")}</div>` : ""}
-          </div>`;
-        })() : "";
+        const aiRev = item && item.ai_review && typeof item.ai_review === "object" && item.ai_review.mode === "neon" ? item.ai_review : null;
+        const proHtml = aiRev
+          ? `<div class="cand-kv"><strong>AI 复审入选逻辑：</strong>${esc(aiRev.thesis || "—")}</div>
+             <div class="cand-kv"><strong>次日确认：</strong>${esc(aiRev.confirm || "—")}</div>`
+          : `<div class="cand-kv">${esc(item.reason || "—")}</div>`;
+        const conHtml = aiRev
+          ? `<div class="cand-kv cand-risk-text">⚠ 反例风险：${esc(aiRev.risk || "—")}</div>`
+          : `<div class="cand-kv cand-risk-text">⚠ ${esc(riskLine)}</div>`;
 
-        const card = document.createElement("article");
-        card.className = "pick-card";
-        card.innerHTML = `
-          <div class="pick-card-head">
-            <div class="pick-card-title">
-              <span class="badge num">#${rankIdx}</span>
-              <span class="link-code pick-open-title" title="点击进入个股与 K 线看板" style="font-size:16px;font-weight:700;">${esc(name)} <span class="stock-code num" style="font-weight:400;">${esc(code)}</span></span>
-              ${secBadgeHtml}
-              <span class="badge ${strat.cls}">${esc(strat.label)}</span>
-              ${scoreBadgeHtml}
-              ${hotBadgeHtml}
-              ${isHeld ? `<span class="badge pick-held">已持仓</span>` : ""}
+        const kfPick = state.kronosBatchMap && state.kronosBatchMap[codeKey];
+        const kfText = kfPick && kfPick.summary
+          ? `5日预期 ${fmtPctArrow(kfPick.summary.expected_return_pct, 2, false)} · 看涨概率 ${Number(kfPick.summary.up_prob_pct || 0).toFixed(0)}%`
+          : "暂无（进入 K 线或高级区可按需测算）";
+
+        const wrap = document.createElement("article");
+        wrap.className = `cand-item${isExpanded ? " is-expanded" : ""}`;
+        wrap.innerHTML = `
+          <div class="cand-row" role="button" tabindex="0" aria-expanded="${isExpanded ? "true" : "false"}">
+            <div class="cand-col cand-col-name">
+              <div class="cand-name-line">
+                <span class="row-caret">${isExpanded ? "▾" : "▸"}</span>
+                <strong>${esc(name)}</strong>
+                <span class="stock-code num">${esc(code)}</span>
+                ${isHeld ? `<span class="badge pick-held">已持仓</span>` : ""}
+              </div>
+              <div class="cand-price-line num ${colorClass(pctNum)}">
+                ${priceNum === null ? "—" : fmtPrice(priceNum, code)}
+                <span class="cand-pct">${pctNum === null ? "— 暂无涨跌" : esc(fmtPctArrow(pctNum, 2, true))}</span>
+              </div>
+            </div>
+            <div class="cand-col cand-col-reason">
+              <div class="cand-reason-main">${esc(pickReasonSummary(item) || "—")}</div>
+              <div class="cand-reason-sub">
+                <span>${esc(strat.label)}</span>
+                ${secName ? ` · ${esc(secName)}${secScoreNum !== null ? ` (${secScoreNum.toFixed(1)})` : ""}` : ""}
+                ${scoreNum !== null ? ` · 综合分 <strong class="num">${scoreNum.toFixed(1)}</strong>` : ""}
+                ${hotRank ? ` · 热股 #${hotRank}` : ""}
+              </div>
+            </div>
+            <div class="cand-col cand-col-risk">
+              <div class="cand-risk-main">${esc(riskLine)}</div>
+              <div class="cand-risk-sub num">${esc(defenseLine)}</div>
+            </div>
+            <div class="cand-col cand-col-time num">
+              <div>${esc(updateText)}</div>
+              ${staleNonToday ? `<div class="cand-stale">⚠ 非当日行情</div>` : `<div class="cand-muted">${esc(getPickStatusMeta(status).label)}</div>`}
+            </div>
+            <div class="cand-col cand-col-ops">
+              <button class="btn sm cand-chart-btn" type="button">看 K 线</button>
+              ${REVIEW_MODE ? "" : (status === "ready" && plan.valid && buyPos.shares >= 100
+                ? `<button class="btn sm primary cand-sim-btn" type="button">模拟买</button>`
+                : `<button class="btn sm cand-watch-btn" type="button">加自选</button>`)}
             </div>
           </div>
-
-          ${renderPickPlanSummary(plan, pickReasonSummary(item))}
-          ${kfPickHtml}
-          <details>
-          <summary>量价、评分与书本依据</summary>
-          ${breakdownHtml}
-          <div class="pick-reason">${esc(item.reason || "")}</div>
-          <div class="pick-model-box">${modelHtml}</div>
-          <div class="pick-graph-box">
-            <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
-              <strong>书籍出处</strong>
-              <span class="badge">检索模式：${esc(graphMode)}</span>
-              <span class="stock-code">策略图覆盖 ${graphBooks} 册 · 以下为相关观点，不代表全部条件已验证</span>
+          ${isExpanded ? `
+          <div class="cand-drawer">
+            <div class="cand-drawer-head">
+              <strong>展开证据 · ${esc(name)}（${esc(code)}）</strong>
+              <span class="brand-sub">左栏正方依据 · 右栏反方风险与执行</span>
             </div>
-            ${evidenceListHtml}
-          </div>
-          </details>
-
-          <div class="pick-actions">
-            <button class="btn sm pick-chart-btn" type="button">看 K 线</button>
-            ${REVIEW_MODE ? "" : `<button class="btn sm pick-watch-btn" type="button">加入自选</button>${status === "ready" && plan.valid && buyPos.shares >= 100 ? '<button class="btn sm pick-sim-btn" type="button">查看模拟计划</button>' : ""}`}
-          </div>
+            <div class="cand-drawer-grid">
+              <div class="cand-drawer-col">
+                <h4>正方理由 · 子分与策略出处</h4>
+                ${proHtml}
+                <div class="cand-breakdown num">
+                  <span>量价 ${bd ? fmtNum(bd.tech, 1) : "—"}</span>
+                  <span>板块 ${bd && secScoreNum !== null ? fmtNum(bd.sector_bonus, 1) : "—"}</span>
+                  <span>估值 ${bd && valText ? fmtNum(bd.valuation_bonus, 1) : "—"}</span>
+                  <span>热榜 ${bd && hotRank ? fmtNum(bd.heat_bonus, 1) : "—"}</span>
+                </div>
+                ${valText ? `<div class="cand-muted num">${esc(valText)}</div>` : ""}
+                <div class="cand-insight-slot" data-insight-code="${esc(codeKey)}">${renderInsightSlotHtml(codeKey)}</div>
+                <div class="cand-books">
+                  <div class="cand-books-title">策略出处（读书笔记）</div>
+                  ${evidenceListHtml}
+                </div>
+              </div>
+              <div class="cand-drawer-col">
+                <h4>反方风险 · 止损计划与操作</h4>
+                ${conHtml}
+                ${plan.valid ? `<div class="cand-kv">${esc(plan.trigger)}</div><div class="cand-kv">${esc(plan.cancel)}</div><div class="cand-kv num">${esc(plan.risk)}</div>` : `<div class="cand-kv">${esc(plan.title)}</div>`}
+                <div class="cand-kv num">建议仓位：${esc(buyPos.text)}（${esc(buyPos.sub)}）</div>
+                <div class="cand-kv">Kronos 5日预演：${esc(kfText)}</div>
+                <div class="cand-drawer-actions">
+                  <button class="btn sm cand-chart-btn2" type="button">打开 K 线与完整诊断</button>
+                  ${REVIEW_MODE ? "" : `<button class="btn sm cand-watch-btn2" type="button">加入自选</button>`}
+                  ${REVIEW_MODE || !(status === "ready" && plan.valid && buyPos.shares >= 100) ? "" : `<button class="btn sm primary cand-sim-btn2" type="button">一键转入模拟买入</button>`}
+                  <button class="btn sm cand-collapse-btn" type="button">收起依据</button>
+                </div>
+              </div>
+            </div>
+          </div>` : ""}
         `;
 
         const openPickWithKronos = () => {
-          const kf = state.kronosBatchMap && state.kronosBatchMap[code.toUpperCase()];
+          const kf = state.kronosBatchMap && state.kronosBatchMap[codeKey];
           if (kf) state.kronosForecast = kf;
           openStock(code, name);
         };
-        const titleLink = card.querySelector(".pick-open-title");
-        if (titleLink) {
-          titleLink.addEventListener("click", openPickWithKronos);
-        }
-        const chartBtn = card.querySelector(".pick-chart-btn");
-        if (chartBtn) {
-          chartBtn.addEventListener("click", openPickWithKronos);
-        }
-        const kfBoxEl = card.querySelector(".kronos-pick-box");
-        if (kfBoxEl) {
-          kfBoxEl.addEventListener("click", openPickWithKronos);
-        }
-        const watchBtn = card.querySelector(".pick-watch-btn");
-        if (watchBtn) {
-          const syncWatchBtn = () => {
+        const toggleExpand = () => {
+          state.pickExpandedCode = state.pickExpandedCode === codeKey ? null : codeKey;
+          rerender();
+          if (state.pickExpandedCode === codeKey) {
+            const cached = state.pickInsightCache[codeKey];
+            if (!cached || cached.status === "error") {
+              fetchPickInsightCached(codeKey).then(() => {
+                if (state.pickExpandedCode !== codeKey) return;
+                const slot = listEl.querySelector(`.cand-insight-slot[data-insight-code="${CSS.escape(codeKey)}"]`);
+                if (slot) slot.innerHTML = renderInsightSlotHtml(codeKey);
+              });
+            }
+          }
+        };
+
+        const rowEl = wrap.querySelector(".cand-row");
+        rowEl.addEventListener("click", (e) => {
+          if (e.target.closest("button")) return;
+          toggleExpand();
+        });
+        rowEl.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            if (e.target.closest("button")) return;
+            e.preventDefault();
+            toggleExpand();
+          }
+        });
+        wrap.querySelector(".cand-chart-btn")?.addEventListener("click", (e) => { e.stopPropagation(); openPickWithKronos(); });
+        wrap.querySelector(".cand-chart-btn2")?.addEventListener("click", openPickWithKronos);
+        wrap.querySelector(".cand-collapse-btn")?.addEventListener("click", () => { state.pickExpandedCode = null; rerender(); });
+
+        const bindWatch = (btn) => {
+          if (!btn) return;
+          const sync = () => {
             const exists = state.watchlist.includes(code);
-            watchBtn.disabled = exists;
-            watchBtn.textContent = exists ? "已在自选" : "+ 加入自选";
+            btn.disabled = exists;
+            btn.textContent = exists ? "已在自选" : "+ 加自选";
           };
-          syncWatchBtn();
-          watchBtn.addEventListener("click", () => {
+          sync();
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
             if (code && !state.watchlist.includes(code)) {
               state.watchlist.push(code);
               saveWatchlist();
             }
-            syncWatchBtn();
+            sync();
           });
-        }
-        const simBtn = card.querySelector(".pick-sim-btn");
-        if (simBtn) {
-          simBtn.addEventListener("click", () => {
-            openSimTradePrefill({
-              side: "buy",
-              thscode: code,
-              name,
-              price: entryNum,
-              shares: buyPos.shares,
-              review_id: item.review_id, strategy: item.strategy,
-              stop_price: item && item.stop,
-              target_price: targetNum,
-              reason: `推荐股（${strat.label}，推荐分 ${scoreNum !== null ? scoreNum.toFixed(1) : "--"}，建议${buyPos.text}）转入模拟`,
-            });
-          });
-        }
+        };
+        bindWatch(wrap.querySelector(".cand-watch-btn"));
+        bindWatch(wrap.querySelector(".cand-watch-btn2"));
 
-        listEl.append(card);
+        const doSim = (e) => {
+          e.stopPropagation();
+          openSimTradePrefill({
+            side: "buy",
+            thscode: code,
+            name,
+            price: entryNum,
+            shares: buyPos.shares,
+            review_id: item.review_id,
+            strategy: item.strategy,
+            stop_price: item && item.stop,
+            target_price: targetNum,
+            reason: `推荐股（${strat.label}，推荐分 ${scoreNum !== null ? scoreNum.toFixed(1) : "—"}，建议${buyPos.text}）转入模拟`,
+          });
+        };
+        wrap.querySelector(".cand-sim-btn")?.addEventListener("click", doSim);
+        wrap.querySelector(".cand-sim-btn2")?.addEventListener("click", doSim);
+
+        listEl.append(wrap);
       }
     }
 
@@ -3997,7 +4312,9 @@ export function initDashboardCore() {
         state.loadedTabs.add("picks");
         picksLastStatus = body.data.status || null;
         pill.textContent = `已同步 ${body.fetched_at ? String(body.fetched_at).slice(11, 19) : ""}`;
+        state.lastPicksEnvelopeAsOf = body.as_of || null;
         renderPicksView(body.data, body.fetched_at || null);
+        if (state.activeTab === "home") renderHomePicks();
         loadStrongPicks();
 
         if (body.data.status === "running" && state.activeTab === "picks" && !document.hidden) {
@@ -8185,6 +8502,7 @@ export function initDashboardCore() {
 
     // ---------- 分组导航与 Tab 切换 ----------
     const NAV_GROUPS = {
+      home: { label: "首页简报", tabs: [{ id: "home", label: "首页简报" }] },
       portfolio: {
         label: "持仓与模拟",
         tabs: [
@@ -8238,7 +8556,7 @@ export function initDashboardCore() {
 
     function switchTab(tab, autoLoad = true) {
       if (REVIEW_MODE && tab === "vibe") return;
-      if (REVIEW_MODE && (tab === "picks" || tab === "review")) return;
+      if (REVIEW_MODE && (tab === "picks" || tab === "review" || tab === "home")) return;
       if (tab !== "picks") {
         pickSeq++;
         stopPicksPolling(true);
@@ -8256,7 +8574,7 @@ export function initDashboardCore() {
       state.activeTab = tab;
       const activeGroup = TAB_TO_GROUP[tab] || tab;
       if (NAV_GROUPS[activeGroup]) groupLastTab[activeGroup] = tab;
-      marketPanel.hidden = !["stock","positions","vibe"].includes(tab);
+      marketPanel.hidden = !["home","stock","vibe"].includes(tab);
       loadMarketOverview();
       document.querySelectorAll(".tab-btn").forEach((b) => {
         const isMatch = b.dataset.group ? b.dataset.group === activeGroup : b.dataset.tab === tab;
@@ -8269,7 +8587,7 @@ export function initDashboardCore() {
       if (tab === "stock" && state.stockData) {
         requestAnimationFrame(drawKline);
       }
-      if (autoLoad && (!state.loadedTabs.has(tab) || tab === "watchlist" || tab === "positions" || tab === "picks" || tab === "sim" || tab === "review")) {
+      if (autoLoad && (!state.loadedTabs.has(tab) || tab === "home" || tab === "watchlist" || tab === "positions" || tab === "picks" || tab === "sim" || tab === "review")) {
         loadTabData(tab, false);
       }
     }
@@ -8413,6 +8731,7 @@ export function initDashboardCore() {
     function loadTabData(tab, refresh, opts = {}) {
       if (tab === "intel") return loadIntel(refresh);
       if (tab === "vibe" && !REVIEW_MODE) return loadVibe(refresh);
+      if (tab === "home" && !REVIEW_MODE) return loadHomeBrief(refresh);
       if (tab === "picks" && !REVIEW_MODE) return loadPicks(refresh);
       if (tab === "sim" && !REVIEW_MODE) return loadSimView(refresh, opts);
       if (tab === "review" && !REVIEW_MODE) return loadReviewCenter(refresh);
@@ -8496,6 +8815,7 @@ export function initDashboardCore() {
     document.getElementById("addToPosBtn").addEventListener("click", () => {
       switchTab("positions", true);
       const existing = state.positions.find((p) => p.thscode === state.currentCode);
+      setPosFormOpen(true);
       document.getElementById("posCodeInput").value = state.currentCode;
       if (existing) {
         const defense = getRiskDefense(existing.thscode);
@@ -9123,7 +9443,7 @@ export function initDashboardCore() {
         if (state.simPortfolio) renderSimPortfolio(state.simPortfolio);
         if (state.lastPicksData) renderPicksView(state.lastPicksData, state.lastPicksFetchedAt);
         if (state.lastWatchlistData) renderWatchlistTable();
-        renderKronosBatchBar("positions");
+        // T-P1-04: 默认不在持仓表顶部自动展开 Kronos 摘要条，点击行展开或点「Kronos 持仓预测」再显示
         renderKronosBatchBar("sim");
         renderKronosBatchBar("picks");
         renderKronosBatchBar("watchlist");
@@ -9143,7 +9463,10 @@ export function initDashboardCore() {
     document.getElementById("pickKronosBtn")?.addEventListener("click", () => runKronosBatch("picks"));
     document.getElementById("watchKronosBtn")?.addEventListener("click", () => runKronosBatch("watchlist"));
 
-    function renderMarketKronosPanel(data, fallbackModel = "Kronos-small") {
+    let lastMarketKronosSnap = null;
+    function renderMarketKronosPanel(data, fallbackModel = "Kronos-small", opts = {}) {
+      lastMarketKronosSnap = data;
+      const autoCollapsed = Boolean(opts && opts.collapsed);
       const panel = document.getElementById("marketKronosPanel");
       if (!panel || !data || !Array.isArray(data.indexes) || !data.indexes.length) return;
       const ms = data.market_summary || {};
@@ -9186,7 +9509,9 @@ export function initDashboardCore() {
           </div>` : ""}
         </div>`;
       }).join("");
-      panel.hidden = false;
+      panel.hidden = autoCollapsed;
+      const kBtn = document.getElementById("marketKronosBtn");
+      if (kBtn && !marketKronosLoading) kBtn.textContent = panel.hidden ? "大盘预测 ▾" : "收起大盘预测";
       panel.innerHTML = `
         <div class="market-kronos-head">
           <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;">
@@ -9204,6 +9529,8 @@ export function initDashboardCore() {
       `;
       document.getElementById("marketKronosCloseBtn")?.addEventListener("click", () => {
         panel.hidden = true;
+        const kBtn = document.getElementById("marketKronosBtn");
+        if (kBtn && !marketKronosLoading) kBtn.textContent = "大盘预测 ▾";
       });
     }
 
@@ -9214,7 +9541,7 @@ export function initDashboardCore() {
         const body = await res.json().catch(() => null);
         const snap = body && body.ok ? body.data : null;
         if (snap && Array.isArray(snap.indexes) && snap.indexes.length) {
-          renderMarketKronosPanel(snap);
+          renderMarketKronosPanel(snap, "Kronos-small", { collapsed: true });
         }
       } catch {}
     }
@@ -9255,7 +9582,16 @@ export function initDashboardCore() {
       }
     }
 
-    document.getElementById("marketKronosBtn")?.addEventListener("click", () => runMarketKronosForecast(false));
+    document.getElementById("marketKronosBtn")?.addEventListener("click", () => {
+      const panel = document.getElementById("marketKronosPanel");
+      if (panel && lastMarketKronosSnap && panel.innerHTML.trim()) {
+        panel.hidden = !panel.hidden;
+        const kBtn = document.getElementById("marketKronosBtn");
+        if (kBtn && !marketKronosLoading) kBtn.textContent = panel.hidden ? "大盘预测 ▾" : "收起大盘预测";
+        return;
+      }
+      runMarketKronosForecast(false);
+    });
 
     document.querySelectorAll(".range-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -9804,7 +10140,7 @@ export function initDashboardCore() {
         if (state.simPortfolio && typeof renderSimPortfolio === "function") renderSimPortfolio(state.simPortfolio);
         if (state.lastPicksData && typeof renderPicksView === "function") renderPicksView(state.lastPicksData, state.lastPicksFetchedAt);
         if (state.lastWatchlistData && typeof renderWatchlistTable === "function") renderWatchlistTable();
-        renderKronosBatchBar("positions");
+        // T-P1-04: 持仓页默认不自动弹出顶部 Kronos 摘要条
         renderKronosBatchBar("sim");
         renderKronosBatchBar("picks");
         renderKronosBatchBar("watchlist");
@@ -10212,26 +10548,68 @@ export function initDashboardCore() {
       if (val >= 10000) return (val / 10000).toFixed(2) + " 万亿";
       return val.toFixed(0) + " 亿";
     }
-    function renderMarketOverview(data) {
+    function renderMarketOverview(data, envelopeAsOf = null) {
       lastMarketOverviewData = data;
       try {
         if ((localStorage.getItem("ashare_dashboard_theme") || "auto") === "auto") {
           applyDashboardTheme("auto");
         }
       } catch {}
-      const phase = {open:"盘中",after:"收盘",break:"午间休市",closed:"休市",preopen:"盘前",unknown:"交易日待确认"}[data.session];
+      const phase = {open:"盘中",after:"收盘",break:"午间休市",closed:"休市",preopen:"盘前",unknown:"交易日待确认"}[data.session] || "待确认";
       const time = ts => fmtTs(ts).split(" ").pop();
       const counts = data.breadth;
       const b = counts && counts.up+counts.down+counts.flat>0 ? counts : null;
       const title = document.getElementById("marketDirection");
+      const asOfEl = document.getElementById("marketAsOf");
       const body = document.getElementById("marketNumbers");
       const detail = document.getElementById("marketDetailPanel");
-      title.textContent = data.date+" · "+phase;
-      if (!["open","break","after"].includes(data.session)) {
-        body.textContent = "当前不判断当日风向，未使用上一交易日数据。";
-        if (detail) detail.innerHTML = "";
+      const detailToggle = document.getElementById("marketDetailToggle");
+      const { ymd: asOfYmd, label: asOfLabel } = resolveAsOf(data, envelopeAsOf);
+      const isLivePhase = ["open","break","after"].includes(data.session);
+      const staleNonToday = isDateStale(asOfYmd, data.session);
+      const idxTs = Number(data.index_ts || 0);
+      const lagMin = (data.session === "open" && idxTs > 0) ? Math.floor((Date.now() - idxTs) / 60000) : 0;
+      const isDelayed = lagMin >= 5;
+      title.textContent = (asOfLabel || data.date || "--") + " · " + phase;
+
+      if (asOfEl) {
+        const chips = [];
+        chips.push(`<span class="market-asof-text num">数据时间: ${esc(asOfLabel || data.date || "—")}${isLivePhase && data.index_ts ? " " + esc(time(data.index_ts)) : ""}</span>`);
+        if (staleNonToday) {
+          chips.push(`<span class="stale-badge">⚠ 非当日行情（${esc(asOfYmd)}）· 仅作参考</span>`);
+        } else if (isDelayed) {
+          chips.push(`<span class="stale-badge">⚠ 指数数据已延迟 ${lagMin} 分钟 · 仅作参考</span>`);
+        }
+        if (isLivePhase && data.limit_ts && data.session === "open") {
+          const limLag = Math.floor((Date.now() - Number(data.limit_ts)) / 60000);
+          if (limLag >= 5) chips.push(`<span class="stale-badge">⚠ 涨停池已延迟 ${limLag} 分钟</span>`);
+        }
+        if (!isLivePhase) {
+          chips.push(`<span class="market-asof-muted">当前${esc(phase)}，Kronos 与详情已默认折叠</span>`);
+        }
+        asOfEl.innerHTML = chips.join(" ");
+      }
+
+      if (!isLivePhase) {
+        body.innerHTML = `<div class="market-preopen-note">当前不判断当日风向，未使用上一交易日数据。</div>`;
+        if (detail) {
+          detail.innerHTML = "";
+          detail.hidden = true;
+        }
+        if (detailToggle) {
+          detailToggle.disabled = true;
+          detailToggle.textContent = "详情（开盘后可用）";
+          detailToggle.title = "盘前或休市时段暂无盘中详情可展开";
+        }
         return;
       }
+
+      if (detailToggle) {
+        detailToggle.disabled = false;
+        detailToggle.title = "展开或收起涨跌分布与异动雷达";
+        if (detail) detailToggle.textContent = detail.hidden ? "展开大盘详情" : "收起大盘详情";
+      }
+
       const summary = ["指数"+(data.direction || "数据不全")];
       if (b) summary.push(b.up>b.down?"涨多跌少":b.up<b.down?"跌多涨少":"涨跌家数持平");
       if (data.heat) summary.push("涨停情绪 "+data.heat+"（"+data.limit_up+" 家）");
@@ -10240,25 +10618,25 @@ export function initDashboardCore() {
       const cards = allIndices.map(r=>{
         const color = r.pct>0?"var(--up)":r.pct<0?"var(--down)":"var(--text)";
         return '<div><span>'+esc(r.name)+'</span><div class="num"><b>'+fmtNum(r.price)+'</b> <strong style="color:'+color+'">'+
-          (r.pct>0?"+":"")+fmtNum(r.pct)+'%</strong></div></div>';
+          esc(fmtPctArrow(r.pct, 2, true))+'</strong></div></div>';
       }).join("");
       let distribution = "涨跌分布暂缺，等待完整市场快照。";
       if (b) {
         const total = b.up+b.down+b.flat;
-        distribution = '<div class="market-split"><b style="color:var(--up)">上涨 '+b.up+' 家（'+fmtNum(b.up_pct,1)+'%）</b>'+
-          '<span>平盘 '+b.flat+'</span><b style="color:var(--down)">下跌 '+b.down+' 家</b></div>'+
+        distribution = '<div class="market-split"><b style="color:var(--up)">▲ 上涨 '+b.up+' 家（'+fmtNum(b.up_pct,1)+'%）</b>'+
+          '<span>平盘 '+b.flat+'</span><b style="color:var(--down)">▼ 下跌 '+b.down+' 家</b></div>'+
           '<div class="market-track"><i style="width:'+100*b.up/total+'%;background:var(--up)"></i>'+
           '<i style="width:'+100*b.down/total+'%;background:var(--down)"></i></div>';
       }
       const medVal = b && b.median_pct !== null && b.median_pct !== undefined ? Number(b.median_pct) : null;
       const medColor = medVal === null ? "var(--text)" : medVal > 0 ? "var(--up)" : medVal < 0 ? "var(--down)" : "var(--text)";
-      const medText = medVal === null ? "--" : (medVal > 0 ? "+" : "") + fmtNum(medVal, 2) + "%";
+      const medText = medVal === null ? "—" : fmtPctArrow(medVal, 2, false);
       const kpiStrip = '<div class="market-kpi-strip num">'+
         '<span class="market-kpi-chip">两市成交 <strong>'+esc(formatTurnoverYi(b ? b.total_turnover_yi : null))+'</strong></span>'+
         '<span class="market-kpi-chip">涨跌中位 <strong style="color:'+medColor+'">'+esc(medText)+'</strong></span>'+
-        '<span class="market-kpi-chip">涨停 <strong style="color:var(--up)">'+(data.limit_up ?? "--")+'</strong> / 跌停 <strong style="color:var(--down)">'+(data.limit_down ?? "--")+'</strong></span>'+
-        '<span class="market-kpi-chip">炸板 <strong>'+(data.limit_break ?? "--")+(data.break_rate_pct !== null && data.break_rate_pct !== undefined ? "（"+fmtNum(data.break_rate_pct,1)+"%）" : "")+'</strong></span>'+
-        '<span class="market-kpi-chip">最高连板 <strong style="color:var(--accent)">'+(data.max_board ? data.max_board+" 板" : "--")+'</strong></span>'+
+        '<span class="market-kpi-chip">涨停 <strong style="color:var(--up)">'+(data.limit_up ?? "—")+'</strong> / 跌停 <strong style="color:var(--down)">'+(data.limit_down ?? "—")+'</strong></span>'+
+        '<span class="market-kpi-chip">炸板 <strong>'+(data.limit_break ?? "—")+(data.break_rate_pct !== null && data.break_rate_pct !== undefined ? "（"+fmtNum(data.break_rate_pct,1)+"%）" : "")+'</strong></span>'+
+        '<span class="market-kpi-chip">最高连板 <strong style="color:var(--accent)">'+(data.max_board ? data.max_board+" 板" : "—")+'</strong></span>'+
         '</div>';
       const sources = ["同花顺", "指数 "+(allIndices.length?time(data.index_ts):"待更新"),
         "沪深京 "+(b?time(b.timestamp)+" · 未统计 "+b.excluded+" 家":"待更新"),
@@ -10327,6 +10705,7 @@ export function initDashboardCore() {
         document.getElementById("marketRadarRefreshBtn")?.addEventListener("click", () => loadMarketRadar(true));
         if (marketRadarData) renderMarketRadar();
       }
+      if (state.activeTab === "home") renderHomeRiskBar();
     }
     let marketRadarData = null;
     let marketRadarTab = "skyrocket";
@@ -10391,7 +10770,7 @@ export function initDashboardCore() {
         const res = await fetch("/api/market-overview"+(force?"?refresh=1":""),{cache:"no-store"});
         const json = await res.json();
         if (!res.ok || !json.ok) throw Error();
-        renderMarketOverview(json.data);
+        renderMarketOverview(json.data, json.as_of || null);
         marketChecked = Date.now();
       } catch {
         document.getElementById("marketDirection").textContent = "暂时无法获取行情";
@@ -10406,7 +10785,10 @@ export function initDashboardCore() {
     const marketDetailToggle = document.getElementById("marketDetailToggle");
     marketDetailToggle?.addEventListener("click", () => {
       const panel = document.getElementById("marketDetailPanel");
-      if (!panel) return;
+      if (!panel || marketDetailToggle.disabled || !panel.innerHTML.trim()) {
+        if (panel) panel.hidden = true;
+        return;
+      }
       panel.hidden = !panel.hidden;
       marketDetailToggle.textContent = panel.hidden ? "展开大盘详情" : "收起大盘详情";
       if (!panel.hidden && !marketRadarData) loadMarketRadar(false);
@@ -11251,12 +11633,68 @@ export function initDashboardCore() {
       } catch {}
     });
 
+    // 顶栏「更多设置 ▾」下拉菜单
+    const moreSettingsBtn = document.getElementById("moreSettingsBtn");
+    const moreSettingsMenu = document.getElementById("moreSettingsMenu");
+    if (moreSettingsBtn && moreSettingsMenu) {
+      const closeMore = () => {
+        moreSettingsMenu.hidden = true;
+        moreSettingsBtn.setAttribute("aria-expanded", "false");
+      };
+      moreSettingsBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const nextOpen = moreSettingsMenu.hidden;
+        moreSettingsMenu.hidden = !nextOpen;
+        moreSettingsBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+      });
+      moreSettingsMenu.querySelectorAll("button.more-menu-item, button.more-menu-pill").forEach((b) => {
+        b.addEventListener("click", closeMore);
+      });
+      document.addEventListener("click", (e) => {
+        if (!moreSettingsMenu.hidden && !e.target.closest(".more-menu-wrap")) closeMore();
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") closeMore();
+      });
+    }
+
+    document.getElementById("topRiskBtn")?.addEventListener("click", () => switchTab("positions", true));
+    document.getElementById("homeRiskGoBtn")?.addEventListener("click", () => switchTab("positions", true));
+    document.getElementById("topReviewBtn")?.addEventListener("click", () => {
+      if (REVIEW_MODE) return;
+      state.reviewSubTab = "tracking";
+      switchTab("review", true);
+      if (typeof switchReviewSubTab === "function") switchReviewSubTab("tracking");
+    });
+    document.getElementById("homePicksAdvancedBtn")?.addEventListener("click", () => {
+      switchTab("picks", true);
+      const adv = document.getElementById("pickAdvanced");
+      if (adv) {
+        adv.open = true;
+        requestAnimationFrame(() => adv.scrollIntoView({ behavior: "smooth", block: "start" }));
+      }
+    });
+    document.getElementById("posFormToggleBtn")?.addEventListener("click", () => {
+      const drawer = document.getElementById("posFormDrawer");
+      if (!drawer) return;
+      setPosFormOpen(drawer.hidden);
+      if (!drawer.hidden) document.getElementById("posCodeInput")?.focus();
+    });
+
+    if (REVIEW_MODE) {
+      document.getElementById("topRiskBtn")?.setAttribute("hidden", "");
+      document.getElementById("topReviewBtn")?.setAttribute("hidden", "");
+    }
+
     const initialTab = new URLSearchParams(location.search).get("tab");
-    if (!REVIEW_MODE && ["positions", "picks", "sim", "review", "vibe"].includes(initialTab)) switchTab(initialTab);
-    else {
-      renderGroupSubnav(state.activeTab);
-      recordTabSwitch(null, "stock");
+    if (REVIEW_MODE) {
+      state.activeTab = "stock";
+      switchTab("stock", false);
       loadStock(false);
+    } else if (["stock", "positions", "picks", "sim", "review", "vibe", "watchlist", "limitup", "ladder", "hot", "dragontiger", "intel"].includes(initialTab)) {
+      switchTab(initialTab, true);
+    } else {
+      switchTab("home", true);
     }
     loadMarketOverview();
     setInterval(()=>{if(!document.hidden)loadMarketOverview();},60000);
