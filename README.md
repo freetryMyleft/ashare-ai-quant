@@ -49,18 +49,9 @@ China A-Share AI Quant Dashboard powered by **Kronos K-Line Foundation Model**, 
 
 ## 系统全景架构
 
-```mermaid
-flowchart LR
-    A["多行情源容灾<br/>新浪 / 腾讯 / 东财 / 同花顺"] --> B["核心服务 server.py<br/>缓存 · 跨站与隐私校验"]
-    B --> C1["Kronos K 线大模型<br/>MPS / CPU 隔离推理"]
-    B --> C2["Qlib 因子实验室<br/>RankIC · TopK-Dropout"]
-    B --> C3["HRP 风险平价配权<br/>skfolio / 纯 NumPy"]
-    B --> C4["QuantStats & 风控闸门<br/>T+1 · 涨跌停 · 休市防误报"]
-    B --> C5["本地 SQL 数仓<br/>DuckDB / SQLite WAL"]
-    B --> C6["本地 LLM 轻量 Harness<br/>只读工具 · SSE 轨迹 · 识图配置"]
-    C1 & C2 & C3 & C4 & C5 & C6 --> D["Vite + TypeScript 工作台<br/>TradingView K 线 · 悬浮窗 AI 助手"]
-    B --> E["交易日定时调度器<br/>09:26 / 15:05 / 15:10 → 飞书"]
-```
+![系统架构图：行情、历史数据与本机记录分别支持策略研究和模拟交易，结果汇入看盘、复盘与定时摘要。](docs/diagrams/architecture.png)
+
+[下载可编辑的 Excalidraw 源图](docs/diagrams/architecture.excalidraw) · [查看生成脚本](docs/diagrams/architecture.py)
 
 ## 核心能力
 
