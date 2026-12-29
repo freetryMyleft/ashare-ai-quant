@@ -123,6 +123,165 @@ def _extract_closed_pnls(trades: Sequence[Mapping[str, Any]] | None) -> list[flo
     return pnls
 
 
+def _percentile(sorted_vals: Sequence[float], q: float) -> float | None:
+    if not sorted_vals:
+        return None
+    idx = (len(sorted_vals) - 1) * q
+    lo = int(math.floor(idx))
+    hi = int(math.ceil(idx))
+    if lo == hi:
+        return sorted_vals[lo]
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (idx - lo)
+
+
+def _pick_first_float(row: Mapping[str, Any], keys: tuple[str, ...]) -> float | None:
+    for key in keys:
+        if key in row:
+            val = _to_finite_float(row.get(key))
+            if val is not None:
+                return val
+    return None
+
+
+def compute_r_mae_stats(trades: Sequence[Mapping[str, Any]] | None) -> dict[str, Any]:
+    """计算已平仓交易的 R 乘数与盈利单 MAE_R（最大不利偏移 / 初始风险）汇总。
+
+    对缺少 entry/exit 或有效 initial_risk/stop 或 min_price 的旧流水安全跳过，对应字段返回 None。
+    """
+    empty_r_q = {"p10": None, "p25": None, "p50": None, "p75": None, "p90": None}
+    empty_sub_q = {"p25": None, "p50": None, "p75": None}
+    if not trades or isinstance(trades, (str, bytes)):
+        return {
+            "trade_metrics": [],
+            "r_sample_count": 0,
+            "avg_r": None,
+            "win_r_count": 0,
+            "loss_r_count": 0,
+            "r_quantiles": dict(empty_r_q),
+            "win_r_quantiles": dict(empty_sub_q),
+            "loss_r_quantiles": dict(empty_sub_q),
+            "win_mae_r_count": 0,
+            "win_mae_r_median": None,
+            "win_mae_r_p75": None,
+            "win_mae_r_max": None,
+        }
+
+    trade_metrics: list[dict[str, Any]] = []
+    all_rs: list[float] = []
+    win_rs: list[float] = []
+    loss_rs: list[float] = []
+    win_mae_rs: list[float] = []
+
+    for row in trades:
+        if not isinstance(row, Mapping):
+            continue
+        side = str(row.get("side") or "").strip().lower()
+        if side and side != "sell":
+            continue
+
+        entry_price = _pick_first_float(row, ("entry_price", "buy_price", "avg_cost"))
+        exit_price = _pick_first_float(row, ("exit_price", "price", "sell_price"))
+        raw_pnl = _pick_first_float(row, ("realized_pnl", "pnl"))
+
+        initial_risk = _pick_first_float(row, ("initial_risk",))
+        if initial_risk is None or initial_risk <= _EPS:
+            stop_price = _pick_first_float(row, ("initial_stop", "stop_price", "stop"))
+            if entry_price is not None and stop_price is not None and entry_price > stop_price > 0:
+                initial_risk = entry_price - stop_price
+            else:
+                initial_risk = None
+
+        r_multiple: float | None = None
+        if (
+            entry_price is not None
+            and exit_price is not None
+            and entry_price > 0
+            and exit_price > 0
+            and initial_risk is not None
+            and initial_risk > _EPS
+        ):
+            r_multiple = (exit_price - entry_price) / initial_risk
+
+        min_price = _pick_first_float(row, ("min_price", "lowest_price", "holding_low", "mae_price"))
+        mae_r: float | None = None
+        if (
+            entry_price is not None
+            and entry_price > 0
+            and min_price is not None
+            and min_price > 0
+            and initial_risk is not None
+            and initial_risk > _EPS
+        ):
+            adverse = max(0.0, entry_price - min_price)
+            mae_r = adverse / initial_risk
+
+        if raw_pnl is not None:
+            is_win: bool | None = raw_pnl > 0
+        elif r_multiple is not None:
+            is_win = r_multiple > 0
+        else:
+            is_win = None
+
+        if r_multiple is not None and math.isfinite(r_multiple):
+            all_rs.append(r_multiple)
+            if r_multiple > 0:
+                win_rs.append(r_multiple)
+            elif r_multiple < 0:
+                loss_rs.append(r_multiple)
+
+        if is_win is True and mae_r is not None and math.isfinite(mae_r):
+            win_mae_rs.append(mae_r)
+
+        trade_metrics.append(
+            {
+                "code": row.get("code") or row.get("thscode"),
+                "date": row.get("date"),
+                "initial_risk": _safe_round(initial_risk, 4),
+                "r_multiple": _safe_round(r_multiple, 4),
+                "mae_r": _safe_round(mae_r, 4),
+                "is_win": is_win,
+            }
+        )
+
+    all_sorted = sorted(all_rs)
+    win_sorted = sorted(win_rs)
+    loss_sorted = sorted(loss_rs)
+    mae_sorted = sorted(win_mae_rs)
+
+    r_quantiles = {
+        "p10": _safe_round(_percentile(all_sorted, 0.10), 4),
+        "p25": _safe_round(_percentile(all_sorted, 0.25), 4),
+        "p50": _safe_round(_percentile(all_sorted, 0.50), 4),
+        "p75": _safe_round(_percentile(all_sorted, 0.75), 4),
+        "p90": _safe_round(_percentile(all_sorted, 0.90), 4),
+    }
+    win_r_quantiles = {
+        "p25": _safe_round(_percentile(win_sorted, 0.25), 4),
+        "p50": _safe_round(_percentile(win_sorted, 0.50), 4),
+        "p75": _safe_round(_percentile(win_sorted, 0.75), 4),
+    }
+    loss_r_quantiles = {
+        "p25": _safe_round(_percentile(loss_sorted, 0.25), 4),
+        "p50": _safe_round(_percentile(loss_sorted, 0.50), 4),
+        "p75": _safe_round(_percentile(loss_sorted, 0.75), 4),
+    }
+
+    return {
+        "trade_metrics": trade_metrics,
+        "r_sample_count": len(all_rs),
+        "avg_r": _safe_round(sum(all_rs) / len(all_rs), 4) if all_rs else None,
+        "win_r_count": len(win_rs),
+        "loss_r_count": len(loss_rs),
+        "r_quantiles": r_quantiles,
+        "win_r_quantiles": win_r_quantiles,
+        "loss_r_quantiles": loss_r_quantiles,
+        "win_mae_r_count": len(mae_sorted),
+        "win_mae_r_median": _safe_round(_percentile(mae_sorted, 0.50), 4),
+        "win_mae_r_p75": _safe_round(_percentile(mae_sorted, 0.75), 4),
+        "win_mae_r_max": _safe_round(mae_sorted[-1], 4) if mae_sorted else None,
+    }
+
+
 def _compute_trade_stats(trades: Sequence[Mapping[str, Any]] | None) -> tuple[float | None, float | None]:
     pnls = _extract_closed_pnls(trades)
     if not pnls:
@@ -237,6 +396,7 @@ def compute_performance_report(
     series = _clean_series(nav_points, ("equity", "nav", "value"))
     points_count = len(series)
     win_rate_pct, profit_factor = _compute_trade_stats(trades)
+    r_mae = compute_r_mae_stats(trades)
 
     base: dict[str, Any] = {
         "total_return_pct": None,
@@ -253,6 +413,18 @@ def compute_performance_report(
         "excess_return_pct": None,
         "monthly_returns": [],
         "points_count": points_count,
+        "r_sample_count": r_mae["r_sample_count"],
+        "avg_r": r_mae["avg_r"],
+        "win_r_count": r_mae["win_r_count"],
+        "loss_r_count": r_mae["loss_r_count"],
+        "r_quantiles": r_mae["r_quantiles"],
+        "win_r_quantiles": r_mae["win_r_quantiles"],
+        "loss_r_quantiles": r_mae["loss_r_quantiles"],
+        "win_mae_r_count": r_mae["win_mae_r_count"],
+        "win_mae_r_median": r_mae["win_mae_r_median"],
+        "win_mae_r_p75": r_mae["win_mae_r_p75"],
+        "win_mae_r_max": r_mae["win_mae_r_max"],
+        "trade_r_metrics": r_mae["trade_metrics"],
         "note": "",
     }
 

@@ -101,7 +101,8 @@ def _with_as_of_date(payload):
 
 def empty():
     return dict(status="running",message="正在核对交易日历",as_of="",as_of_date="",universe=0,
-                checked=0,missing=0,qualified=0,items=[],sectors=[],ai_selection={})
+                checked=0,missing=0,qualified=0,items=[],sectors=[],ai_selection={},
+                quant_top5_control=[],ai_ab_control={})
 
 
 def _stock_graph_terms(item):
@@ -221,12 +222,16 @@ def generate(days, report, force=False, morning=False):
                 item["graph"] = dict(mode="策略图暂不可用",books=0,evidence=[])
         update(message="正在用书本策略核对候选，最多保留 5 只")
         items, ai_selection = ai_book_advisor.review_and_select_picks(pool_items, max_items=5)
+        ab_control = ai_book_advisor.build_ab_control_snapshot(pool_items, items, max_items=5)
         if not ai_selection.get("used_model"):
             update(message="正在生成条件解读")
             explain(items)
         incomplete = (result["missing"] or valuations < len(candidates) or
                       not sector_data.get("mapped") or sector_data.get("mapped") != sector_data.get("expected"))
-        result.update(items=items,sectors=sectors,ai_selection=ai_selection,status="partial" if incomplete else "ready",
+        result.update(items=items,sectors=sectors,ai_selection=ai_selection,
+                      quant_top5_control=ab_control["quant_top5_control"],
+                      ai_ab_control=ab_control,
+                      status="partial" if incomplete else "ready",
                       message="沪深北 A 股 · 量价使用收盘日线，估值和热榜使用生成时快照。缺失项不加分。")
         result = _with_as_of_date(result)
         review_store.save_report(result_path,result)

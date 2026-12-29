@@ -19,10 +19,10 @@ import re
 import tempfile
 import threading
 from uuid import uuid4
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 if __package__:
     from . import trade_guard
@@ -30,12 +30,20 @@ if __package__:
         from . import entry_gates
     except ImportError:
         entry_gates = None
+    try:
+        from . import kronos_forecast
+    except ImportError:
+        kronos_forecast = None
 else:
     import trade_guard
     try:
         import entry_gates
     except ImportError:
         entry_gates = None
+    try:
+        import kronos_forecast
+    except ImportError:
+        kronos_forecast = None
 
 SH_TZ = timezone(timedelta(hours=8))
 DEFAULT_STORE_DIR = Path(__file__).resolve().parent / ".sim-portfolio"
@@ -253,8 +261,86 @@ def calc_fees(
     return detail["commission"], detail["stamp_tax"], detail["total"]
 
 
-def available_shares(position: dict[str, Any], today_str: str) -> int:
-    """根据 T+1 规则汇总可卖股数（买入日期严格早于今日）。"""
+def _is_lot_sellable(
+    buy_date: str,
+    today_str: str,
+    *,
+    trading_calendar: Iterable[Any] | None = None,
+    holidays: Iterable[Any] | None = None,
+    calendar_path: Path | None = None,
+) -> bool:
+    """判定某批次是否已满足 A 股 T+1 卖出条件。
+
+    优先级：
+    1. 显式传入的 trading_calendar（非空）；
+    2. 本地 A 股交易日历缓存（复用 kronos_forecast）；
+    3. kronos_forecast 内置 2025–2027 主要法定节假日表 + 跳过周末；
+    4. 缺少日历或超出覆盖区间时安全回退自然日字符串比较 buy_date < today_str。
+    """
+    buy_s = str(buy_date or "").strip()
+    today_s = str(today_str or "").strip()
+    if not buy_s or not today_s:
+        return False
+
+    try:
+        buy_day = date.fromisoformat(buy_s[:10])
+        today_day = date.fromisoformat(today_s[:10])
+    except ValueError:
+        return buy_s < today_s
+
+    if today_day <= buy_day:
+        return False
+
+    if kronos_forecast is None:
+        return buy_day < today_day
+
+    if trading_calendar is not None:
+        cal_dates = kronos_forecast._normalize_calendar_dates(list(trading_calendar))
+        if not cal_dates:
+            return buy_day < today_day
+    else:
+        cal_dates = kronos_forecast._load_local_trading_calendar(calendar_path)
+
+    min_cal = min(cal_dates) if cal_dates else ""
+    max_cal = max(cal_dates) if cal_dates else ""
+
+    if holidays is not None:
+        active_holidays = kronos_forecast._normalize_calendar_dates(list(holidays))
+        has_custom_holidays = True
+    else:
+        active_holidays = kronos_forecast.DEFAULT_HOLIDAYS_2025_2027
+        has_custom_holidays = False
+
+    # 区间超过 35 天且未显式传入自定义日历时，必定跨越至少 1 个交易日
+    span = (today_day - buy_day).days
+    if span > 35 and trading_calendar is None and not has_custom_holidays:
+        return True
+
+    cur = buy_day + timedelta(days=1)
+    while cur <= today_day:
+        cur_str = cur.isoformat()
+        if cal_dates and min_cal <= cur_str <= max_cal:
+            if cur_str in cal_dates:
+                return True
+        elif has_custom_holidays or 2025 <= cur.year <= 2027:
+            if cur.weekday() < 5 and cur_str not in active_holidays:
+                return True
+        else:
+            # 既无日历覆盖也不在内置节假日年份内，安全回退自然日比较
+            return True
+        cur += timedelta(days=1)
+    return False
+
+
+def available_shares(
+    position: dict[str, Any],
+    today_str: str,
+    *,
+    trading_calendar: Iterable[Any] | None = None,
+    holidays: Iterable[Any] | None = None,
+    calendar_path: Path | None = None,
+) -> int:
+    """根据 T+1 规则与 A 股交易日历汇总可卖股数（至少跨越 1 个实际交易日）。"""
     lots = position.get("lots")
     if not isinstance(lots, list):
         return 0
@@ -264,7 +350,18 @@ def available_shares(position: dict[str, Any], today_str: str) -> int:
             continue
         buy_date = str(lot.get("buy_date") or "")
         qty = lot.get("shares") or 0
-        if isinstance(qty, int) and not isinstance(qty, bool) and qty > 0 and buy_date < today_str:
+        if (
+            isinstance(qty, int)
+            and not isinstance(qty, bool)
+            and qty > 0
+            and _is_lot_sellable(
+                buy_date,
+                today_str,
+                trading_calendar=trading_calendar,
+                holidays=holidays,
+                calendar_path=calendar_path,
+            )
+        ):
             avail += qty
     total = int(position.get("shares") or 0)
     return min(avail, max(0, total))
@@ -389,6 +486,9 @@ def execute_trade(
     account_path: Path = DEFAULT_ACCOUNT_PATH,
     now: datetime | None = None,
     audit: dict[str, Any] | None = None,
+    trading_calendar: Iterable[Any] | None = None,
+    holidays: Iterable[Any] | None = None,
+    calendar_path: Path | None = None,
 ) -> dict[str, Any]:
     """执行模拟买入或卖出（严格遵循 100 股一手、T+1、费用扣减）。
 
@@ -489,7 +589,13 @@ def execute_trade(
                 raise ValueError(f"当前未持有 {code}，无法卖出")
 
             total_held = int(existing["shares"])
-            avail = available_shares(existing, today_str)
+            avail = available_shares(
+                existing,
+                today_str,
+                trading_calendar=trading_calendar,
+                holidays=holidays,
+                calendar_path=calendar_path,
+            )
             if qty > total_held:
                 raise ValueError(f"卖出股数超过总持仓（持有 {total_held} 股，请求卖出 {qty} 股）")
             if qty > avail:
@@ -516,7 +622,13 @@ def execute_trade(
                 if lot_shares <= 0:
                     continue
                 buy_date = str(lot.get("buy_date") or "")
-                if remaining_to_sell > 0 and buy_date < today_str:
+                if remaining_to_sell > 0 and _is_lot_sellable(
+                    buy_date,
+                    today_str,
+                    trading_calendar=trading_calendar,
+                    holidays=holidays,
+                    calendar_path=calendar_path,
+                ):
                     take = min(lot_shares, remaining_to_sell)
                     sold_lots.append({**lot,"shares":take})
                     left = lot_shares - take
@@ -724,6 +836,10 @@ def build_portfolio_view(
     account: dict[str, Any],
     quotes_map: dict[str, dict[str, Any]],
     today_str: str,
+    *,
+    trading_calendar: Iterable[Any] | None = None,
+    holidays: Iterable[Any] | None = None,
+    calendar_path: Path | None = None,
 ) -> dict[str, Any]:
     """组装模拟仓总览、持仓明细（含 T+1 可卖与止损/止盈信号）及历史流水。"""
     initial_cash = _to_decimal(account.get("initial_cash", 100000), "初始资金异常")
@@ -745,7 +861,13 @@ def build_portfolio_view(
         cost_basis = _q2(avg_cost * Decimal(shares))
         total_cost_val += cost_basis
 
-        avail = available_shares(pos, today_str)
+        avail = available_shares(
+            pos,
+            today_str,
+            trading_calendar=trading_calendar,
+            holidays=holidays,
+            calendar_path=calendar_path,
+        )
         locked = shares - avail
 
         quote = quotes_map.get(code)

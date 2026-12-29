@@ -423,3 +423,165 @@ def summarize_horizons(
         "by_strategy": by_strategy,
         "recent_items": recent_items,
     }
+
+
+def _extract_as_of_iso(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+        return text[:10]
+    digits = text.replace("-", "").replace("/", "")
+    if len(digits) == 8 and digits.isdigit():
+        return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+    return ""
+
+
+def build_control_records(report: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """从日报字典中安全提取纯量化 Top5 对照追踪记录；旧日报缺字段时返回空列表。"""
+    if not isinstance(report, Mapping):
+        return []
+    raw_list = report.get("quant_top5_control")
+    if not isinstance(raw_list, Sequence) or isinstance(raw_list, (str, bytes)):
+        ab_block = report.get("ai_ab_control")
+        if isinstance(ab_block, Mapping):
+            raw_list = ab_block.get("quant_top5_control")
+        else:
+            raw_list = None
+    if not isinstance(raw_list, Sequence) or isinstance(raw_list, (str, bytes)):
+        return []
+
+    as_of = _extract_as_of_iso(report.get("as_of_date") or report.get("as_of"))
+    created_at = report.get("published_at") or report.get("created_at")
+    if not created_at and as_of:
+        created_at = f"{as_of}T16:00:00+08:00"
+
+    out: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw_list, 1):
+        if not isinstance(entry, Mapping):
+            continue
+        item_src = entry.get("item") if isinstance(entry.get("item"), Mapping) else entry
+        code = str(item_src.get("code") or "").strip().upper()
+        if not code:
+            continue
+        rank_raw = entry.get("rank")
+        rank = int(rank_raw) if isinstance(rank_raw, int) and not isinstance(rank_raw, bool) and rank_raw > 0 else idx
+        item_dict = copy.deepcopy(dict(item_src))
+        item_dict["code"] = code
+        eliminated = entry.get("eliminated_by_ai")
+        rec_id = str(entry.get("id") or f"ctrl-{as_of or 'unknown'}-{rank}-{code}")
+        out.append(
+            {
+                "id": rec_id,
+                "as_of": str(entry.get("as_of") or as_of),
+                "created_at": entry.get("created_at") or created_at,
+                "rank": rank,
+                "group": "quant_top5_control",
+                "eliminated_by_ai": bool(eliminated) if eliminated is not None else None,
+                "item": item_dict,
+            }
+        )
+    return out
+
+
+def _diff_round(a: float | None, b: float | None) -> float | None:
+    if a is None or b is None:
+        return None
+    return _round_pct(a - b)
+
+
+def summarize_ab_comparison(
+    selected_tracked: Sequence[Mapping[str, Any]] | None,
+    control_tracked: Sequence[Mapping[str, Any]] | None,
+    *,
+    round_trip_fee_pct: float = DEFAULT_ROUND_TRIP_FEE_PCT,
+    horizons: Sequence[int] = (5, 10),
+) -> dict[str, Any]:
+    """汇总 AI 精选组与纯量化 Top5 对照组在指定周期（默认 5/10 日）的客观 A/B 对比。"""
+    sel_rows = [r for r in (selected_tracked or []) if isinstance(r, Mapping)]
+    ctrl_rows = [r for r in (control_tracked or []) if isinstance(r, Mapping)]
+    elim_rows = [r for r in ctrl_rows if r.get("eliminated_by_ai") is True]
+    fee = max(0.0, float(round_trip_fee_pct))
+
+    comparison: list[dict[str, Any]] = []
+    for h in horizons:
+        horizon = int(h)
+        sel_stat = _summarize_bucket(sel_rows, horizon, fee)
+        ctrl_stat = _summarize_bucket(ctrl_rows, horizon, fee)
+        elim_stat = _summarize_bucket(elim_rows, horizon, fee)
+        available = sel_stat["sample_count"] > 0 and ctrl_stat["sample_count"] > 0
+        comparison.append(
+            {
+                "horizon": horizon,
+                "available": available,
+                "selected": sel_stat,
+                "control": ctrl_stat,
+                "eliminated": elim_stat,
+                "avg_return_diff_pct": _diff_round(
+                    sel_stat["avg_net_return_pct"], ctrl_stat["avg_net_return_pct"]
+                )
+                if available
+                else None,
+                "median_return_diff_pct": _diff_round(
+                    sel_stat["median_net_return_pct"], ctrl_stat["median_net_return_pct"]
+                )
+                if available
+                else None,
+                "win_rate_diff_pct": _diff_round(
+                    sel_stat["win_rate_pct"], ctrl_stat["win_rate_pct"]
+                )
+                if available
+                else None,
+            }
+        )
+
+    return {
+        "available": bool(ctrl_rows),
+        "round_trip_fee_pct": _round_pct(fee),
+        "selected_count": len(sel_rows),
+        "control_count": len(ctrl_rows),
+        "eliminated_count": len(elim_rows),
+        "comparison": comparison,
+    }
+
+
+def track_ab(
+    selected_records: Sequence[Mapping[str, Any]] | None,
+    control_source: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+    histories: Mapping[str, Sequence[Mapping[str, Any]]],
+    dates: Sequence[int],
+    *,
+    round_trip_fee_pct: float = DEFAULT_ROUND_TRIP_FEE_PCT,
+    horizons: Sequence[int] = (5, 10),
+) -> dict[str, Any]:
+    """用完全一致的追踪口径同步追踪入选组与纯量化 Top5 对照组并输出 A/B 汇总。
+
+    `control_source` 支持三种输入：
+    1) 单份日报 dict（自动从中提取 quant_top5_control，兼容旧日报安全为空）；
+    2) 多份日报 dict 序列；
+    3) 已经是 track() 记录格式的序列。
+    """
+    sel_list = [r for r in (selected_records or []) if isinstance(r, Mapping)]
+    ctrl_records: list[dict[str, Any]] = []
+    if isinstance(control_source, Mapping):
+        ctrl_records = build_control_records(control_source)
+    elif isinstance(control_source, Sequence) and not isinstance(control_source, (str, bytes)):
+        for entry in control_source:
+            if not isinstance(entry, Mapping):
+                continue
+            if "quant_top5_control" in entry or "ai_ab_control" in entry:
+                ctrl_records.extend(build_control_records(entry))
+            elif isinstance(entry.get("item"), Mapping):
+                ctrl_records.append(dict(entry))
+
+    selected_tracked = track(sel_list, histories, dates)
+    control_tracked = track(ctrl_records, histories, dates) if ctrl_records else []
+    summary = summarize_ab_comparison(
+        selected_tracked,
+        control_tracked,
+        round_trip_fee_pct=round_trip_fee_pct,
+        horizons=horizons,
+    )
+    return {
+        "selected_tracked": selected_tracked,
+        "control_tracked": control_tracked,
+        **summary,
+    }

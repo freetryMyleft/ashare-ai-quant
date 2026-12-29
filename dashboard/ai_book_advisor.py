@@ -137,6 +137,79 @@ def _run_neon_prompt(
     return neon._extract_cli_json_payload(stdout)
 
 
+def _compact_ab_item(item: dict[str, Any], *, rank: int, eliminated_by_ai: bool | None = None) -> dict[str, Any]:
+    """提取用于 A/B 对照落盘的轻量候选快照，不改动原始候选结构。"""
+    ai_review = item.get("ai_review") if isinstance(item.get("ai_review"), dict) else {}
+    snap: dict[str, Any] = {
+        "rank": rank,
+        "code": str(item.get("code") or "").strip().upper(),
+        "name": str(item.get("name") or ""),
+        "strategy": str(item.get("strategy") or ""),
+        "sector_name": str(item.get("sector_name") or ""),
+        "score": item.get("score"),
+        "tech_score": item.get("tech_score", item.get("score")),
+        "ai_score": ai_review.get("ai_score"),
+        "price": item.get("price"),
+        "entry": item.get("entry"),
+        "stop": item.get("stop"),
+        "target": item.get("target"),
+    }
+    if eliminated_by_ai is not None:
+        snap["eliminated_by_ai"] = bool(eliminated_by_ai)
+    return snap
+
+
+def build_ab_control_snapshot(
+    pool_items: Sequence[dict[str, Any]],
+    selected_items: Sequence[dict[str, Any]],
+    *,
+    max_items: int = 5,
+) -> dict[str, Any]:
+    """构造 AI 书本复审精选组 vs 纯量化原始 TopN 对照组快照（旁路落盘，不影响展示结构）。"""
+    pool = [dict(x) for x in (pool_items or []) if isinstance(x, dict)]
+    selected = [dict(x) for x in (selected_items or []) if isinstance(x, dict)]
+
+    # 按量化综合分降序、代码升序确定纯量化原始 TopN 对照基准
+    def _quant_sort_key(row: dict[str, Any]) -> tuple[float, str]:
+        raw_score = row.get("score")
+        try:
+            score_val = float(raw_score) if raw_score is not None and not isinstance(raw_score, bool) else float("-inf")
+        except (TypeError, ValueError):
+            score_val = float("-inf")
+        return (-score_val, str(row.get("code") or "").strip().upper())
+
+    limit = max(1, int(max_items or 5))
+    raw_top_n = sorted(pool, key=_quant_sort_key)[:limit]
+    selected_codes = [str(x.get("code") or "").strip().upper() for x in selected if x.get("code")]
+    selected_code_set = set(selected_codes)
+    quant_top_codes = [str(x.get("code") or "").strip().upper() for x in raw_top_n if x.get("code")]
+
+    selected_snap = [_compact_ab_item(row, rank=i + 1) for i, row in enumerate(selected)]
+    control_snap = [
+        _compact_ab_item(
+            row,
+            rank=i + 1,
+            eliminated_by_ai=(str(row.get("code") or "").strip().upper() not in selected_code_set),
+        )
+        for i, row in enumerate(raw_top_n)
+    ]
+    eliminated_snap = [row for row in control_snap if row.get("eliminated_by_ai")]
+    eliminated_codes = [row["code"] for row in eliminated_snap if row.get("code")]
+    overlap_count = sum(1 for c in quant_top_codes if c in selected_code_set)
+
+    return {
+        "pool_size": len(pool),
+        "max_items": limit,
+        "selected_codes": selected_codes,
+        "quant_top5_codes": quant_top_codes,
+        "eliminated_codes": eliminated_codes,
+        "overlap_count": overlap_count,
+        "selected": selected_snap,
+        "quant_top5_control": control_snap,
+        "eliminated_control": eliminated_snap,
+    }
+
+
 def review_and_select_picks(
     pool_items: Sequence[dict[str, Any]],
     *,
