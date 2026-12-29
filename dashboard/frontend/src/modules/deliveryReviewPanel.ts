@@ -572,12 +572,12 @@ export function initDeliveryReviewPanel(bridge: DashboardBridge): void {
   card.appendChild(episodesWrap);
   card.appendChild(slipsWrap);
 
-  // Insert immediately after .kronos-eval-card inside #tab-review (or prepend if absent)
-  const kronosCard = reviewTab.querySelector(".kronos-eval-card");
-  if (kronosCard && kronosCard.parentNode === reviewTab) {
-    kronosCard.insertAdjacentElement("afterend", card);
+  // 挂载到「操作复盘」子页签内，避免强行 prepend 到复盘中心顶部遮挡昨日推荐跟踪
+  const eventsSub = document.getElementById("review-sub-events");
+  if (eventsSub) {
+    eventsSub.appendChild(card);
   } else {
-    reviewTab.prepend(card);
+    reviewTab.appendChild(card);
   }
 
   function showFeedback(text: string, kind: "is-ok" | "is-error"): void {
@@ -1137,14 +1137,25 @@ export function initDeliveryReviewPanel(bridge: DashboardBridge): void {
     }
   }
 
-  // 监听 #tab-review 激活状态变化：切入复盘中心时按需自动刷新
-  const observer = new MutationObserver(() => {
-    if (!reviewTab.classList.contains("active")) return;
+  const reviewTabEl = reviewTab;
+  const eventsSubPanel = document.getElementById("review-sub-events");
+  function maybeRefreshOnVisible(): void {
+    const tabVisible = reviewTabEl.classList.contains("active");
+    const subVisible = !eventsSubPanel || eventsSubPanel.classList.contains("active");
+    if (!tabVisible || !subVisible) return;
     if (lastLoadedAt === 0 || Date.now() - lastLoadedAt > REFRESH_COOLDOWN_MS) {
       void loadSlips(false);
     }
-  });
-  observer.observe(reviewTab, { attributes: true, attributeFilter: ["class"] });
+  }
 
-  void loadSlips(false);
+  // 监听 #tab-review 与操作复盘子页签激活状态变化：切入时按需自动刷新
+  const observer = new MutationObserver(() => {
+    maybeRefreshOnVisible();
+  });
+  observer.observe(reviewTabEl, { attributes: true, attributeFilter: ["class"] });
+  if (eventsSubPanel) {
+    observer.observe(eventsSubPanel, { attributes: true, attributeFilter: ["class"] });
+  }
+
+  maybeRefreshOnVisible();
 }

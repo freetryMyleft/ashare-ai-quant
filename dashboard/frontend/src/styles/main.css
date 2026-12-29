@@ -981,6 +981,21 @@ main.container {
   opacity: 0.85;
   width: 100%;
 }
+.kronos-risk-hint {
+  width: 100%;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #f6c478;
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+html[data-theme="cyberpunk"] .kronos-risk-hint {
+  color: #fde68a;
+  background: rgba(252, 238, 10, 0.07);
+  border-color: rgba(252, 238, 10, 0.28);
+}
 .kronos-cell-btn {
   width: 100%;
   background: var(--bg-elev);
@@ -1876,11 +1891,92 @@ td.wrap-cell { white-space: normal; min-width: 190px; max-width: 340px; }
 .review-subtabs {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  align-items: center;
+  gap: 8px 12px;
   margin-top: 10px;
   padding-top: 10px;
   border-top: 1px solid rgba(37, 52, 79, 0.75);
 }
+.review-subtab-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.review-subtab-group.is-advanced {
+  padding: 4px 8px;
+  border-radius: 10px;
+  border: 1px dashed var(--border);
+  background: rgba(255, 255, 255, 0.02);
+}
+.review-subtab-group-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-dim);
+  padding: 0 4px 0 2px;
+  white-space: nowrap;
+}
+.review-quick-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.review-watch-brief {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.review-watch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  font-size: 12.5px;
+}
+/* 市场情绪 4 榜单单页胶囊切换 */
+.market-board-bar {
+  max-width: 1400px;
+  margin: 0 auto 12px;
+  padding: 0 20px;
+}
+.market-board-inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-card);
+}
+.market-board-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.market-board-pill {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text-dim);
+  padding: 5px 14px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.market-board-pill:hover { color: var(--text); border-color: var(--accent); }
+.market-board-pill.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text);
+}
+.market-board-hint { margin-left: auto; font-size: 12px; }
 .review-subtab-btn {
   background: var(--bg-elev);
   border: 1px solid var(--border);
@@ -2367,6 +2463,25 @@ footer.footer {
   justify-content: space-between;
   gap: 8px;
 }
+footer.footer a,
+#reviewModeLink {
+  color: #FDE047;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  font-weight: 500;
+}
+footer.footer a:hover,
+#reviewModeLink:hover {
+  color: #FEF08A;
+}
+html[data-theme="cyberpunk"] footer.footer a,
+html[data-theme="cyberpunk"] #reviewModeLink {
+  color: #7DD3FC;
+}
+html[data-theme="cyberpunk"] footer.footer a:hover,
+html[data-theme="cyberpunk"] #reviewModeLink:hover {
+  color: #BAE6FD;
+}
 
 @media (max-width: 900px) {
   body { padding-left: 0; }
@@ -2401,7 +2516,10 @@ footer.footer {
 @media (max-width: 680px) {
   .canvas-wrap { height: 320px; }
   header.topbar { padding: 10px 12px; }
-  nav.tabs, .group-subnav, main.container, footer.footer { padding: 0 12px; }
+  nav.tabs, .group-subnav, .market-board-bar, main.container, footer.footer { padding: 0 12px; }
+  .market-board-hint { margin-left: 0; width: 100%; }
+  .review-subtab-group { width: 100%; }
+  .review-subtab-group.is-advanced { width: 100%; }
   .group-subnav-title { border-right: none; padding-right: 0; }
   .pick-smart-actions { margin-left: 0; width: 100%; }
   .pos-form .form-field { width: 100%; flex: 1 1 100% !important; }
@@ -3284,18 +3402,41 @@ html[data-review-mode] [data-tab="vibe"],html[data-review-mode] #tab-vibe{displa
 .pos-detail-item .k { font-size: 11.5px; color: var(--text-dim); }
 .pos-detail-item .v { color: var(--text); }
 
-/* 暗色底链接对比度修复 */
+/* 暗色底链接对比度修复（页脚、首页、持仓页、复盘页原生链接统一高对比） */
 .origin-link,
-#posOrigin a {
+#posOrigin a,
+#tab-home a:not(.btn):not(.link-code),
+#tab-positions a:not(.btn):not(.link-code),
+#tab-review a:not(.btn):not(.link-code) {
   color: #FDE047;
   text-decoration: underline;
   text-underline-offset: 2px;
   font-weight: 600;
+}
+.origin-link,
+#posOrigin a {
   margin-left: 6px;
 }
 .origin-link:hover,
-#posOrigin a:hover {
+#posOrigin a:hover,
+#tab-home a:not(.btn):not(.link-code):hover,
+#tab-positions a:not(.btn):not(.link-code):hover,
+#tab-review a:not(.btn):not(.link-code):hover {
   color: #FEF08A;
+}
+html[data-theme="cyberpunk"] .origin-link,
+html[data-theme="cyberpunk"] #posOrigin a,
+html[data-theme="cyberpunk"] #tab-home a:not(.btn):not(.link-code),
+html[data-theme="cyberpunk"] #tab-positions a:not(.btn):not(.link-code),
+html[data-theme="cyberpunk"] #tab-review a:not(.btn):not(.link-code) {
+  color: #7DD3FC;
+}
+html[data-theme="cyberpunk"] .origin-link:hover,
+html[data-theme="cyberpunk"] #posOrigin a:hover,
+html[data-theme="cyberpunk"] #tab-home a:not(.btn):not(.link-code):hover,
+html[data-theme="cyberpunk"] #tab-positions a:not(.btn):not(.link-code):hover,
+html[data-theme="cyberpunk"] #tab-review a:not(.btn):not(.link-code):hover {
+  color: #BAE6FD;
 }
 
 /* 移动端 390×844 彻底零横向溢出 */

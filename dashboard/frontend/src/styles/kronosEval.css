@@ -13,6 +13,10 @@ html[data-review-mode] .kronos-eval-card {
   margin-bottom: 14px;
 }
 
+.keval-risk-hint {
+  margin-bottom: 12px;
+}
+
 .keval-head {
   display: flex;
   flex-wrap: wrap;

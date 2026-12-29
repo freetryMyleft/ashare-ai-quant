@@ -428,7 +428,8 @@ export function initKronosEvalPanel(bridge: DashboardBridge): void {
   if (!reviewTab) {
     return;
   }
-  if (reviewTab.querySelector(".kronos-eval-card")) {
+  const mountHost = document.getElementById("review-sub-kronos-eval") || reviewTab;
+  if (mountHost.querySelector(".kronos-eval-card") || reviewTab.querySelector(".kronos-eval-card")) {
     return;
   }
 
@@ -495,16 +496,25 @@ export function initKronosEvalPanel(bridge: DashboardBridge): void {
   head.appendChild(titleWrap);
   head.appendChild(controls);
 
+  // T-P2-05 实证风险提示（常态市况未跑赢随机游走，P15-P85 区间偏窄）
+  const riskHint = el(
+    "div",
+    "kronos-risk-hint keval-risk-hint",
+    "实证提示（T-P2-05）：常态市况下 T+1/3/5 预测误差未跑赢随机游走，P15–P85 区间实测覆盖率仅 20%–33%（偏窄），仅供辅助参考，不作买卖依据。",
+  );
+
   // Calibration bar, KPI & body containers
   const calBarSlot = el("div");
   const kpiGrid = el("div", "keval-kpi-grid");
   const bodyWrap = el("div", "keval-body");
 
   card.appendChild(head);
+  card.appendChild(riskHint);
   card.appendChild(calBarSlot);
   card.appendChild(kpiGrid);
   card.appendChild(bodyWrap);
-  reviewTab.prepend(card);
+  // 挂载到独立子页签 #review-sub-kronos-eval 内，避免强行置顶遮挡推荐跟踪
+  mountHost.appendChild(card);
 
   function updateScopeButtons(): void {
     for (const [scope, btn] of scopeButtons.entries()) {
@@ -687,15 +697,25 @@ export function initKronosEvalPanel(bridge: DashboardBridge): void {
     }
   }
 
-  // 监听 #tab-review 激活状态变化：切入复盘中心时按需自动刷新
-  const observer = new MutationObserver(() => {
-    if (!reviewTab.classList.contains("active")) return;
+  const reviewTabEl = reviewTab;
+  function maybeRefreshOnVisible(): void {
+    const tabVisible = reviewTabEl.classList.contains("active");
+    const subVisible = mountHost === reviewTabEl || mountHost.classList.contains("active");
+    if (!tabVisible || !subVisible) return;
     if (lastLoadedAt === 0 || Date.now() - lastLoadedAt > REFRESH_COOLDOWN_MS) {
       void loadReport(false);
     }
-  });
-  observer.observe(reviewTab, { attributes: true, attributeFilter: ["class"] });
+  }
 
-  // 初次异步加载（不阻塞主界面）
-  void loadReport(false);
+  // 监听 #tab-review 与独立子页签激活状态变化：切入 Kronos 预测复盘时按需懒加载/刷新
+  const observer = new MutationObserver(() => {
+    maybeRefreshOnVisible();
+  });
+  observer.observe(reviewTabEl, { attributes: true, attributeFilter: ["class"] });
+  if (mountHost !== reviewTabEl) {
+    observer.observe(mountHost, { attributes: true, attributeFilter: ["class"] });
+  }
+
+  // 若当前已处于该子页签则立即加载，否则等切入时按需加载
+  maybeRefreshOnVisible();
 }

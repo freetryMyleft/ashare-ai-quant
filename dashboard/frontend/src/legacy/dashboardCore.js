@@ -143,7 +143,7 @@ export function initDashboardCore() {
       pickExpandedCode: null,
       pickInsightCache: {},
       posExpandedCode: null,
-      reviewSubTab: "portfolio",
+      reviewSubTab: "tracking",
       warehouseStatus: null,
       warehouseLoading: false,
       reviewPortData: null,
@@ -7537,10 +7537,8 @@ export function initDashboardCore() {
     function renderReviewPortfolio() {
       const moodEl = document.getElementById("reviewPortMood");
       const summaryEl = document.getElementById("reviewPortSummary");
-      const simBody = document.getElementById("reviewSimPosBody");
-      const realBody = document.getElementById("reviewRealPosBody");
-      const watchBody = document.getElementById("reviewWatchBody");
-      if (!moodEl || !summaryEl || !simBody || !realBody || !watchBody) return;
+      const briefEl = document.getElementById("reviewWatchBriefList");
+      if (!moodEl || !summaryEl) return;
 
       const port = state.reviewPortData;
       if (!port) {
@@ -7696,152 +7694,37 @@ export function initDashboardCore() {
         </div>
       `;
 
-      // 渲染 AI 模拟仓持仓复盘表
-      if (!simPos.length) {
-        simBody.innerHTML = `<tr><td colspan="8"><div class="empty-box">${sim ? "AI 模拟仓当前空仓" : "AI 模拟仓读取异常"}</div></td></tr>`;
-      } else {
-        simBody.innerHTML = simPos
-          .map((p) => {
-            let sigBadge = `<span class="badge">持有中</span>`;
-            if (p.signal_status === "stop_hit") sigBadge = `<span class="badge risk-below">触及止损</span>`;
-            else if (p.signal_status === "target_hit") sigBadge = `<span class="badge pick-ready">达到止盈</span>`;
-            else if (p.signal_status === "no_quote") sigBadge = `<span class="badge risk-unknown">暂无现价</span>`;
-            const lockNote = p.locked_shares > 0 ? `<div class="brand-sub num">T+1 锁定 ${p.locked_shares}</div>` : "";
-            return `
-              <tr>
-                <td>
-                  <span class="link-code" data-rev-open="${esc(p.thscode)}" data-rev-name="${esc(p.name)}">${esc(p.name)}</span>
-                  <div class="stock-code num">${esc(p.thscode)}</div>
-                </td>
-                <td><span class="badge source-tag">${p.source === "ai" ? "AI " + (p.strategy === "breakout" ? "突破" : "回踩") : "手动"}</span></td>
-                <td class="num"><div>${p.shares} / ${p.available_shares}</div>${lockNote}</td>
-                <td class="num">${fmtPrice(p.avg_cost, p.thscode)} / ${p.last_price !== null ? fmtPrice(p.last_price, p.thscode) : "--"}</td>
-                <td class="num ${colorClass(p.pct_change)}">${p.pct_change !== null && p.pct_change !== undefined ? signPrefix(p.pct_change) + fmtNum(p.pct_change, 2) + "%" : "--"}</td>
-                <td class="num ${colorClass(p.unrealized_pnl)}">${p.unrealized_pnl !== null ? `${signPrefix(p.unrealized_pnl)}${fmtNum(p.unrealized_pnl, 2)} (${signPrefix(p.unrealized_pct)}${fmtNum(p.unrealized_pct, 2)}%)` : "--"}</td>
-                <td class="num"><div>止损 ${p.stop_price ?? "--"} / 止盈 ${p.target_price ?? "--"}</div><div style="margin-top:2px;">${sigBadge}</div></td>
-                <td>
-                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                    <button class="btn sm rev-ai-book" data-code="${esc(p.thscode)}" data-name="${esc(p.name)}" type="button">AI 书本分析</button>
-                    <button class="btn sm rev-sim-sell" data-code="${esc(p.thscode)}" type="button" ${p.available_shares <= 0 ? "disabled title='T+1 锁定中'" : ""}>去卖出</button>
-                  </div>
-                </td>
-              </tr>
-            `;
-          })
-          .join("");
-      }
-
-      // 渲染本地持仓复盘表
-      if (!realRows.length) {
-        realBody.innerHTML = `<tr><td colspan="8"><div class="empty-box">暂无本地持仓记录</div></td></tr>`;
-      } else {
-        realBody.innerHTML = realRows
-          .map((r) => {
-            const weight = realMv > 0 ? (r.mv / realMv) * 100 : 0;
-            return `
-              <tr>
-                <td>
-                  <span class="link-code" data-rev-open="${esc(r.code)}" data-rev-name="${esc(r.name)}">${esc(r.name)}</span>
-                  <div class="stock-code num">${esc(r.code)}</div>
-                </td>
-                <td class="num">${r.shares} 股 (${weight.toFixed(1)}%)</td>
-                <td class="num">${fmtPrice(r.cost, r.code)} / ${r.last !== null ? fmtPrice(r.last, r.code) : "--"}</td>
-                <td class="num ${colorClass(r.pct)}">${r.pct !== null ? signPrefix(r.pct) + fmtNum(r.pct, 2) + "%" : "--"}</td>
-                <td class="num ${colorClass(r.dayPnl)}">${r.dayPnl !== null ? signPrefix(r.dayPnl) + fmtNum(r.dayPnl, 2) : "--"}</td>
-                <td class="num ${colorClass(r.totalPnl)}">${r.totalPnl !== null ? `${signPrefix(r.totalPnl)}${fmtNum(r.totalPnl, 2)} (${signPrefix(r.totalPct)}${fmtNum(r.totalPct, 2)}%)` : "--"}</td>
-                <td><span class="badge ${r.riskCls} num">${esc(r.riskState)}</span></td>
-                <td>
-                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                    <button class="btn sm rev-ai-book" data-code="${esc(r.code)}" data-name="${esc(r.name)}" type="button">AI 书本分析</button>
-                    <button class="btn sm rev-go-pos" type="button">调持仓</button>
-                  </div>
-                </td>
-              </tr>
-            `;
-          })
-          .join("");
-      }
-
-      // 渲染自选股复盘与策略打分表
-      if (!watchRows.length) {
-        watchBody.innerHTML = `<tr><td colspan="7"><div class="empty-box">暂无自选股</div></td></tr>`;
-      } else {
-        watchBody.innerHTML = watchRows
-          .map((w) => {
-            const sc = w.scored;
-            let scoreCell = `<span class="brand-sub">未评分（点击上方按钮）</span>`;
-            let planCell = `<span class="brand-sub">--</span>`;
-            if (sc && sc._error) {
-              scoreCell = `<span class="brand-sub" style="color:var(--up);">评分失败</span><div class="brand-sub">${esc(sc._error)}</div>`;
-            } else if (sc) {
-              const sVal = Number(sc.score || 0);
-              const badgeCls = sc.qualified ? "pick-ready" : sVal >= 45 ? "source-tag" : "pick-closed";
-              scoreCell = `<span class="badge ${badgeCls} num">${sVal.toFixed(1)} 分 · ${sc.qualified ? "命中条件" : "未命中"}</span>`;
-              planCell = `<span class="num">买点 ${sc.entry ? fmtPrice(sc.entry, w.code) : "--"} / 止损 ${sc.stop ? fmtPrice(sc.stop, w.code) : "--"} / 止盈 ${sc.target ? fmtPrice(sc.target, w.code) : "--"}</span>`;
-            }
-            return `
-              <tr>
-                <td>
+      // 已精简掉与持仓页重复的 3 张大表，仅渲染汇总摘要与轻量自选打分列表
+      if (briefEl) {
+        if (!watchRows.length) {
+          briefEl.innerHTML = `<div class="empty-box">暂无自选股，可点击上方「查看自选股 →」添加</div>`;
+        } else {
+          briefEl.innerHTML = watchRows
+            .map((w) => {
+              const sc = w.scored;
+              let scoreTag = `<span class="brand-sub">未评分</span>`;
+              if (sc && sc._error) {
+                scoreTag = `<span class="badge risk-below">评分失败</span>`;
+              } else if (sc) {
+                const sVal = Number(sc.score || 0);
+                const badgeCls = sc.qualified ? "pick-ready" : sVal >= 45 ? "source-tag" : "pick-closed";
+                scoreTag = `<span class="badge ${badgeCls} num">${sVal.toFixed(1)} 分</span>`;
+              }
+              return `
+                <div class="review-watch-chip">
                   <span class="link-code" data-rev-open="${esc(w.code)}" data-rev-name="${esc(w.name)}">${esc(w.name)}</span>
-                  <div class="stock-code num">${esc(w.code)}</div>
-                </td>
-                <td class="num">${w.last !== null ? fmtPrice(w.last, w.code) : "--"}</td>
-                <td class="num ${colorClass(w.pct)}">${w.pct !== null ? signPrefix(w.pct) + fmtNum(w.pct, 2) + "%" : "--"}</td>
-                <td class="num">${w.turnover !== null ? fmtMoney(w.turnover) : "--"}</td>
-                <td>${scoreCell}</td>
-                <td>${planCell}</td>
-                <td>
-                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                    <button class="btn sm rev-ai-book" data-code="${esc(w.code)}" data-name="${esc(w.name)}" type="button">AI 书本分析</button>
-                    <button class="btn sm rev-watch-sim" data-code="${esc(w.code)}" type="button">模拟买</button>
-                  </div>
-                </td>
-              </tr>
-            `;
-          })
-          .join("");
+                  <span class="stock-code num">${esc(w.code)}</span>
+                  <span class="num ${colorClass(w.pct)}">${w.pct !== null ? esc(fmtPctArrow(w.pct, 2, false)) : "—"}</span>
+                  ${scoreTag}
+                </div>
+              `;
+            })
+            .join("");
+          briefEl.querySelectorAll("[data-rev-open]").forEach((el) => {
+            el.addEventListener("click", () => openStock(el.dataset.revOpen, el.dataset.revName));
+          });
+        }
       }
-
-      const container = document.getElementById("review-sub-portfolio");
-      container.querySelectorAll(".rev-ai-book").forEach((btn) => {
-        btn.addEventListener("click", () => openAiBookAnalysis(btn.dataset.code, btn.dataset.name));
-      });
-      container.querySelectorAll("[data-rev-open]").forEach((el) => {
-        el.addEventListener("click", () => openStock(el.dataset.revOpen, el.dataset.revName));
-      });
-      container.querySelectorAll(".rev-go-pos").forEach((btn) => {
-        btn.addEventListener("click", () => switchTab("positions", true));
-      });
-      container.querySelectorAll(".rev-sim-sell").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const p = simPos.find((x) => x.thscode === btn.dataset.code);
-          if (!p) return;
-          openSimTradePrefill({
-            side: "sell",
-            thscode: p.thscode,
-            name: p.name,
-            price: p.last_price,
-            shares: p.available_shares,
-            reason: "复盘中心转入模拟卖出",
-          });
-        });
-      });
-      container.querySelectorAll(".rev-watch-sim").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const w = watchRows.find((x) => x.code === btn.dataset.code);
-          if (!w) return;
-          const sc = w.scored && !sc_err(w.scored) ? w.scored : null;
-          openSimTradePrefill({
-            side: "buy",
-            thscode: w.code,
-            name: w.name,
-            price: w.last,
-            stop_price: sc ? sc.stop : null,
-            target_price: sc ? sc.target : null,
-            reason: sc ? `自选复盘（策略分 ${Number(sc.score).toFixed(1)}）转入` : "自选复盘转入模拟",
-          });
-        });
-      });
     }
 
     function sc_err(sc) {
@@ -8201,6 +8084,7 @@ export function initDashboardCore() {
 
     document.getElementById("reviewGoSimBtn").addEventListener("click", () => switchTab("sim", true));
     document.getElementById("reviewGoPosBtn").addEventListener("click", () => switchTab("positions", true));
+    document.getElementById("reviewGoWatchBtn")?.addEventListener("click", () => switchTab("watchlist", true));
     document.getElementById("reviewWatchScoreBtn").addEventListener("click", async () => {
       if (REVIEW_MODE || state.reviewWatchScoring) return;
       const codes = [...new Set(state.watchlist.map((c) => String(c || "").trim().toUpperCase()).filter(Boolean))];
@@ -8532,10 +8416,46 @@ export function initDashboardCore() {
     });
     const groupLastTab = { portfolio: "positions", market: "limitup" };
 
+    const MARKET_BOARD_TABS = new Set(["limitup", "ladder", "hot", "dragontiger"]);
+    let marketLastBoardTab = "limitup";
+
     function renderGroupSubnav(activeTab) {
       const bar = document.getElementById("groupSubnav");
-      if (!bar) return;
+      const boardBar = document.getElementById("marketBoardBar");
       const group = TAB_TO_GROUP[activeTab] || activeTab;
+      if (MARKET_BOARD_TABS.has(activeTab)) marketLastBoardTab = activeTab;
+
+      // 市场情绪 4 榜单单页胶囊切换（仅在涨停池/连板天梯/热股榜/龙虎榜激活时展示）
+      if (boardBar) {
+        const showBoardBar = MARKET_BOARD_TABS.has(activeTab);
+        boardBar.hidden = !showBoardBar;
+        if (showBoardBar) {
+          boardBar.querySelectorAll("[data-board-tab]").forEach((btn) => {
+            const matched = btn.dataset.boardTab === activeTab;
+            btn.classList.toggle("active", matched);
+            btn.setAttribute("aria-selected", matched ? "true" : "false");
+          });
+        }
+      }
+
+      if (!bar) return;
+      if (group === "market") {
+        // 顶部子导航收敛为「市场榜单」与「情报中心」双胶囊，4 榜切换整合至单页胶囊条
+        const isIntel = activeTab === "intel";
+        bar.hidden = false;
+        bar.innerHTML = `<div class="group-subnav-inner">
+          <span class="group-subnav-title">市场情绪</span>
+          <div class="group-subnav-pills">
+            <button type="button" class="group-subnav-btn${!isIntel ? " active" : ""}" role="tab" aria-selected="${!isIntel ? "true" : "false"}" data-subnav-tab="${esc(marketLastBoardTab)}">市场榜单</button>
+            <button type="button" class="group-subnav-btn${isIntel ? " active" : ""}" role="tab" aria-selected="${isIntel ? "true" : "false"}" data-subnav-tab="intel">情报中心</button>
+          </div>
+        </div>`;
+        bar.querySelectorAll("[data-subnav-tab]").forEach((btn) => {
+          btn.addEventListener("click", () => switchTab(btn.dataset.subnavTab, true));
+        });
+        return;
+      }
+
       const cfg = NAV_GROUPS[group];
       if (!cfg || !Array.isArray(cfg.tabs) || cfg.tabs.length <= 1 || (REVIEW_MODE && group === "portfolio")) {
         bar.hidden = true;
@@ -8553,6 +8473,15 @@ export function initDashboardCore() {
         btn.addEventListener("click", () => switchTab(btn.dataset.subnavTab, true));
       });
     }
+
+    document.querySelectorAll("#marketBoardBar [data-board-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.boardTab;
+        if (target && MARKET_BOARD_TABS.has(target)) {
+          switchTab(target, true);
+        }
+      });
+    });
 
     function switchTab(tab, autoLoad = true) {
       if (REVIEW_MODE && tab === "vibe") return;
@@ -9157,6 +9086,7 @@ export function initDashboardCore() {
           <span>看涨概率: <strong>${Number(sm.up_prob_pct || 0).toFixed(1)}%</strong> (${esc(sm.direction || "震荡")})</span>
           <span>耗时: ${esc(kf.elapsed_ms || 0)}ms${reasonHtml}</span>
           ${planHtml}
+          <div class="kronos-risk-hint">${esc(KRONOS_RISK_HINT_TEXT)}</div>
           <div class="kronos-disclaimer">${esc(sm.disclaimer || "仅基于历史量价推演，不构成投资建议。")}</div>
         `;
       }
@@ -9169,14 +9099,61 @@ export function initDashboardCore() {
       drawKline();
     }
 
+    // 全局默认 Kronos 模型设置（收敛顶栏「更多设置 ▾」，持久化 localStorage，各触发按钮共享）
+    const KRONOS_MODEL_KEY = "hithink_dashboard_kronos_model_v1";
+    const KRONOS_MODEL_OPTIONS = new Set(["Kronos-small", "Kronos-mini", "Kronos-base"]);
+    const KRONOS_RISK_HINT_TEXT = "实证提示（T-P2-05）：常态市况下 T+1/3/5 误差未跑赢随机游走，P15–P85 区间实测覆盖率仅 20%–33%（偏窄），仅供辅助参考，不作买卖依据。";
+
+    function getGlobalKronosModel() {
+      try {
+        const saved = localStorage.getItem(KRONOS_MODEL_KEY);
+        if (saved && KRONOS_MODEL_OPTIONS.has(saved)) return saved;
+      } catch {}
+      const sel = document.getElementById("globalKronosModelSelect");
+      if (sel && KRONOS_MODEL_OPTIONS.has(sel.value)) return sel.value;
+      return "Kronos-small";
+    }
+
+    function syncKronosModelTooltips(model) {
+      const shortName = String(model || "Kronos-small").replace("Kronos-", "");
+      const pairs = [
+        ["marketKronosBtn", `预测 6 大指数（当前全局模型：${shortName}，可在顶栏「更多设置 ▾」修改）`],
+        ["kronosPredictBtn", `预测当前个股（当前全局模型：${shortName}，可在顶栏「更多设置 ▾」修改）`],
+        ["simKronosBtn", `预测模拟仓持仓（当前全局模型：${shortName}，可在顶栏「更多设置 ▾」修改）`],
+        ["posKronosBtn", `预测本地持仓（当前全局模型：${shortName}，可在顶栏「更多设置 ▾」修改）`],
+        ["watchKronosBtn", `批量预测自选股（当前全局模型：${shortName}，可在顶栏「更多设置 ▾」修改）`],
+        ["pickKronosBtn", `批量预演候选股（当前全局模型：${shortName}，可在顶栏「更多设置 ▾」修改）`],
+      ];
+      for (const [id, title] of pairs) {
+        const el = document.getElementById(id);
+        if (el) el.title = title;
+      }
+    }
+
+    function initGlobalKronosModelSetting() {
+      const sel = document.getElementById("globalKronosModelSelect");
+      const current = getGlobalKronosModel();
+      if (sel) {
+        sel.value = current;
+        sel.addEventListener("change", () => {
+          const next = KRONOS_MODEL_OPTIONS.has(sel.value) ? sel.value : "Kronos-small";
+          try {
+            localStorage.setItem(KRONOS_MODEL_KEY, next);
+          } catch {}
+          syncKronosModelTooltips(next);
+        });
+      }
+      syncKronosModelTooltips(current);
+    }
+    initGlobalKronosModelSetting();
+
     async function runKronosForecast(refresh = false) {
       if (state.kronosLoading) return;
       const btn = document.getElementById("kronosPredictBtn");
-      const modelEl = document.getElementById("kronosModelSelect");
       const daysEl = document.getElementById("kronosDaysSelect");
       const bar = document.getElementById("kronosSummaryBar");
       const code = String(state.currentCode || "").toUpperCase();
-      const model = modelEl ? modelEl.value : "Kronos-small";
+      const model = getGlobalKronosModel();
       const days = daysEl ? Number(daysEl.value) : 5;
       if (!code) return;
 
@@ -9381,6 +9358,7 @@ export function initDashboardCore() {
         <span>${avgLabel}: <strong class="${retCls}">${avgRet >= 0 ? "+" : ""}${avgRet.toFixed(2)}%</strong></span>
         <span>分布: <strong class="up">偏多 ${bull}</strong> / 震荡 ${flat} / <strong class="down">偏空 ${bear}</strong></span>
         <span>${clickHint}${elapsedText}</span>
+        <div class="kronos-risk-hint">${esc(KRONOS_RISK_HINT_TEXT)}</div>
         <div class="kronos-disclaimer">仅基于历史量价序列的模型推演，不包含公告/突发消息/政策面，不构成投资建议。</div>
       `;
     }
@@ -9391,13 +9369,11 @@ export function initDashboardCore() {
       const isPicks = scope === "picks";
       const isWatch = scope === "watchlist";
       const btnId = isSim ? "simKronosBtn" : isPicks ? "pickKronosBtn" : isWatch ? "watchKronosBtn" : "posKronosBtn";
-      const selId = isSim ? "simKronosModelSelect" : isPicks ? "pickKronosModelSelect" : isWatch ? "watchKronosModelSelect" : "posKronosModelSelect";
       const barId = isSim ? "simKronosBar" : isPicks ? "pickKronosBar" : isWatch ? "watchKronosBar" : "posKronosBar";
       const idleLabel = isPicks ? "Kronos 批量预演" : isWatch ? "Kronos 自选预测" : "Kronos 持仓预测";
       const btn = document.getElementById(btnId);
-      const sel = document.getElementById(selId);
       const bar = document.getElementById(barId);
-      const model = sel ? sel.value : "Kronos-small";
+      const model = getGlobalKronosModel();
       const rawCodes = isSim
         ? ((state.simPortfolio && state.simPortfolio.positions) || []).map((p) => String(p.thscode || "").toUpperCase())
         : isPicks
@@ -9525,6 +9501,7 @@ export function initDashboardCore() {
         </div>
         <div style="font-size:12.5px;color:var(--text);"><strong>仓位建议：</strong>${esc(ms.position_suggestion || "")}</div>
         <div class="market-kronos-grid">${cardsHtml}</div>
+        <div class="kronos-risk-hint">${esc(KRONOS_RISK_HINT_TEXT)}</div>
         <div class="kronos-disclaimer">${esc(ms.disclaimer || "仅基于历史量价序列的模型推演，不构成投资建议。")}</div>
       `;
       document.getElementById("marketKronosCloseBtn")?.addEventListener("click", () => {
@@ -9550,10 +9527,9 @@ export function initDashboardCore() {
     async function runMarketKronosForecast(refresh = false) {
       if (marketKronosLoading) return;
       const btn = document.getElementById("marketKronosBtn");
-      const sel = document.getElementById("marketKronosModelSelect");
       const panel = document.getElementById("marketKronosPanel");
       if (!panel) return;
-      const model = sel ? sel.value : "Kronos-small";
+      const model = getGlobalKronosModel();
       marketKronosLoading = true;
       if (btn) {
         btn.disabled = true;
