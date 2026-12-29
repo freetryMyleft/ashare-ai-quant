@@ -48,11 +48,11 @@ class TestKronosForecast(unittest.TestCase):
         kronos_forecast._MEM_CACHE.clear()
 
     def test_next_trading_dates_skips_weekends(self) -> None:
-        # 2026-12-25 是周五
+        # 2026-12-25 是周五；2027-01-01（周五）至 2027-01-03（周日）为元旦法定休市
         dates = kronos_forecast.next_trading_dates("2026-12-25", 5)
         self.assertEqual(
             dates,
-            ["2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31", "2027-01-01"],
+            ["2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31", "2027-01-04"],
         )
 
     def test_validate_model_key(self) -> None:
@@ -278,7 +278,15 @@ class TestKronosForecast(unittest.TestCase):
             "forecast": fc,
         }
         with tempfile.TemporaryDirectory() as td:
-            key = kronos_forecast._cache_key("600519.SH", last_d, 5, "Kronos-small", 5)
+            key = kronos_forecast._cache_key(
+                "600519.SH",
+                last_d,
+                5,
+                "Kronos-small",
+                5,
+                bars=kronos_forecast.normalize_bars(bars),
+                model_mtime=kronos_forecast._model_version_tag("Kronos-small"),
+            )
             (Path(td) / f"{key}.json").write_text(json.dumps(legacy_cache), encoding="utf-8")
             with mock.patch.object(kronos_forecast, "CACHE_DIR", Path(td)):
                 res = kronos_forecast.forecast_stock("600519.SH", bars, pred_len=5, samples=5)

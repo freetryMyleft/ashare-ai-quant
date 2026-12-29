@@ -38,6 +38,15 @@ CALIBRATION_BIAS_CLAMP = 6.0
 CALIBRATION_BAND_MIN = 0.85
 CALIBRATION_BAND_MAX = 2.5
 
+EVAL_HORIZONS: tuple[tuple[str, int, int], ...] = (
+    ("T+1", 0, 1),
+    ("T+3", 2, 3),
+    ("T+5", 4, 5),
+)
+HORIZON_DAYS_MAP: dict[str, int] = {label: days for label, _, days in EVAL_HORIZONS}
+RANDOM_WALK_HIT_RATE_PCT = 50.0
+MOMENTUM_WINDOW_DAYS = 5
+
 _PREDICTION_COMPARE_FIELDS = (
     "pred_date",
     "name",
@@ -140,6 +149,64 @@ def _save_ledger_unlocked(path: Path, ledger: dict[str, Any]) -> None:
     write_json(path, ledger)
 
 
+def _extract_momentum_5d_pct(entry: Mapping[str, Any]) -> float | None:
+    """提取预测基准日前 5 日累计涨跌幅（%），兼容多种历史字段名。"""
+    for field in ("momentum_5d_pct", "recent_return_5d_pct", "hist_return_5d_pct", "mom5_return_pct"):
+        val = _to_finite_float(entry.get(field))
+        if val is not None:
+            return _round_opt(val, 4)
+    return None
+
+
+def _extract_horizon_entry(
+    label: str,
+    offset_days: int,
+    bar: Mapping[str, Any],
+    base_close: float,
+) -> dict[str, Any] | None:
+    target_date = str(bar.get("date") or "").strip()
+    pred_close = _to_finite_float(bar.get("close"))
+    if not target_date or pred_close is None or base_close <= 0:
+        return None
+    pred_return_pct = ((pred_close - base_close) / base_close) * 100.0
+    return {
+        "horizon": label,
+        "offset_days": offset_days,
+        "target_date": target_date,
+        "base_close": _round_opt(base_close, 4),
+        "pred_close": _round_opt(pred_close, 4),
+        "pred_open": _round_opt(_to_finite_float(bar.get("open")), 4),
+        "pred_high": _round_opt(_to_finite_float(bar.get("high")), 4),
+        "pred_low": _round_opt(_to_finite_float(bar.get("low")), 4),
+        "pred_upper": _round_opt(_to_finite_float(bar.get("upper")), 4),
+        "pred_lower": _round_opt(_to_finite_float(bar.get("lower")), 4),
+        "pred_return_pct": _round_opt(pred_return_pct, 4),
+        "actual_close": None,
+        "actual_return_pct": None,
+        "price_diff": None,
+        "return_diff_pct": None,
+        "abs_error_pct": None,
+        "direction_hit": None,
+        "in_band": None,
+        "status": "pending",
+        "price_source": "",
+        "settled_at": "",
+    }
+
+
+def _extract_horizons(entry: Mapping[str, Any], base_close: float) -> dict[str, dict[str, Any]]:
+    bars = entry.get("forecast")
+    if not isinstance(bars, list) or not bars or base_close <= 0:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for label, idx, offset_days in EVAL_HORIZONS:
+        if idx < len(bars) and isinstance(bars[idx], Mapping):
+            item = _extract_horizon_entry(label, offset_days, bars[idx], base_close)
+            if item is not None:
+                out[label] = item
+    return out
+
+
 def _extract_first_forecast_record(
     *,
     thscode: str,
@@ -185,6 +252,8 @@ def _extract_first_forecast_record(
 
     calibrated_pred_close: float | None = pred_close if (cal_active and raw_first is not None) else None
     calibrated_pred_return_pct: float | None = pred_return_pct if calibrated_pred_close is not None else None
+    horizons = _extract_horizons(entry, base_close)
+    momentum_5d_pct = _extract_momentum_5d_pct(entry)
 
     return {
         "target_date": target_date,
@@ -206,6 +275,7 @@ def _extract_first_forecast_record(
         "pred_upper": _round_opt(_to_finite_float(first.get("upper")), 4),
         "pred_lower": _round_opt(_to_finite_float(first.get("lower")), 4),
         "pred_return_pct": _round_opt(pred_return_pct, 4),
+        "momentum_5d_pct": momentum_5d_pct,
         "actual_close": None,
         "actual_return_pct": None,
         "price_diff": None,
@@ -215,11 +285,43 @@ def _extract_first_forecast_record(
         "calibrated_abs_error_pct": None,
         "direction_hit": None,
         "in_band": None,
+        "horizons": horizons,
         "status": "pending",
         "price_source": "",
         "recorded_at": recorded_at,
         "settled_at": "",
     }
+
+
+def _merge_unsettled_horizons(existing: dict[str, Any], new_rec: Mapping[str, Any]) -> bool:
+    """安全补全已有记录缺失且未结算的 T+3/T+5 子周期与动量特征，绝不覆盖已结算结果。"""
+    mutated = False
+    new_horizons = new_rec.get("horizons")
+    if isinstance(new_horizons, Mapping) and new_horizons:
+        cur_horizons = existing.get("horizons")
+        if not isinstance(cur_horizons, dict):
+            cur_horizons = {}
+            existing["horizons"] = cur_horizons
+        for label, _, _ in EVAL_HORIZONS:
+            if label == "T+1" and existing.get("status") == "settled":
+                continue
+            cand = new_horizons.get(label)
+            if not isinstance(cand, Mapping):
+                continue
+            cur = cur_horizons.get(label)
+            if isinstance(cur, Mapping) and cur.get("status") == "settled":
+                continue
+            if not isinstance(cur, Mapping) or (
+                cur.get("target_date") != cand.get("target_date")
+                or cur.get("pred_close") != cand.get("pred_close")
+            ):
+                cur_horizons[label] = copy.deepcopy(dict(cand))
+                mutated = True
+
+    if existing.get("momentum_5d_pct") is None and new_rec.get("momentum_5d_pct") is not None:
+        existing["momentum_5d_pct"] = new_rec.get("momentum_5d_pct")
+        mutated = True
+    return mutated
 
 
 def _upsert_records(
@@ -238,8 +340,12 @@ def _upsert_records(
             existing = records.get(key)
             if existing is not None:
                 if existing.get("status") == "settled":
+                    if _merge_unsettled_horizons(existing, new_rec):
+                        changed += 1
                     continue
                 if all(existing.get(f) == new_rec.get(f) for f in _PREDICTION_COMPARE_FIELDS):
+                    if _merge_unsettled_horizons(existing, new_rec):
+                        changed += 1
                     continue
             records[key] = new_rec
             changed += 1
@@ -446,6 +552,49 @@ def _compute_metrics(rec: Mapping[str, Any], actual_close: float) -> dict[str, A
     }
 
 
+def _sync_t1_horizon(rec: dict[str, Any]) -> None:
+    """将顶层 T+1 结算状态同步写入 horizons['T+1']（若记录已启用 horizons）。"""
+    horizons = rec.get("horizons")
+    if not isinstance(horizons, dict):
+        return
+    t1 = horizons.get("T+1")
+    if not isinstance(t1, dict):
+        return
+    for field in (
+        "pred_return_pct",
+        "actual_close",
+        "actual_return_pct",
+        "price_diff",
+        "return_diff_pct",
+        "abs_error_pct",
+        "direction_hit",
+        "in_band",
+        "status",
+        "price_source",
+        "settled_at",
+    ):
+        t1[field] = rec.get(field)
+
+
+def _compute_horizon_metrics(base_close: float | None, h_item: Mapping[str, Any], actual_close: float) -> dict[str, Any]:
+    h_base = _to_finite_float(h_item.get("base_close"))
+    if h_base is None or h_base <= 0:
+        h_base = base_close
+    proxy = dict(h_item)
+    proxy["base_close"] = h_base
+    m = _compute_metrics(proxy, actual_close)
+    return {
+        "pred_return_pct": m["pred_return_pct"],
+        "actual_close": m["actual_close"],
+        "actual_return_pct": m["actual_return_pct"],
+        "price_diff": m["price_diff"],
+        "return_diff_pct": m["return_diff_pct"],
+        "abs_error_pct": m["abs_error_pct"],
+        "direction_hit": m["direction_hit"],
+        "in_band": m["in_band"],
+    }
+
+
 def reconcile_predictions(
     quote_fetcher: Callable[[list[str]], Mapping[str, Any]] | None,
     history_fetcher: Callable[[str, str], float | None] | None = None,
@@ -454,7 +603,7 @@ def reconcile_predictions(
     force: bool = False,
     path: Path | None = None,
 ) -> dict[str, Any]:
-    """核对账本中的预测记录并回填实际收盘价/盘中现价与误差指标。"""
+    """核对账本中的 T+1 / T+3 / T+5 预测记录并回填实际收盘价/盘中现价与误差指标。"""
     now_sh = _to_sh_datetime(now)
     today_str = now_sh.strftime("%Y-%m-%d")
     is_closed_today = now_sh.hour >= 15
@@ -464,30 +613,59 @@ def reconcile_predictions(
         ledger = _load_ledger_unlocked(ledger_path)
         records = ledger["records"]
 
-        settle_keys: list[str] = []
-        intraday_keys: list[str] = []
-        for key, rec in records.items():
-            target_date = str(rec.get("target_date") or "").strip()
-            if not target_date or target_date > today_str:
-                continue
-            status = str(rec.get("status") or "pending")
-            if status == "settled" and not force:
-                continue
-            if target_date < today_str or (target_date == today_str and is_closed_today):
-                settle_keys.append(key)
-            elif target_date == today_str:
-                intraday_keys.append(key)
+        # target = (record_key, horizon_label_or_None)
+        settle_targets: list[tuple[str, str | None]] = []
+        intraday_targets: list[tuple[str, str | None]] = []
 
-        resolved_prices: dict[str, tuple[float, str]] = {}
+        for key, rec in records.items():
+            # 1) 顶层 T+1
+            target_date = str(rec.get("target_date") or "").strip()
+            if target_date and target_date <= today_str:
+                status = str(rec.get("status") or "pending")
+                if status != "settled" or force:
+                    if target_date < today_str or (target_date == today_str and is_closed_today):
+                        settle_targets.append((key, None))
+                    elif target_date == today_str:
+                        intraday_targets.append((key, None))
+
+            # 2) 多日路径子周期（T+3 / T+5；旧账本缺失 horizons 时安全跳过）
+            horizons = rec.get("horizons")
+            if isinstance(horizons, Mapping):
+                for h_label, _, _ in EVAL_HORIZONS:
+                    if h_label == "T+1":
+                        continue
+                    h_item = horizons.get(h_label)
+                    if not isinstance(h_item, Mapping):
+                        continue
+                    h_date = str(h_item.get("target_date") or "").strip()
+                    if not h_date or h_date > today_str:
+                        continue
+                    h_status = str(h_item.get("status") or "pending")
+                    if h_status == "settled" and not force:
+                        continue
+                    if h_date < today_str or (h_date == today_str and is_closed_today):
+                        settle_targets.append((key, h_label))
+                    elif h_date == today_str:
+                        intraday_targets.append((key, h_label))
+
+        def _target_date(ref: tuple[str, str | None]) -> str:
+            rkey, hlabel = ref
+            rec = records[rkey]
+            if hlabel is None:
+                return str(rec.get("target_date") or "").strip()
+            return str(rec["horizons"][hlabel].get("target_date") or "").strip()
+
+        resolved_prices: dict[tuple[str, str | None], tuple[float, str]] = {}
 
         # 1) 已收盘/历史日期优先调用 history_fetcher(code, target_date)
         settle_missing_codes: set[str] = set()
         if history_fetcher is not None:
             hist_cache: dict[tuple[str, str], float | None] = {}
-            for key in settle_keys:
-                rec = records[key]
+            for ref in settle_targets:
+                rkey, _ = ref
+                rec = records[rkey]
                 code = str(rec.get("thscode") or "").strip()
-                tdate = str(rec.get("target_date") or "").strip()
+                tdate = _target_date(ref)
                 pair = (code, tdate)
                 if pair not in hist_cache:
                     try:
@@ -497,19 +675,19 @@ def reconcile_predictions(
                     hist_cache[pair] = val if (val is not None and val > 0) else None
                 hist_price = hist_cache[pair]
                 if hist_price is not None:
-                    resolved_prices[key] = (hist_price, "history")
+                    resolved_prices[ref] = (hist_price, "history")
                 elif code:
                     settle_missing_codes.add(code)
         else:
-            for key in settle_keys:
-                code = str(records[key].get("thscode") or "").strip()
+            for ref in settle_targets:
+                code = str(records[ref[0]].get("thscode") or "").strip()
                 if code:
                     settle_missing_codes.add(code)
 
         # 2) 对历史价缺失记录及盘中记录统一调用 quote_fetcher
         quote_codes = set(settle_missing_codes)
-        for key in intraday_keys:
-            code = str(records[key].get("thscode") or "").strip()
+        for ref in intraday_targets:
+            code = str(records[ref[0]].get("thscode") or "").strip()
             if code:
                 quote_codes.add(code)
 
@@ -522,44 +700,64 @@ def reconcile_predictions(
             except Exception:
                 quote_map = {}
 
-        for key in settle_keys:
-            if key in resolved_prices:
+        for ref in settle_targets:
+            if ref in resolved_prices:
                 continue
-            code = str(records[key].get("thscode") or "").strip()
+            code = str(records[ref[0]].get("thscode") or "").strip()
             q_price = _extract_quote_price(quote_map.get(code))
             if q_price is not None:
-                resolved_prices[key] = (q_price, "quote")
+                resolved_prices[ref] = (q_price, "quote")
 
-        for key in intraday_keys:
-            code = str(records[key].get("thscode") or "").strip()
+        for ref in intraday_targets:
+            code = str(records[ref[0]].get("thscode") or "").strip()
             q_price = _extract_quote_price(quote_map.get(code))
             if q_price is not None:
-                resolved_prices[key] = (q_price, "quote")
+                resolved_prices[ref] = (q_price, "quote")
 
         changed = False
         settled_ts = _now_sh_iso()
-        for key in settle_keys:
-            if key not in resolved_prices:
+        for ref in settle_targets:
+            if ref not in resolved_prices:
                 continue
-            actual_close, price_source = resolved_prices[key]
-            rec = records[key]
-            metrics = _compute_metrics(rec, actual_close)
-            rec.update(metrics)
-            rec["status"] = "settled"
-            rec["price_source"] = price_source
-            rec["settled_at"] = settled_ts
+            rkey, hlabel = ref
+            actual_close, price_source = resolved_prices[ref]
+            rec = records[rkey]
+            if hlabel is None:
+                metrics = _compute_metrics(rec, actual_close)
+                rec.update(metrics)
+                rec["status"] = "settled"
+                rec["price_source"] = price_source
+                rec["settled_at"] = settled_ts
+                _sync_t1_horizon(rec)
+            else:
+                h_item = rec["horizons"][hlabel]
+                h_metrics = _compute_horizon_metrics(_to_finite_float(rec.get("base_close")), h_item, actual_close)
+                h_item.update(h_metrics)
+                h_item["status"] = "settled"
+                h_item["price_source"] = price_source
+                h_item["settled_at"] = settled_ts
             changed = True
 
-        for key in intraday_keys:
-            if key not in resolved_prices:
+        for ref in intraday_targets:
+            if ref not in resolved_prices:
                 continue
-            actual_close, price_source = resolved_prices[key]
-            rec = records[key]
-            metrics = _compute_metrics(rec, actual_close)
-            rec.update(metrics)
-            rec["status"] = "intraday"
-            rec["price_source"] = price_source
-            rec["settled_at"] = ""
+            rkey, hlabel = ref
+            actual_close, price_source = resolved_prices[ref]
+            rec = records[rkey]
+            if hlabel is None:
+                metrics = _compute_metrics(rec, actual_close)
+                rec.update(metrics)
+                rec["status"] = "intraday"
+                rec["price_source"] = price_source
+                rec["settled_at"] = ""
+                _sync_t1_horizon(rec)
+            else:
+                h_item = rec["horizons"][hlabel]
+                h_metrics = _compute_horizon_metrics(_to_finite_float(rec.get("base_close")), h_item, actual_close)
+                h_item.update(h_metrics)
+                h_item["status"] = "intraday"
+                h_item["price_source"] = price_source
+                h_item["settled_at"] = ""
             changed = True
 
         if changed:
@@ -949,7 +1147,119 @@ def apply_calibration(
     return res
 
 
-def _summarize_metrics(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _compute_benchmarks(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    horizon_days: int = 1,
+    model_mae: float | None = None,
+    model_hit_rate: float | None = None,
+) -> dict[str, Any]:
+    """计算随机游走（预测 0 收益）与 5 日动量基准对比指标。"""
+    actual_rets: list[float] = []
+    rw_zero_hits: list[bool] = []
+
+    mom_abs_errors: list[float] = []
+    mom_dir_hits: list[bool] = []
+    mom_model_abs_errors: list[float] = []
+    mom_model_dir_hits: list[bool] = []
+
+    scale = float(max(1, int(horizon_days))) / float(MOMENTUM_WINDOW_DAYS)
+
+    for r in rows:
+        actual_ret = _to_finite_float(r.get("actual_return_pct"))
+        if actual_ret is None:
+            continue
+        actual_rets.append(actual_ret)
+        rw_zero_hits.append(_sign(0.0) == _sign(actual_ret))
+
+        mom5 = _to_finite_float(r.get("momentum_5d_pct"))
+        if mom5 is not None:
+            mom_pred = mom5 * scale
+            mom_abs_errors.append(abs(actual_ret - mom_pred))
+            mom_dir_hits.append(_sign(mom_pred) == _sign(actual_ret))
+
+            m_err = _to_finite_float(r.get("abs_error_pct"))
+            if m_err is not None:
+                mom_model_abs_errors.append(m_err)
+            if isinstance(r.get("direction_hit"), bool):
+                mom_model_dir_hits.append(r["direction_hit"])
+
+    rw_count = len(actual_rets)
+    rw_mae = _mean_opt([abs(x) for x in actual_rets], 4)
+    rw_hit_rate = RANDOM_WALK_HIT_RATE_PCT if rw_count > 0 else None
+    rw_zero_hit_rate = (
+        _round_opt((sum(1 for x in rw_zero_hits if x) / rw_count) * 100.0, 2)
+        if rw_count > 0
+        else None
+    )
+    excess_hit_rate = (
+        _round_opt(model_hit_rate - rw_hit_rate, 2)
+        if (model_hit_rate is not None and rw_hit_rate is not None)
+        else None
+    )
+    mae_improvement = (
+        _round_opt(rw_mae - model_mae, 4)
+        if (rw_mae is not None and model_mae is not None)
+        else None
+    )
+
+    mom_count = len(mom_abs_errors)
+    mom_mae = _mean_opt(mom_abs_errors, 4)
+    mom_hit_rate = (
+        _round_opt((sum(1 for x in mom_dir_hits if x) / mom_count) * 100.0, 2)
+        if mom_count > 0
+        else None
+    )
+    mom_model_mae = _mean_opt(mom_model_abs_errors, 4)
+    mom_model_hit_rate = (
+        _round_opt((sum(1 for x in mom_model_dir_hits if x) / len(mom_model_dir_hits)) * 100.0, 2)
+        if mom_model_dir_hits
+        else None
+    )
+    mom_excess_hit = (
+        _round_opt(mom_model_hit_rate - mom_hit_rate, 2)
+        if (mom_model_hit_rate is not None and mom_hit_rate is not None)
+        else None
+    )
+    mom_mae_improvement = (
+        _round_opt(mom_mae - mom_model_mae, 4)
+        if (mom_mae is not None and mom_model_mae is not None)
+        else None
+    )
+
+    return {
+        "benchmark_mae": rw_mae,
+        "benchmark_hit_rate": rw_hit_rate,
+        "excess_hit_rate": excess_hit_rate,
+        "mae_improvement_pct": mae_improvement,
+        "random_walk": {
+            "method": "random_walk_zero_return",
+            "sample_count": rw_count,
+            "mae_return_pct": rw_mae,
+            "hit_rate_pct": rw_hit_rate,
+            "zero_sign_hit_rate_pct": rw_zero_hit_rate,
+            "mae_improvement_pct": mae_improvement,
+            "excess_hit_rate_pct": excess_hit_rate,
+        },
+        "momentum_benchmark": {
+            "rule": "momentum_5d_scaled",
+            "horizon_days": int(horizon_days),
+            "sample_count": mom_count,
+            "mae_return_pct": mom_mae,
+            "hit_rate_pct": mom_hit_rate,
+            "model_mae_return_pct": mom_model_mae,
+            "model_hit_rate_pct": mom_model_hit_rate,
+            "mae_improvement_pct": mom_mae_improvement,
+            "excess_hit_rate_pct": mom_excess_hit,
+        },
+    }
+
+
+def _summarize_metrics(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    horizon_days: int = 1,
+) -> dict[str, Any]:
     dir_hits = [r["direction_hit"] for r in rows if isinstance(r.get("direction_hit"), bool)]
     band_hits = [r["in_band"] for r in rows if isinstance(r.get("in_band"), bool)]
     abs_errors = [
@@ -968,20 +1278,34 @@ def _summarize_metrics(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         if (v := _to_finite_float(r.get("return_diff_pct"))) is not None
     ]
 
+    dir_hit_rate = (
+        _round_opt((sum(1 for x in dir_hits if x) / len(dir_hits)) * 100.0, 2)
+        if dir_hits
+        else None
+    )
+    mae_return_pct = _mean_opt(abs_errors, 4)
+    bench = _compute_benchmarks(
+        rows,
+        horizon_days=horizon_days,
+        model_mae=mae_return_pct,
+        model_hit_rate=dir_hit_rate,
+    )
+
     return {
-        "direction_hit_rate_pct": (
-            _round_opt((sum(1 for x in dir_hits if x) / len(dir_hits)) * 100.0, 2)
-            if dir_hits
-            else None
-        ),
+        "direction_hit_rate_pct": dir_hit_rate,
         "in_band_rate_pct": (
             _round_opt((sum(1 for x in band_hits if x) / len(band_hits)) * 100.0, 2)
             if band_hits
             else None
         ),
-        "mae_return_pct": _mean_opt(abs_errors, 4),
+        "mae_return_pct": mae_return_pct,
         "calibrated_mae_return_pct": _mean_opt(cal_abs_errors, 4),
         "bias_return_pct": _mean_opt(diffs, 4),
+        "benchmark_mae": bench["benchmark_mae"],
+        "benchmark_hit_rate": bench["benchmark_hit_rate"],
+        "excess_hit_rate": bench["excess_hit_rate"],
+        "mae_improvement_pct": bench["mae_improvement_pct"],
+        "momentum_benchmark": bench["momentum_benchmark"],
     }
 
 
@@ -989,6 +1313,7 @@ def _build_group_summary(
     rows: Sequence[Mapping[str, Any]],
     *,
     metric_status: str = "settled",
+    horizon_days: int = 1,
 ) -> dict[str, Any]:
     settled_rows = [r for r in rows if r.get("status") == "settled"]
     intraday_rows = [r for r in rows if r.get("status") == "intraday"]
@@ -1001,8 +1326,51 @@ def _build_group_summary(
         "intraday_count": len(intraday_rows),
         "pending_count": len(pending_rows),
     }
-    summary.update(_summarize_metrics(target_rows))
+    summary.update(_summarize_metrics(target_rows, horizon_days=horizon_days))
     return summary
+
+
+def _collect_horizon_rows(records: Sequence[Mapping[str, Any]], label: str) -> list[dict[str, Any]]:
+    """提取指定周期（T+1 / T+3 / T+5）的评测行；旧账本缺失 horizons 时安全兼容 T+1。"""
+    out: list[dict[str, Any]] = []
+    for rec in records:
+        horizons = rec.get("horizons")
+        h_item = horizons.get(label) if isinstance(horizons, Mapping) else None
+        mom5 = _to_finite_float(rec.get("momentum_5d_pct"))
+        if isinstance(h_item, Mapping):
+            row = dict(h_item)
+            row["momentum_5d_pct"] = mom5
+            out.append(row)
+        elif label == "T+1":
+            row = {
+                "horizon": "T+1",
+                "offset_days": 1,
+                "target_date": rec.get("target_date"),
+                "base_close": rec.get("base_close"),
+                "pred_close": rec.get("pred_close"),
+                "pred_return_pct": rec.get("pred_return_pct"),
+                "actual_close": rec.get("actual_close"),
+                "actual_return_pct": rec.get("actual_return_pct"),
+                "abs_error_pct": rec.get("abs_error_pct"),
+                "calibrated_abs_error_pct": rec.get("calibrated_abs_error_pct"),
+                "return_diff_pct": rec.get("return_diff_pct"),
+                "direction_hit": rec.get("direction_hit"),
+                "in_band": rec.get("in_band"),
+                "status": rec.get("status"),
+                "momentum_5d_pct": mom5,
+            }
+            out.append(row)
+    return out
+
+
+def _build_horizon_summaries(records: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for label, _, offset_days in EVAL_HORIZONS:
+        h_rows = _collect_horizon_rows(records, label)
+        entry = {"horizon": label, "offset_days": offset_days}
+        entry.update(_build_group_summary(h_rows, metric_status="settled", horizon_days=offset_days))
+        out[label] = entry
+    return out
 
 
 def _record_sort_key(rec: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -1076,6 +1444,14 @@ def get_eval_report(
         s: _build_group_summary(scope_buckets[s], metric_status="settled")
         for s in sorted(scope_buckets.keys())
     }
+    by_horizon = _build_horizon_summaries(filtered)
+    settled_filtered = [r for r in filtered if r.get("status") == "settled"]
+    benchmarks = _compute_benchmarks(
+        settled_filtered,
+        horizon_days=1,
+        model_mae=summary.get("mae_return_pct"),
+        model_hit_rate=summary.get("direction_hit_rate_pct"),
+    )
 
     calibration = {
         "all": compute_calibration_profile(scope="all", path=ledger_path),
@@ -1086,6 +1462,15 @@ def get_eval_report(
     return {
         "summary": summary,
         "intraday_summary": intraday_summary,
+        "benchmark_mae": summary["benchmark_mae"],
+        "benchmark_hit_rate": summary["benchmark_hit_rate"],
+        "excess_hit_rate": summary["excess_hit_rate"],
+        "momentum_benchmark": summary["momentum_benchmark"],
+        "benchmarks": {
+            "random_walk": benchmarks["random_walk"],
+            "momentum_5d": benchmarks["momentum_benchmark"],
+        },
+        "by_horizon": by_horizon,
         "by_date": by_date,
         "by_scope": by_scope,
         "calibration": calibration,

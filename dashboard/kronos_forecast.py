@@ -13,9 +13,9 @@ import os
 import subprocess
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -24,6 +24,8 @@ KRONOS_REPO_DIR = BASE_DIR / ".kronos-repo"
 KRONOS_VENV_PYTHON = BASE_DIR / ".kronos-env" / "bin" / "python"
 KRONOS_WORKER_PATH = BASE_DIR / "kronos_worker.py"
 CACHE_DIR = BASE_DIR / ".sim-portfolio" / "kronos_cache"
+CALENDAR_CACHE_PATH = BASE_DIR / ".sim-portfolio" / "trading_calendar.json"
+DAILY_PICKS_DIR = BASE_DIR / ".daily-picks"
 
 SH_TZ = timezone(timedelta(hours=8))
 
@@ -38,10 +40,52 @@ DEFAULT_TEMPERATURE = 0.6
 DEFAULT_TOP_P = 0.85
 MAX_INFER_BARS = 90
 MIN_BARS = 20
+CACHE_KEY_HASH_BARS = 30
 WORKER_TIMEOUT_SEC = 180
 DISCLAIMER = "仅基于历史量价序列的模型推演，不包含公告/突发消息/政策面，不构成投资建议。"
 INDEX_CODES: frozenset[str] = frozenset(
     {"000001.SH", "399001.SZ", "399006.SZ", "000300.SH", "000688.SH", "000852.SH"}
+)
+
+
+def _expand_holiday_ranges(ranges: Sequence[tuple[str, str]]) -> frozenset[str]:
+    days: set[str] = set()
+    for start_s, end_s in ranges:
+        cur = date.fromisoformat(start_s)
+        end = date.fromisoformat(end_s)
+        while cur <= end:
+            days.add(cur.isoformat())
+            cur += timedelta(days=1)
+    return frozenset(days)
+
+
+# 中国 A 股主要法定休市日表（2025–2027，依国务院办公厅及沪深北交易所公告；调休周末股市均休市）
+DEFAULT_HOLIDAYS_2025_2027: frozenset[str] = _expand_holiday_ranges(
+    [
+        # 2025：元旦、春节、清明、劳动节、端午、国庆+中秋
+        ("2025-01-01", "2025-01-01"),
+        ("2025-01-28", "2025-02-04"),
+        ("2025-04-04", "2025-04-06"),
+        ("2025-05-01", "2025-05-05"),
+        ("2025-05-31", "2025-06-02"),
+        ("2025-10-01", "2025-10-08"),
+        # 2026：元旦、春节、清明、劳动节、端午、中秋、国庆
+        ("2026-01-01", "2026-01-03"),
+        ("2026-02-15", "2026-02-23"),
+        ("2026-04-04", "2026-04-06"),
+        ("2026-05-01", "2026-05-05"),
+        ("2026-06-19", "2026-06-21"),
+        ("2026-09-25", "2026-09-27"),
+        ("2026-10-01", "2026-10-07"),
+        # 2027：元旦、春节、清明、劳动节、端午、中秋、国庆
+        ("2027-01-01", "2027-01-03"),
+        ("2027-02-05", "2027-02-13"),
+        ("2027-04-03", "2027-04-05"),
+        ("2027-05-01", "2027-05-05"),
+        ("2027-06-09", "2027-06-09"),
+        ("2027-09-15", "2027-09-15"),
+        ("2027-10-01", "2027-10-07"),
+    ]
 )
 
 _MEM_CACHE: dict[str, dict[str, Any]] = {}
@@ -132,17 +176,145 @@ def normalize_bars(bars: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [by_date[k] for k in sorted(by_date.keys())]
 
 
-def next_trading_dates(last_date_str: str, count: int) -> list[str]:
-    """跳过周六/周日生成未来 count 个交易日 YYYY-MM-DD。"""
+def _normalize_date_token(value: Any) -> str | None:
+    """将日期字符串或毫秒时间戳统一规范为 YYYY-MM-DD。"""
+    if isinstance(value, Mapping):
+        for k in ("date", "trade_date", "date_ms"):
+            if k in value and value[k] is not None:
+                norm = _normalize_date_token(value[k])
+                if norm:
+                    return norm
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if not math.isfinite(value):
+            return None
+        try:
+            sec = float(value) / 1000.0 if abs(float(value)) > 1e11 else float(value)
+            return datetime.fromtimestamp(sec, tz=SH_TZ).strftime("%Y-%m-%d")
+        except (ValueError, TypeError, OSError, OverflowError):
+            return None
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, datetime):
+        return value.astimezone(SH_TZ).date().isoformat() if value.tzinfo else value.date().isoformat()
+    if isinstance(value, str):
+        raw = value.strip()
+        if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+            cand = raw[:10]
+            try:
+                date.fromisoformat(cand)
+                return cand
+            except ValueError:
+                return None
+        digits = raw.replace("-", "").replace("/", "")
+        if len(digits) == 8 and digits.isdigit():
+            try:
+                return datetime.strptime(digits, "%Y%m%d").date().isoformat()
+            except ValueError:
+                return None
+    return None
+
+
+def _normalize_calendar_dates(raw: Any) -> frozenset[str]:
+    """兼容 list/set/dict 结构的交易日历缓存并提取 YYYY-MM-DD 集合。"""
+    if raw is None:
+        return frozenset()
+    items: Iterable[Any]
+    if isinstance(raw, Mapping):
+        for key in ("trading_dates", "dates", "item", "calendar"):
+            val = raw.get(key)
+            if isinstance(val, (list, tuple, set, frozenset)):
+                items = val
+                break
+        else:
+            items = raw.keys()
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = raw
+    else:
+        return frozenset()
+
+    out: set[str] = set()
+    for entry in items:
+        norm = _normalize_date_token(entry)
+        if norm:
+            out.add(norm)
+    return frozenset(out)
+
+
+def _load_local_trading_calendar(calendar_path: Path | None = None) -> frozenset[str]:
+    """优先读取本地 A 股交易日历缓存；缺失或损坏时返回空集合。"""
+    candidates: list[Path] = []
+    if calendar_path is not None:
+        candidates.append(Path(calendar_path))
+    else:
+        candidates.append(CALENDAR_CACHE_PATH)
+        if DAILY_PICKS_DIR.is_dir():
+            try:
+                dated = sorted(
+                    (p / "calendar.json" for p in DAILY_PICKS_DIR.iterdir() if p.is_dir() and (p / "calendar.json").is_file()),
+                    reverse=True,
+                )
+                candidates.extend(dated[:1])
+            except OSError:
+                pass
+
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        dates = _normalize_calendar_dates(raw)
+        if dates:
+            return dates
+    return frozenset()
+
+
+def next_trading_dates(
+    last_date_str: str,
+    count: int,
+    *,
+    trading_calendar: Iterable[Any] | None = None,
+    holidays: Iterable[Any] | None = None,
+    calendar_path: Path | None = None,
+) -> list[str]:
+    """生成未来 count 个 A 股交易日 YYYY-MM-DD。
+
+    优先级：
+    1. 显式注入的 trading_calendar（覆盖范围内严格按注入集合判断）；
+    2. 本地 A 股交易日历缓存（CALENDAR_CACHE_PATH 或最新 .daily-picks/*/calendar.json）；
+    3. 内置 2025–2027 中国主要法定节假日表 + 跳过周末（超出日历覆盖范围时自动衔接）。
+    """
     if count <= 0:
         return []
     dt = datetime.strptime(last_date_str[:10], "%Y-%m-%d").date()
+
+    if trading_calendar is not None:
+        cal_dates = _normalize_calendar_dates(list(trading_calendar))
+    else:
+        cal_dates = _load_local_trading_calendar(calendar_path)
+    max_cal = max(cal_dates) if cal_dates else ""
+
+    if holidays is not None:
+        active_holidays = _normalize_calendar_dates(list(holidays))
+    else:
+        active_holidays = DEFAULT_HOLIDAYS_2025_2027
+
     out: list[str] = []
     cur = dt
-    while len(out) < count:
+    max_steps = max(366, count * 15)
+    for _ in range(max_steps):
+        if len(out) >= count:
+            break
         cur = cur + timedelta(days=1)
-        if cur.weekday() < 5:
-            out.append(cur.strftime("%Y-%m-%d"))
+        cur_str = cur.strftime("%Y-%m-%d")
+        if cal_dates and cur_str <= max_cal:
+            if cur_str in cal_dates:
+                out.append(cur_str)
+            continue
+        if cur.weekday() < 5 and cur_str not in active_holidays:
+            out.append(cur_str)
     return out
 
 
@@ -401,8 +573,109 @@ def _enforce_ashare_limits(
     return out, clamped
 
 
-def _cache_key(thscode: str, last_date: str, pred_len: int, model_key: str, samples: int) -> str:
-    return f"v2__{thscode.upper()}__{last_date}__{pred_len}__{model_key}__{samples}"
+def _bars_content_hash(bars: Sequence[Mapping[str, Any]] | None, n: int = CACHE_KEY_HASH_BARS) -> str:
+    """对输入 K 线最近 n 根的日期、收盘价与成交量计算 8 位 SHA-256 哈希。"""
+    if not bars:
+        return ""
+    tail = bars[-max(1, int(n)) :]
+    canonical: list[list[Any]] = []
+    for b in tail:
+        if not isinstance(b, Mapping):
+            continue
+        d_str = _bar_date_str(dict(b))
+        raw_c = b.get("close", b.get("close_price"))
+        raw_v = b.get("volume", 0.0)
+        try:
+            c_val = round(float(raw_c), 6) if raw_c is not None else 0.0
+        except (ValueError, TypeError):
+            c_val = 0.0
+        try:
+            v_val = round(float(raw_v or 0.0), 4)
+        except (ValueError, TypeError):
+            v_val = 0.0
+        canonical.append([d_str, c_val, v_val])
+    if not canonical:
+        return ""
+    digest = hashlib.sha256(
+        json.dumps(canonical, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
+    return digest[:8]
+
+
+def _model_version_tag(model_key: str) -> str:
+    """安全探测本地 Kronos 代码/权重/配置文件最大 mtime（容错缺失）。"""
+    max_mtime = 0
+    probe_paths: list[Path] = [
+        KRONOS_REPO_DIR / "model" / "kronos.py",
+        KRONOS_WORKER_PATH,
+    ]
+    spec = MODEL_SPECS.get(model_key)
+    if spec is not None:
+        model_id, tokenizer_id, _ = spec
+        hf_roots: list[Path] = []
+        hf_home = os.environ.get("HF_HOME")
+        if hf_home:
+            hf_roots.append(Path(hf_home) / "hub")
+        hf_roots.append(Path.home() / ".cache" / "huggingface" / "hub")
+        for hub in hf_roots:
+            for repo_id in (model_id, tokenizer_id):
+                repo_dir = hub / f"models--{repo_id.replace('/', '--')}"
+                if repo_dir.is_dir():
+                    probe_paths.append(repo_dir)
+                    snaps = repo_dir / "snapshots"
+                    if snaps.is_dir():
+                        try:
+                            for snap in snaps.iterdir():
+                                if snap.is_dir():
+                                    for name in ("config.json", "model.safetensors", "pytorch_model.bin"):
+                                        cand = snap / name
+                                        if cand.exists():
+                                            probe_paths.append(cand)
+                        except OSError:
+                            pass
+
+    for p in probe_paths:
+        try:
+            if p.exists():
+                mt = int(p.stat().st_mtime)
+                if mt > max_mtime:
+                    max_mtime = mt
+        except OSError:
+            continue
+    return str(max_mtime)
+
+
+def _calc_momentum_5d_pct(clean_bars: Sequence[Mapping[str, Any]]) -> float | None:
+    """计算预测基准日前 5 个交易日累计涨跌幅（%），用于 5 日动量基准对照。"""
+    if len(clean_bars) < 6:
+        return None
+    try:
+        prev_c = float(clean_bars[-6]["close"])
+        last_c = float(clean_bars[-1]["close"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (math.isfinite(prev_c) and math.isfinite(last_c) and prev_c > 0):
+        return None
+    return round(((last_c - prev_c) / prev_c) * 100.0, 4)
+
+
+def _cache_key(
+    thscode: str,
+    last_date: str,
+    pred_len: int,
+    model_key: str,
+    samples: int,
+    *,
+    bars: Sequence[Mapping[str, Any]] | None = None,
+    model_mtime: int | str | None = None,
+) -> str:
+    base = f"v2__{thscode.upper()}__{last_date}__{pred_len}__{model_key}__{samples}"
+    bar_hash = _bars_content_hash(bars)
+    if bar_hash or model_mtime is not None:
+        h_part = bar_hash or "nohash"
+        m_part = str(model_mtime) if model_mtime is not None else _model_version_tag(model_key)
+        return f"{base}__{h_part}__{m_part}"
+    return base
 
 
 def _read_disk_cache(key: str) -> dict[str, Any] | None:
@@ -489,9 +762,20 @@ def forecast_stock(
     if len(clean_bars) < MIN_BARS:
         raise ValueError(f"历史日线不足 {MIN_BARS} 根（当前 {len(clean_bars)} 根），无法预测")
 
+    model_id, tokenizer_id, max_context = MODEL_SPECS[model_key]
+    feed_bars = clean_bars[-min(len(clean_bars), max_context, MAX_INFER_BARS) :]
     last_date = clean_bars[-1]["date"]
     last_close = float(clean_bars[-1]["close"])
-    key = _cache_key(thscode, last_date, pred_len, model_key, samples)
+    momentum_5d_pct = _calc_momentum_5d_pct(clean_bars)
+    key = _cache_key(
+        thscode,
+        last_date,
+        pred_len,
+        model_key,
+        samples,
+        bars=feed_bars,
+        model_mtime=_model_version_tag(model_key),
+    )
 
     if not refresh:
         with _CACHE_LOCK:
@@ -509,8 +793,6 @@ def forecast_stock(
             out["cached"] = True
             return _apply_online_calibration(out, scope=eval_scope, ledger_path=ledger_path)
 
-    model_id, tokenizer_id, max_context = MODEL_SPECS[model_key]
-    feed_bars = clean_bars[-min(len(clean_bars), max_context, MAX_INFER_BARS) :]
     future_dates = next_trading_dates(last_date, pred_len)
 
     status = kronos_status()
@@ -569,6 +851,7 @@ def forecast_stock(
         "pred_len": pred_len,
         "last_date": last_date,
         "last_close": round(last_close, 4),
+        "momentum_5d_pct": momentum_5d_pct,
         "elapsed_ms": elapsed_ms,
         "cached": False,
         "daily_limit_pct": round(daily_limit * 100.0, 1),
@@ -627,6 +910,7 @@ def forecast_batch(
     pending_meta: dict[str, tuple[str, float, list[dict[str, Any]], list[str], str]] = {}
 
     model_id, tokenizer_id, max_context = MODEL_SPECS[model_key]
+    model_mtime = _model_version_tag(model_key)
 
     for code in ordered_codes:
         raw_bars = bars_by_code.get(code) or []
@@ -634,9 +918,18 @@ def forecast_batch(
         if len(clean_bars) < MIN_BARS:
             errors[code] = f"历史日线不足 {MIN_BARS} 根（当前 {len(clean_bars)} 根）"
             continue
+        feed_bars = clean_bars[-min(len(clean_bars), max_context, MAX_INFER_BARS) :]
         last_date = clean_bars[-1]["date"]
         last_close = float(clean_bars[-1]["close"])
-        key = _cache_key(code, last_date, pred_len, model_key, samples)
+        key = _cache_key(
+            code,
+            last_date,
+            pred_len,
+            model_key,
+            samples,
+            bars=feed_bars,
+            model_mtime=model_mtime,
+        )
 
         if not refresh:
             with _CACHE_LOCK:
@@ -656,7 +949,6 @@ def forecast_batch(
                 items_out[code] = out
                 continue
 
-        feed_bars = clean_bars[-min(len(clean_bars), max_context, MAX_INFER_BARS) :]
         future_dates = next_trading_dates(last_date, pred_len)
         pending.append({"thscode": code, "bars": feed_bars, "future_dates": future_dates})
         pending_meta[code] = (last_date, last_close, clean_bars, future_dates, key)
@@ -719,6 +1011,7 @@ def forecast_batch(
                     "pred_len": pred_len,
                     "last_date": last_date,
                     "last_close": round(last_close, 4),
+                    "momentum_5d_pct": _calc_momentum_5d_pct(clean_bars),
                     "elapsed_ms": int((time.monotonic() - t0) * 1000),
                     "cached": False,
                     "daily_limit_pct": round(daily_limit * 100.0, 1),
@@ -747,6 +1040,7 @@ def forecast_batch(
                     "pred_len": pred_len,
                     "last_date": last_date,
                     "last_close": round(last_close, 4),
+                    "momentum_5d_pct": _calc_momentum_5d_pct(clean_bars),
                     "elapsed_ms": fb_ms,
                     "cached": False,
                     "daily_limit_pct": round(daily_limit * 100.0, 1),
