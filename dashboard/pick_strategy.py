@@ -270,6 +270,25 @@ def _evaluate_breakout(
     }
 
 
+def _has_pullback_stop_fall(bar: dict[str, float], day_ret: float) -> bool:
+    """回踩当日止跌确认：收阳，或长下影探底回升且跌幅不深于 -1%。"""
+    open_p = bar["open_price"]
+    close = bar["close_price"]
+    high = bar["high_price"]
+    low = bar["low_price"]
+    if close >= open_p:
+        return True
+    bar_range = high - low
+    if bar_range <= 0:
+        return False
+    lower_shadow = min(open_p, close) - low
+    return (
+        lower_shadow >= 0.45 * bar_range
+        and (close - low) / bar_range >= 0.55
+        and day_ret >= -0.01
+    )
+
+
 def _evaluate_pullback(
     code: str,
     name: str,
@@ -317,6 +336,9 @@ def _evaluate_pullback(
     # 当日无大幅向上跳空追高
     if last["open_price"] > prev["high_price"] * 1.02:
         return None
+    # 当日止跌确认：收阳或长下影探底回升（且跌幅不深于 -1%）
+    if not _has_pullback_stop_fall(last, day_ret):
+        return None
 
     # 5. 条件触发价与结构+波动止损位
     # 右侧条件触发：突破回踩日高点略上方确认止跌转强，避免左侧接飞刀
@@ -350,7 +372,8 @@ def _evaluate_pullback(
 
     reason = (
         f"处于MA10/MA20多头趋势，自近20日高点{recent_high:.2f}温和回撤{pullback_depth * 100:.1f}%至均线支撑区，"
-        f"当日明显缩量（约为20日均量的{vol_ratio:.2f}倍）且未有效跌破MA20；止损结合回踩结构低点与14日ATR波动缓冲测算。"
+        f"当日明显缩量（约为20日均量的{vol_ratio:.2f}倍）、未有效跌破MA20并出现收阳/长下影止跌确认；"
+        "止损结合回踩结构低点与14日ATR波动缓冲测算。"
         "局限：仅依据历史已完成前复权日线量价结构，未纳入基本面、板块联动与大盘情绪，不构成未来表现或胜率承诺。"
     )
     timing = (
@@ -593,6 +616,15 @@ def score_stock(code: str, name: str, bars: Sequence[dict[str, Any]]) -> dict[st
     # 5. 量价配合分（0~8）
     vol_ratio = (vols[-1] / vol_ma20) if vol_ma20 > 0 else 1.0
     is_bull_bar = close_now >= cleaned[-1]["open_price"]
+    prev_close = cleaned[-2]["close_price"]
+    day_ret = (close_now - prev_close) / prev_close if prev_close > 0 else 0.0
+    if (
+        trend_up
+        and 0.03 <= pullback_depth <= 0.12
+        and not is_bull_bar
+        and not _has_pullback_stop_fall(cleaned[-1], day_ret)
+    ):
+        reasons.append("回踩当日收阴且缺乏长下影承接，尚未出现止跌确认")
     if vols[-1] <= 0:
         vol_pts = 0.0
         reasons.append("最新交易日无有效成交量")

@@ -16,7 +16,7 @@ China A-Share AI Quant Dashboard powered by **Kronos K-Line Foundation Model**, 
   <img alt="Frontend" src="https://img.shields.io/badge/Frontend-Vite_%2B_TypeScript-3178C6?logo=typescript&logoColor=white" />
   <img alt="Dependencies" src="https://img.shields.io/badge/Core_Deps-Stdlib_%2B_NumPy-0A9396" />
   <img alt="Kronos" src="https://img.shields.io/badge/Kronos-MPS_%2F_CUDA_%2F_CPU-F59E0B" />
-  <img alt="Tests" src="https://img.shields.io/badge/Unit_Tests-425_Passing-22C55E" />
+  <img alt="Tests" src="https://img.shields.io/badge/Unit_Tests-428_Passing-22C55E" />
   <img alt="License" src="https://img.shields.io/badge/License-AGPL--3.0_%7C_Open--Core-EF4444" />
   <img alt="Privacy" src="https://img.shields.io/badge/Mode-Local--First_%26_No_Broker-6366F1" />
 </p>
@@ -71,7 +71,7 @@ flowchart LR
 | **随大盘自动变色主题 & 6 组工作台** | 默认开启「随大盘自动」皮肤：**涨了东方漆金 / 跌了赛博朋克 / 震荡曜石黑金**（可随时手动锁定）；左侧收口为 6 组导航 + `⌘K` 全局命令面板；前端采用 Vite + TypeScript 预编译托管（`/assets/*` 长期强缓存 + 防路径穿越，保留 `index.html` 兜底）；打开默认随机抽持仓看 K 线并支持「随机看持仓」一键切换 | [dashboard/frontend/](dashboard/frontend/)、[server.py](dashboard/server.py)、[fast_quotes.py](dashboard/fast_quotes.py) |
 | **大盘热度全景、日报与情报中心** | 顶部 6 大指数、两市成交额、7 档涨跌分布柱状图、涨跌停/炸板率与热门主线；热股榜接入 **明盘主力/暗盘（中单代理）实时资金流** 与共振/明出暗吸信号；支持每日决策日报与飞书推送；情报中心含行业/概念排行穿透、7×24 快讯、竞价抢筹与严重异动红线 | [market_overview.py](dashboard/market_overview.py)、[daily_brief.py](dashboard/daily_brief.py)、[market_intel.py](dashboard/market_intel.py) |
 | **TradingView 交互 K 线、个股诊断与排雷** | 集成 TradingView Lightweight Charts v4.2.1（自适应三套主题，离线自动回退 Canvas），同屏叠加成本线/防守线/止损止盈线、模拟仓买卖点标记与 Kronos 预测带；顶部搜索任意个股即自动弹出 **独立「四层入场门控 + 策略推荐分诊断 + Kronos 5/10 日预测计划」卡片**（免加自选，联动 K 线），下方直连核心财报与新闻时间线 | [stockInsightPanel.ts](dashboard/frontend/src/modules/stockInsightPanel.ts)、[entry_gates.py](dashboard/entry_gates.py)、[market_intel.py](dashboard/market_intel.py) |
-| **分板块 AI 选股、后验胜率榜与 HRP 配权** | 行业强弱 + 量价突破/缩量回踩 + 估值/热度打分 + 23 册投资经典 AI 复审；内置 **1 / 3 / 5 / 10 日分周期后验胜率榜**（扣费胜率、均值、中位与最差一成 P10，按策略对比）；AI 模拟仓支持 **锁定止损计划**（只许上移、禁止下移/清空/解锁，满 7 日提示复核）；内置 HRP 层次风险平价配权（优先 `skfolio`，未装自动回退纯 NumPy） | [pickHorizonsPanel.ts](dashboard/frontend/src/modules/pickHorizonsPanel.ts)、[pick_tracking.py](dashboard/pick_tracking.py)、[sim_portfolio.py](dashboard/sim_portfolio.py)、[portfolio_opt.py](dashboard/portfolio_opt.py) |
+| **分板块 AI 选股、后验胜率榜与 HRP 配权** | 行业强弱 + 量价突破/缩量回踩（含 **收阳/长下影止跌确认**，过滤阴线接飞刀）+ 估值/热度打分 + 23 册投资经典 AI 复审；内置 **1 / 3 / 5 / 10 日分周期后验胜率榜**（扣费胜率、均值、中位与最差一成 P10，按策略对比）；AI 模拟仓支持 **锁定止损计划**（只许上移、禁止下移/清空/解锁，满 7 日提示复核）、**大盘/情绪红灯禁买**（不拦止损卖出）与 **单笔最低 2500 元防低佣损耗保护**；内置 HRP 层次风险平价配权（优先 `skfolio`，未装自动回退纯 NumPy） | [pickHorizonsPanel.ts](dashboard/frontend/src/modules/pickHorizonsPanel.ts)、[pick_tracking.py](dashboard/pick_tracking.py)、[pick_strategy.py](dashboard/pick_strategy.py)、[sim_portfolio.py](dashboard/sim_portfolio.py)、[portfolio_opt.py](dashboard/portfolio_opt.py) |
 | **模拟仓、智能风控与定时调度** | 100 股一手 / T+1 / 佣金印花税 / 涨跌停拦截；**盘中严格 5 分钟防过期，午休/收盘后/周末自动放宽至最近 4 天收盘价不再误报**；QuantStats 绩效与沪深300超额收益；交易日 `09:26` / `15:05` / `15:10` 自动任务与快照回填 | [sim_portfolio.py](dashboard/sim_portfolio.py)、[position_risk.py](dashboard/position_risk.py)、[perf_metrics.py](dashboard/perf_metrics.py)、[brief_scheduler.py](dashboard/brief_scheduler.py) |
 | **四维复盘、Qlib 因子与本地数仓** | 整合 Qlib 低乖离反转 RankIC 体检与 Vibe 投研工作台；本地数仓支持只读 SQL 秒查（优先 DuckDB，未装回退 SQLite WAL）；附带纯本地隐私友好功能热度埋点 | [qlib_factors.py](dashboard/qlib_factors.py)、[auto_review.py](dashboard/auto_review.py)、[vibe](dashboard/vibe/README.md)、[local_warehouse.py](dashboard/local_warehouse.py)、[analytics.py](dashboard/analytics.py) |
 
@@ -178,7 +178,7 @@ bash scripts/start_public_demo_server.sh --tunnel --code AQ-XXXX-XXXX
 ### 5. 运行单元测试
 
 ```bash
-# 当前共 425 项单元测试全部通过
+# 当前共 428 项单元测试全部通过
 python3 -m unittest discover -s dashboard/tests -q
 ```
 

@@ -283,6 +283,115 @@ class TestSimPortfolioCore(unittest.TestCase):
         self.assertFalse(mt["affordable"])
         self.assertEqual(mt["suggested_shares"], 0)
 
+    def test_market_red_gate_blocks_buys_but_keeps_sells(self) -> None:
+        # 持仓触及止损（昨日买入可卖），同时有一个完全达标的买入候选
+        sim.execute_trade(
+            side="buy", thscode="601727.SH", name="上海电气", shares=1000, price=10.0,
+            stop_price=9.5, target_price=12.0, source="ai", strategy="pullback",
+            account_path=self.account_path, now=self.day1,
+        )
+        acc = sim.load_account(self.account_path, now=self.day2)
+        picks_report = {
+            "status": "ready",
+            "as_of": "2026-12-16 收盘",
+            "message": "ok",
+            "items": [
+                {
+                    "code": "002039.SZ", "name": "黔源电力", "strategy": "breakout",
+                    "price": 20.0, "entry": 20.0, "stop": 19.0, "target": 22.0, "score": 90.0,
+                    "reason": "放量突破", "graph": {"mode": "local", "books": 23, "evidence": []},
+                },
+            ],
+        }
+        quotes = {
+            "601727.SH": {"price": 9.4, "prev_close": 10.0, "pct_change": -6.0, "name": "上海电气"},
+            "002039.SZ": {"price": 20.1, "prev_close": 19.5, "pct_change": 3.08, "name": "黔源电力"},
+        }
+        red_market = {
+            "limit_up": 20,
+            "limit_down": 35,
+            "break_rate_pct": 42.0,
+            "breadth": {"median_pct": -1.8, "up_pct": 25.0},
+            "direction": "偏弱",
+        }
+
+        props = sim.generate_ai_proposals(
+            acc, picks_report, quotes, "2026-12-17", market_overview=red_market
+        )
+        rg = props["risk_guard"]
+        self.assertTrue(rg["market_blocked"])
+        self.assertEqual(rg["risk_level"], "blocked")
+        self.assertIn("跌停 35 > 涨停 20", rg["market_block_reason"])
+        self.assertEqual(rg["min_order_amount"], 2500.0)
+        self.assertTrue(any("大盘红灯保护" in w for w in rg["warnings"]))
+
+        # 所有买入提案被拦截且金额归零
+        self.assertEqual(len(props["buy_proposals"]), 1)
+        bp = props["buy_proposals"][0]
+        self.assertFalse(bp["affordable"])
+        self.assertEqual(bp["suggested_shares"], 0)
+        self.assertEqual(bp["estimated_gross"], 0.0)
+        self.assertEqual(bp["estimated_fee"], 0.0)
+        self.assertEqual(bp["estimated_total"], 0.0)
+        self.assertEqual(bp["position_pct"], 0.0)
+        self.assertIn("大盘门控红灯禁买", bp["sizing_note"])
+
+        # 止损卖出提案不受影响，正常放行
+        self.assertEqual(len(props["sell_proposals"]), 1)
+        sp = props["sell_proposals"][0]
+        self.assertEqual(sp["trigger"], "stop_loss")
+        self.assertEqual(sp["suggested_shares"], 1000)
+
+    def test_min_order_amount_blocks_small_orders(self) -> None:
+        # 总资产 10000 元，10 元股止损 9 元，2% 风险预算=200 元 -> 建议 200 股 = 2000 元 < 2500 元
+        sim.reset_account(initial_cash=10000.0, account_path=self.account_path, now=self.day1)
+        acc = sim.load_account(self.account_path, now=self.day1)
+        picks_report = {
+            "status": "ready",
+            "as_of": "2026-12-16 收盘",
+            "message": "ok",
+            "items": [
+                {
+                    "code": "000001.SZ", "name": "平安银行", "strategy": "pullback",
+                    "price": 10.0, "entry": 10.0, "stop": 9.0, "target": 12.0, "score": 88.0,
+                    "reason": "缩量回踩", "graph": {"mode": "local", "books": 23, "evidence": []},
+                },
+            ],
+        }
+        quotes = {
+            "000001.SZ": {"price": 10.0, "prev_close": 9.8, "pct_change": 2.04, "name": "平安银行"},
+        }
+        green_market = {
+            "limit_up": 65,
+            "limit_down": 5,
+            "break_rate_pct": 18.0,
+            "breadth": {"median_pct": 0.8, "up_pct": 62.0},
+            "direction": "偏强",
+        }
+        props = sim.generate_ai_proposals(
+            acc, picks_report, quotes, "2026-12-16", market_overview=green_market
+        )
+        self.assertFalse(props["risk_guard"]["market_blocked"])
+        bp = props["buy_proposals"][0]
+        self.assertFalse(bp["affordable"])
+        self.assertEqual(bp["suggested_shares"], 0)
+        self.assertEqual(bp["estimated_gross"], 0.0)
+        self.assertEqual(bp["estimated_fee"], 0.0)
+        self.assertEqual(bp["estimated_total"], 0.0)
+        self.assertEqual(bp["position_pct"], 0.0)
+        self.assertIn("最低开仓额", bp["sizing_note"])
+        self.assertIn("5 元最低佣金", bp["sizing_note"])
+
+        # 显式放宽到 1500 元后，200 股（2000 元）允许放行
+        props_relaxed = sim.generate_ai_proposals(
+            acc, picks_report, quotes, "2026-12-16",
+            market_overview=green_market, min_order_amount=1500,
+        )
+        bp2 = props_relaxed["buy_proposals"][0]
+        self.assertTrue(bp2["affordable"])
+        self.assertEqual(bp2["suggested_shares"], 200)
+        self.assertEqual(bp2["estimated_gross"], 2000.0)
+
 
 class TestSimPortfolioHTTP(unittest.TestCase):
     @classmethod
@@ -325,6 +434,7 @@ class TestSimPortfolioHTTP(unittest.TestCase):
             mock.patch.object(server, "SIM_ACCOUNT_PATH", self.account_path),
             mock.patch.object(server, "_fetch_sim_quotes", return_value=fake_quotes),
             mock.patch.object(server, "_load_latest_picks_report", return_value=fake_picks),
+            mock.patch.object(server, "handle_market_overview", return_value=None),
             mock.patch.object(server, "_sim_today_str", return_value="2026-12-16"),
         ):
             # 1. GET account

@@ -153,6 +153,29 @@ class TestPickStrategy(unittest.TestCase):
                 self._assert_valid_result_contract(res, "pullback")
                 assert res is not None
                 self.assertEqual(res["price"], 11.76)
+                self.assertIn("收阳/长下影止跌确认", res["reason"])
+
+    def test_pullback_stop_fall_confirmation(self) -> None:
+        # 1. 缩量阴线往下砸（无下影承接）必须返回 None，并在 score_stock 给出止跌确认诊断
+        bear_drop = _build_pullback_bars(60)
+        bear_drop[-1] = _make_bar(59, 11.74, 11.64, 11.76, 11.62, 65_000)
+        self.assertIsNone(pick_strategy.evaluate("002195.SZ", "缩量阴砸", bear_drop))
+        miss = pick_strategy.score_stock("002195.SZ", "缩量阴砸", bear_drop)
+        self.assertFalse(miss["qualified"])
+        self.assertLess(miss["score"], 60.0)
+        self.assertTrue(
+            any("止跌确认" in r for r in miss["reasons"]),
+            f"未找到止跌确认诊断原因: {miss['reasons']}",
+        )
+
+        # 2. 缩量长下影探底回升（阴线但下影>=45%、收盘在上半区>=55%、跌幅>=-1%）正常命中 pullback
+        hammer = _build_pullback_bars(60)
+        hammer[-1] = _make_bar(59, 11.74, 11.70, 11.78, 11.50, 65_000)
+        res = pick_strategy.evaluate("002195.SZ", "长下影止跌", hammer)
+        self._assert_valid_result_contract(res, "pullback")
+        assert res is not None
+        self.assertEqual(res["price"], 11.70)
+        self.assertIn("收阳/长下影止跌确认", res["reason"])
 
     def test_exclude_st_delisted_and_invalid_names(self) -> None:
         bars = _build_breakout_bars(60)

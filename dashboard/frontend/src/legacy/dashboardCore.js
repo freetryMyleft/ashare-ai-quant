@@ -4509,9 +4509,43 @@ export function initDashboardCore() {
       const rg = data.risk_guard || null;
       const rgTag = rg
         ? ` · 风控：回撤 ${fmtNum(rg.drawdown_pct, 2)}% · 今日新开 ${rg.daily_buys}/${rg.max_daily_buys} 笔`
-          + (rg.risk_level === "blocked" ? "（已熔断）" : rg.risk_level === "caution" ? "（半仓保护）" : "（正常）")
+          + (rg.market_blocked ? "（大盘红灯禁买）" : rg.risk_level === "blocked" ? "（已熔断）" : rg.risk_level === "caution" ? "（半仓保护）" : "（正常）")
         : "";
       metaEl.textContent = `${asOf} · 状态：${data.picks_status === "partial" ? "选股数据不完整，仅观察" : getPickStatusMeta(data.picks_status).label}${rgTag}`;
+
+      let riskBannerEl = document.getElementById("simRiskBanner");
+      if (!riskBannerEl && sellEl && sellEl.parentElement) {
+        riskBannerEl = document.createElement("div");
+        riskBannerEl.id = "simRiskBanner";
+        riskBannerEl.style.marginBottom = "10px";
+        sellEl.parentElement.insertBefore(riskBannerEl, sellEl);
+      }
+      if (riskBannerEl) {
+        if (!rg) {
+          riskBannerEl.style.display = "none";
+          riskBannerEl.innerHTML = "";
+        } else {
+          const minOrderAmt = Number(rg.min_order_amount) || 2500;
+          const minOrderTip = `单笔最低开仓额保护：${esc(fmtNum(minOrderAmt, 0))} 元（防 5 元最低佣金损耗）`;
+          if (rg.market_blocked) {
+            riskBannerEl.style.display = "block";
+            riskBannerEl.innerHTML = `
+              <div style="border:1px solid rgba(220,38,38,.45);background:rgba(220,38,38,.08);border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.5;">
+                <div style="font-weight:700;color:#b91c1c;">大盘红灯保护已触发：暂停新开仓（仅允许止损/止盈卖出）</div>
+                <div style="color:var(--text);margin-top:2px;">${esc(rg.market_block_reason || "大盘或短线情绪门控为红灯")}</div>
+                <div style="color:var(--text-dim);margin-top:2px;">${minOrderTip}</div>
+              </div>
+            `;
+          } else {
+            riskBannerEl.style.display = "block";
+            riskBannerEl.innerHTML = `
+              <div style="border:1px solid var(--border);background:var(--bg-elev);border-radius:8px;padding:6px 10px;font-size:12px;color:var(--text-dim);line-height:1.4;">
+                ${minOrderTip}
+              </div>
+            `;
+          }
+        }
+      }
 
       const sells = data.sell_proposals || [];
       const sellCards = sells

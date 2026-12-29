@@ -25,8 +25,16 @@ from typing import Any
 
 if __package__:
     from . import trade_guard
+    try:
+        from . import entry_gates
+    except ImportError:
+        entry_gates = None
 else:
     import trade_guard
+    try:
+        import entry_gates
+    except ImportError:
+        entry_gates = None
 
 SH_TZ = timezone(timedelta(hours=8))
 DEFAULT_STORE_DIR = Path(__file__).resolve().parent / ".sim-portfolio"
@@ -39,6 +47,7 @@ MAX_INITIAL_CASH = Decimal("100000000.00")
 COMMISSION_RATE = Decimal("0.00025")
 MIN_COMMISSION = Decimal("5.00")
 STAMP_TAX_RATE = Decimal("0.0005")
+MIN_PROPOSAL_ORDER_AMOUNT = Decimal("2500.00")
 
 LOT_SIZE = 100
 MAX_SIM_BODY_BYTES = 16384
@@ -974,6 +983,9 @@ def generate_ai_proposals(
     picks_report: dict[str, Any] | None,
     quotes_map: dict[str, dict[str, Any]],
     today_str: str,
+    *,
+    market_overview: dict[str, Any] | None = None,
+    min_order_amount: Decimal | float | int = MIN_PROPOSAL_ORDER_AMOUNT,
 ) -> dict[str, Any]:
     """基于现有策略选股（breakout/pullback + 23 册书策略图）和当前持仓生成 AI 模拟买卖提案。"""
     view = build_portfolio_view(account, quotes_map, today_str)
@@ -988,6 +1000,31 @@ def generate_ai_proposals(
         for p in (account.get("positions") or {}).values()
         if isinstance(p, dict) and str(p.get("sector") or "").strip()
     ]
+
+    try:
+        min_order_dec = Decimal(str(min_order_amount))
+        if not min_order_dec.is_finite() or min_order_dec < 0:
+            min_order_dec = MIN_PROPOSAL_ORDER_AMOUNT
+    except (InvalidOperation, ValueError, TypeError):
+        min_order_dec = MIN_PROPOSAL_ORDER_AMOUNT
+
+    # 仅检查大盘与短线情绪两层：任一层红灯即冻结新开仓提案（绝不拦截卖出）
+    market_blocked = False
+    market_block_reason = ""
+    if entry_gates is not None and market_overview is not None:
+        gate_res = entry_gates.evaluate_entry_gates(
+            market_overview, None, sim_summary=view["summary"]
+        )
+        red_market_gates = [
+            g
+            for g in (gate_res.get("gates") or [])
+            if g.get("key") in ("market", "sentiment") and g.get("level") == "red"
+        ]
+        if red_market_gates:
+            market_blocked = True
+            market_block_reason = "；".join(
+                f"{g['label']}：{g['summary']}" for g in red_market_gates
+            )
 
     sell_proposals: list[dict[str, Any]] = []
     held_codes = set()
@@ -1125,10 +1162,35 @@ def generate_ai_proposals(
         if picks_status != "ready" and suggested_shares >= LOT_SIZE:
             suggested_shares = 0
             sizing_note = "选股数据不完整，等待完整报告后再测算"
+
+        pre_gate_gross = _q2(use_price * Decimal(suggested_shares)) if suggested_shares >= LOT_SIZE else Decimal("0.00")
+        if market_blocked:
+            if suggested_shares >= LOT_SIZE:
+                suggested_shares = 0
+                sizing_note = f"大盘门控红灯禁买：{market_block_reason}"
+            elif (
+                picks_status == "ready"
+                and live_price is not None
+                and 0 < stop_val < entry < target_val
+                and entry <= live_price < target_val
+                and risk_check["allowed"]
+            ):
+                sizing_note = f"大盘门控红灯禁买：{market_block_reason}"
+            elif sizing_note:
+                sizing_note = f"{sizing_note}；大盘门控红灯禁买：{market_block_reason}"
+            else:
+                sizing_note = f"大盘门控红灯禁买：{market_block_reason}"
+        elif suggested_shares >= LOT_SIZE and min_order_dec > 0 and pre_gate_gross < min_order_dec:
+            suggested_shares = 0
+            sizing_note = (
+                f"建议金额 {pre_gate_gross:.2f} 元低于最低开仓额 {min_order_dec:.0f} 元"
+                "（防 5 元最低佣金高摩擦），暂不开仓"
+            )
+
         affordable = suggested_shares >= LOT_SIZE
         est_gross = _q2(use_price * Decimal(suggested_shares)) if affordable else Decimal("0.00")
         est_comm, _, _ = calc_fees("buy", est_gross) if affordable else (Decimal("0.00"), Decimal("0.00"), Decimal("0.00"))
-        est_total = _q2(est_gross + est_comm)
+        est_total = _q2(est_gross + est_comm) if affordable else Decimal("0.00")
         buy_pos_pct = round(float(est_gross / total_equity * Decimal("100")), 1) if affordable and total_equity > 0 else 0.0
 
         strategy_code = str(item.get("strategy") or "")
@@ -1170,18 +1232,28 @@ def generate_ai_proposals(
         peak_equity=peak_eq_f,
         daily_buy_count=daily_buys,
     )
+    warnings = list(account_gate.get("warnings") or [])
+    risk_level = account_gate["risk_level"]
+    if market_blocked:
+        risk_level = "blocked"
+        warnings.append(
+            f"大盘红灯保护已触发：暂停新开仓（仅允许止损/止盈卖出）——{market_block_reason}"
+        )
     return {
         "as_of": as_of,
         "picks_status": picks_status,
         "picks_message": picks_message,
         "risk_guard": {
-            "risk_level": account_gate["risk_level"],
+            "risk_level": risk_level,
             "drawdown_pct": dd_pct,
             "daily_buys": daily_buys,
             "max_daily_buys": 3,
             "scale_factor": account_gate["scale_factor"],
-            "reasons": account_gate["reasons"],
-            "warnings": account_gate["warnings"],
+            "reasons": list(account_gate.get("reasons") or []),
+            "warnings": warnings,
+            "market_blocked": market_blocked,
+            "market_block_reason": market_block_reason,
+            "min_order_amount": float(min_order_dec),
         },
         "sell_proposals": sell_proposals,
         "buy_proposals": buy_proposals,

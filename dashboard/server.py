@@ -762,7 +762,17 @@ def handle_sim_proposals(_params: dict[str, list[str]], refresh: bool) -> Any:
         if isinstance(item, dict) and item.get("code"):
             codes.append(str(item["code"]))
     quotes = _fetch_sim_quotes(codes, refresh)
-    return generate_sim_proposals(account, picks_report, quotes, _sim_today_str())
+    try:
+        mkt_ov = handle_market_overview({}, False)
+    except Exception:
+        mkt_ov = None
+    return generate_sim_proposals(
+        account,
+        picks_report,
+        quotes,
+        _sim_today_str(),
+        market_overview=mkt_ov,
+    )
 
 
 def handle_pick_score(params: dict[str, list[str]], refresh: bool) -> Any:
