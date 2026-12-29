@@ -39,8 +39,8 @@
       document.documentElement.setAttribute("data-theme", "obsidian");
     }
   </script>
-  <script type="module" crossorigin src="./assets/index-CF-77z1f.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-CSy-XQPv.css">
+  <script type="module" crossorigin src="./assets/index-BxVIahv1.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-A7n-wrH5.css">
 </head>
 <body>
   <header class="topbar">
@@ -84,6 +84,13 @@
                 <option value="10" selected>自动: 10秒</option>
                 <option value="15">自动: 15秒</option>
                 <option value="30">自动: 30秒</option>
+              </select>
+            </label>
+            <label class="more-menu-field"><span>Kronos 默认模型</span>
+              <select id="globalKronosModelSelect" class="review-select" title="全局默认 Kronos 预测模型（大盘 / 个股 K 线 / 持仓 / 模拟仓共享）">
+                <option value="Kronos-small" selected>Small（默认推荐）</option>
+                <option value="Kronos-mini">Mini（轻量较快）</option>
+                <option value="Kronos-base">Base（参数较大）</option>
               </select>
             </label>
             <button id="cmdPaletteBtn" class="btn sm more-menu-item" type="button" title="打开快捷命令面板 (⌘K / Ctrl+K)">⌘K 快捷命令</button>
@@ -138,17 +145,24 @@
   </aside>
 
   <div id="groupSubnav" class="group-subnav" role="tablist" aria-label="分组子页面" hidden></div>
+  <div id="marketBoardBar" class="market-board-bar" role="tablist" aria-label="市场情绪子榜单切换" hidden>
+    <div class="market-board-inner">
+      <span class="group-subnav-title">情绪榜单</span>
+      <div class="market-board-pills">
+        <button type="button" class="market-board-pill active" role="tab" aria-selected="true" data-board-tab="limitup">涨停池</button>
+        <button type="button" class="market-board-pill" role="tab" aria-selected="false" data-board-tab="ladder">连板天梯</button>
+        <button type="button" class="market-board-pill" role="tab" aria-selected="false" data-board-tab="hot">热股榜</button>
+        <button type="button" class="market-board-pill" role="tab" aria-selected="false" data-board-tab="dragontiger">龙虎榜</button>
+      </div>
+      <span class="brand-sub market-board-hint">切换时仅按需加载当前榜单</span>
+    </div>
+  </div>
 
   <main class="container">
     <section id="marketOverview" class="card" aria-label="今日大盘">
       <header><b>① 大盘状态</b><span id="marketDirection" aria-live="polite">正在核对指数与市场情绪…</span>
         <div class="market-header-actions">
-          <select id="marketKronosModelSelect" class="kronos-select" title="大盘预测模型版本">
-            <option value="Kronos-small" selected>Small</option>
-            <option value="Kronos-mini">Mini</option>
-            <option value="Kronos-base">Base</option>
-          </select>
-          <button type="button" class="btn sm primary" id="marketKronosBtn">大盘预测 ▾</button>
+          <button type="button" class="btn sm primary" id="marketKronosBtn" title="使用全局默认 Kronos 模型预测大盘（可在顶栏「更多设置 ▾」切换）">大盘预测 ▾</button>
           <button type="button" class="btn sm" id="marketBriefBtn">📋 今日日报</button>
           <button type="button" class="btn sm" id="marketDetailToggle">展开大盘详情</button>
           <button type="button" class="btn sm" id="marketReload">刷新大盘</button>
@@ -218,16 +232,11 @@
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
             <div class="kronos-controls">
-              <select id="kronosModelSelect" class="kronos-select" title="Kronos 模型版本">
-                <option value="Kronos-small" selected>Small</option>
-                <option value="Kronos-mini">Mini</option>
-                <option value="Kronos-base">Base</option>
-              </select>
               <select id="kronosDaysSelect" class="kronos-select" title="预测未来交易日数量">
                 <option value="5" selected>5日</option>
                 <option value="10">10日</option>
               </select>
-              <button id="kronosPredictBtn" class="btn sm" type="button">Kronos AI 预测</button>
+              <button id="kronosPredictBtn" class="btn sm" type="button" title="使用全局默认 Kronos 模型预测当前个股（可在顶栏「更多设置 ▾」切换）">Kronos AI 预测</button>
               <button id="kronosClearBtn" class="btn sm" type="button" hidden>清除预测</button>
             </div>
             <div style="display:flex;gap:6px;">
@@ -486,12 +495,7 @@
             <span class="brand-sub" style="margin-left:8px;">保存在当前浏览器本地，点击行即可打开 K 线</span>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-            <select id="watchKronosModelSelect" class="kronos-select" title="Kronos 模型版本">
-              <option value="Kronos-small" selected>Small</option>
-              <option value="Kronos-mini">Mini</option>
-              <option value="Kronos-base">Base</option>
-            </select>
-            <button id="watchKronosBtn" class="btn sm primary" type="button">Kronos 自选预测</button>
+            <button id="watchKronosBtn" class="btn sm primary" type="button" title="使用全局默认 Kronos 模型批量预测自选股（可在顶栏「更多设置 ▾」切换）">Kronos 自选预测</button>
             <button id="watchShotImportBtn" class="btn sm" type="button" title="上传或粘贴自选股截图自动识别导入">📷 截图导入</button>
             <button id="toggleImportBtn" class="btn sm primary" type="button">批量导入</button>
             <button id="copyWatchBtn" class="btn sm" type="button">复制代码</button>
@@ -622,12 +626,7 @@
           </label>
           <span id="pickSmartHint" class="brand-sub"></span>
           <div class="pick-smart-actions">
-            <select id="pickKronosModelSelect" class="kronos-select" title="Kronos 模型版本">
-              <option value="Kronos-small" selected>Small</option>
-              <option value="Kronos-mini">Mini</option>
-              <option value="Kronos-base">Base</option>
-            </select>
-            <button id="pickKronosBtn" class="btn sm primary" type="button">Kronos 批量预演</button>
+            <button id="pickKronosBtn" class="btn sm primary" type="button" title="使用全局默认 Kronos 模型批量预演候选股（可在顶栏「更多设置 ▾」切换）">Kronos 批量预演</button>
             <button id="pickHrpBtn" class="btn sm primary" type="button">HRP 风险平价智能配权</button>
           </div>
         </div>
@@ -661,12 +660,7 @@
                 <input id="importPosFile" type="file" accept=".json,application/json" style="display:none;" />
               </div>
             </details>
-            <select id="posKronosModelSelect" class="kronos-select" title="Kronos 模型版本">
-              <option value="Kronos-small" selected>Small</option>
-              <option value="Kronos-mini">Mini</option>
-              <option value="Kronos-base">Base</option>
-            </select>
-            <button id="posKronosBtn" class="btn sm" type="button">Kronos 持仓预测</button>
+            <button id="posKronosBtn" class="btn sm" type="button" title="使用全局默认 Kronos 模型预测本地持仓（可在顶栏「更多设置 ▾」切换）">Kronos 持仓预测</button>
             <span id="posTime" class="status-pill num">时间: --</span>
           </div>
         </div>
@@ -767,12 +761,7 @@
             <span class="brand-sub" style="margin-left:8px;">区分今日买入锁定（T+1）与可卖股数，支持随时修改止损/止盈计划</span>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-            <select id="simKronosModelSelect" class="kronos-select" title="Kronos 模型版本">
-              <option value="Kronos-small" selected>Small</option>
-              <option value="Kronos-mini">Mini</option>
-              <option value="Kronos-base">Base</option>
-            </select>
-            <button id="simKronosBtn" class="btn sm primary" type="button">Kronos 持仓预测</button>
+            <button id="simKronosBtn" class="btn sm primary" type="button" title="使用全局默认 Kronos 模型预测模拟持仓（可在顶栏「更多设置 ▾」切换）">Kronos 持仓预测</button>
             <button id="simHrpBtn" class="btn sm primary" type="button">HRP 仓位体检</button>
           </div>
         </div>
@@ -930,19 +919,25 @@
         <div id="reviewError"></div>
         <div id="reviewGlobalMsg" class="empty-box" style="display:none;padding:8px 10px;text-align:left;background:var(--bg-elev);border:1px solid var(--border);border-radius:8px;margin-bottom:8px;"></div>
         <div class="review-subtabs" role="tablist" aria-label="复盘子视图">
-          <button class="review-subtab-btn active" data-review-sub="portfolio" type="button">持仓与自选复盘</button>
-          <button class="review-subtab-btn" data-review-sub="tracking" type="button">推荐跟踪</button>
-          <button class="review-subtab-btn" data-review-sub="events" type="button">操作复盘</button>
-          <button class="review-subtab-btn" data-review-sub="backtest" type="button">历史回测</button>
-          <button class="review-subtab-btn" data-review-sub="qlib" type="button">Qlib 因子实验室</button>
-          <button class="review-subtab-btn" data-review-sub="rolling" type="button">滚动验证</button>
-          <button class="review-subtab-btn" data-review-sub="ai" type="button">AI 自动复盘</button>
-          <button class="review-subtab-btn" data-review-sub="warehouse" type="button">本地数仓 SQL</button>
+          <div class="review-subtab-group" role="group" aria-label="日常复盘">
+            <button class="review-subtab-btn active" data-review-sub="tracking" type="button">推荐跟踪</button>
+            <button class="review-subtab-btn" data-review-sub="events" type="button">操作复盘</button>
+            <button class="review-subtab-btn" data-review-sub="portfolio" type="button">持仓与自选摘要</button>
+            <button class="review-subtab-btn" data-review-sub="kronos-eval" type="button">Kronos 预测复盘</button>
+            <button class="review-subtab-btn" data-review-sub="ai" type="button">AI 自动复盘</button>
+          </div>
+          <div class="review-subtab-group is-advanced" role="group" aria-label="高级研究工具">
+            <span class="review-subtab-group-label">高级研究工具</span>
+            <button class="review-subtab-btn" data-review-sub="backtest" type="button">历史回测</button>
+            <button class="review-subtab-btn" data-review-sub="qlib" type="button">Qlib 因子实验室</button>
+            <button class="review-subtab-btn" data-review-sub="rolling" type="button">滚动验证</button>
+            <button class="review-subtab-btn" data-review-sub="warehouse" type="button">本地数仓 SQL</button>
+          </div>
         </div>
       </div>
 
-      <!-- 子视图 0：持仓与自选复盘 -->
-      <div id="review-sub-portfolio" class="review-subpanel active">
+      <!-- 子视图 0：持仓与自选摘要（精简重复大表，改为汇总 + 一键跳转） -->
+      <div id="review-sub-portfolio" class="review-subpanel">
         <div class="card">
           <div id="reviewPortMood" class="review-warning-bar" style="margin-bottom:10px;">正在读取持仓、模拟仓、自选与市场情绪...</div>
           <div id="reviewPortSummary" class="review-summary-grid"></div>
@@ -951,88 +946,23 @@
         <div class="card">
           <div class="card-header">
             <div>
-              <strong>AI 模拟仓持仓复盘</strong>
-              <span class="brand-sub" style="margin-left:8px;">对照最新现价、T+1 锁定与预设止损/止盈位进行复盘</span>
+              <strong>快速前往明细与自选打分</strong>
+              <span class="brand-sub" style="margin-left:8px;">为避免与持仓页重复维护 3 张大表，完整持仓与防守位明细请直接前往对应页面查看</span>
             </div>
-            <button id="reviewGoSimBtn" class="btn sm" type="button">进入 AI 模拟仓</button>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>标的</th>
-                  <th>来源</th>
-                  <th>总持仓 / 可卖</th>
-                  <th>成本均价 / 现价</th>
-                  <th>当日涨跌</th>
-                  <th>浮动盈亏 / 收益率</th>
-                  <th>止损 / 止盈计划</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody id="reviewSimPosBody"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <strong>我的本地持仓复盘</strong>
-              <span class="brand-sub" style="margin-left:8px;">按现价与仓位占比核对当日盈亏、累计盈亏与防守位状态</span>
-            </div>
-            <button id="reviewGoPosBtn" class="btn sm" type="button">管理本地持仓</button>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>标的</th>
-                  <th>股数 / 仓位占比</th>
-                  <th>成本价 / 现价</th>
-                  <th>当日涨跌</th>
-                  <th>当日盈亏</th>
-                  <th>累计盈亏 / 收益率</th>
-                  <th>防守位诊断</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody id="reviewRealPosBody"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <strong>我的自选股复盘与策略打分</strong>
-              <span id="reviewWatchScoreStatus" class="brand-sub" style="margin-left:8px;">按今日涨跌幅排序，可一键调用突破/回踩策略打分</span>
-            </div>
-            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-              <button id="reviewWatchScoreBtn" class="btn sm primary" type="button">一键策略打分</button>
+            <div class="review-quick-links">
+              <button id="reviewGoPosBtn" class="btn sm primary" type="button">管理本地持仓 →</button>
+              <button id="reviewGoSimBtn" class="btn sm" type="button">进入 AI 模拟仓 →</button>
+              <button id="reviewGoWatchBtn" class="btn sm" type="button">查看自选股 →</button>
+              <button id="reviewWatchScoreBtn" class="btn sm" type="button">一键自选策略打分</button>
             </div>
           </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>标的</th>
-                  <th>最新价</th>
-                  <th>当日涨跌</th>
-                  <th>成交额</th>
-                  <th>策略推荐分</th>
-                  <th>买点 / 止损 / 止盈参考</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody id="reviewWatchBody"></tbody>
-            </table>
-          </div>
+          <div id="reviewWatchScoreStatus" class="brand-sub" style="margin-bottom:6px;">自选强弱摘要与策略打分结果将显示在下方</div>
+          <div id="reviewWatchBriefList" class="review-watch-brief"></div>
         </div>
       </div>
 
-      <!-- 子视图 1：推荐跟踪 -->
-      <div id="review-sub-tracking" class="review-subpanel">
+      <!-- 子视图 1：推荐跟踪（默认直达，昨日复盘落点） -->
+      <div id="review-sub-tracking" class="review-subpanel active">
         <div class="card">
           <div id="reviewTrackingSummary" class="review-summary-grid"></div>
           <div class="review-filter-bar">
@@ -1067,6 +997,9 @@
           </div>
         </div>
       </div>
+
+      <!-- 子视图 2.5：Kronos 预测复盘（原强置顶卡片收敛为独立子页签） -->
+      <div id="review-sub-kronos-eval" class="review-subpanel"></div>
 
       <!-- 子视图 3：历史回测 -->
       <div id="review-sub-backtest" class="review-subpanel">
