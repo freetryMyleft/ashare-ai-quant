@@ -2532,13 +2532,69 @@ DEMO_SHIM_JS = r"""/* GitHub Pages 在线 Demo 拦截层：纯静态读取 demo-
 """
 
 
+def sanitize_market_radar(radar: dict[str, Any] | None) -> dict[str, Any]:
+    """剥离 market_radar 中的私有持仓标记 is_mine 并按公开顺序排序。"""
+    rd = radar if isinstance(radar, dict) else {}
+    sky_items: list[dict[str, Any]] = []
+    for idx, row in enumerate(rd.get("skyrocket") or [], start=1):
+        if not isinstance(row, dict):
+            continue
+        clean = {k: v for k, v in row.items() if k != "is_mine"}
+        rank_raw = clean.get("rank")
+        if not isinstance(rank_raw, (int, float)) or isinstance(rank_raw, bool):
+            clean["rank"] = idx
+        sky_items.append(clean)
+    sky_items.sort(key=lambda x: x["rank"])
+
+    ano_items: list[dict[str, Any]] = []
+    for row in rd.get("anomalies") or []:
+        if not isinstance(row, dict):
+            continue
+        ano_items.append({k: v for k, v in row.items() if k != "is_mine"})
+
+    out = {k: v for k, v in rd.items() if k not in ("skyrocket", "anomalies", "mine_hits")}
+    out["skyrocket"] = sky_items[:15]
+    out["anomalies"] = ano_items[:20]
+    out["mine_hits"] = 0
+    return out
+
+
+def scan_demo_data(demo_data: dict[str, Any]) -> tuple[list[str], list[str], bool]:
+    """扫描公开演示快照中的密钥、私有持仓代码（含 market_radar 全字段）及 is_mine 泄漏。"""
+    raw_json = json.dumps(demo_data, ensure_ascii=False, separators=(",", ":"))
+    lowered = raw_json.lower()
+    secret_hits = [pat for pat in SECRET_PATTERNS if pat in lowered]
+    private_blob = json.dumps(
+        {
+            "demo_holdings": demo_data.get("demo_holdings"),
+            "demo_sim_account": demo_data.get("demo_sim_account"),
+            "demo_sim_proposals": demo_data.get("demo_sim_proposals"),
+            "daily_picks": demo_data.get("daily_picks"),
+            "demo_review": demo_data.get("demo_review"),
+            "demo_warehouse": demo_data.get("demo_warehouse"),
+            "demo_analytics": demo_data.get("demo_analytics"),
+            "intel_sector_stocks": demo_data.get("intel_sector_stocks"),
+            "market_radar": demo_data.get("market_radar"),
+        },
+        ensure_ascii=False,
+    )
+    priv_hits = [code for code in PRIVATE_ONLY_CODES if code in private_blob]
+    radar = demo_data.get("market_radar") or {}
+    radar_blob = json.dumps(radar, ensure_ascii=False)
+    radar_mine_leak = (
+        '"is_mine"' in radar_blob
+        or (isinstance(radar, dict) and int(radar.get("mine_hits") or 0) != 0)
+    )
+    return secret_hits, priv_hits, radar_mine_leak
+
+
 def main() -> int:
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
     now_iso = _now_iso()
 
     print(">>> 拉取纯公开市场数据（绝不读取私人持仓/账本/Webhook）...")
     market_overview = _fetch_json("/api/market-overview") or {}
-    market_radar = _fetch_json("/api/market-radar") or {}
+    market_radar = sanitize_market_radar(_fetch_json("/api/market-radar?public=1") or {})
     kronos_market = _fetch_json("/api/kronos/market/latest")
     if not kronos_market:
         kronos_market = _fetch_json("/api/kronos/market?days=5&model=Kronos-small", timeout=60.0) or {}
@@ -2663,24 +2719,13 @@ def main() -> int:
     size_bytes = len(raw_json.encode("utf-8"))
     lowered = raw_json.lower()
 
-    # 敏感信息扫描
-    secret_hits = [pat for pat in SECRET_PATTERNS if pat in lowered]
-    private_blob = json.dumps(
-        {
-            "demo_holdings": demo_data["demo_holdings"],
-            "demo_sim_account": demo_data["demo_sim_account"],
-            "demo_sim_proposals": demo_data["demo_sim_proposals"],
-            "daily_picks": demo_data["daily_picks"],
-            "demo_review": demo_data["demo_review"],
-            "demo_warehouse": demo_data["demo_warehouse"],
-            "demo_analytics": demo_data["demo_analytics"],
-            "intel_sector_stocks": demo_data["intel_sector_stocks"],
-        },
-        ensure_ascii=False,
-    )
-    priv_hits = [code for code in PRIVATE_ONLY_CODES if code in private_blob]
-    if secret_hits or priv_hits:
-        raise RuntimeError(f"敏感信息扫描未通过，发现禁止内容: secrets={secret_hits}, priv_codes={priv_hits}")
+    # 敏感信息扫描（含 market_radar 全字段及 is_mine 泄漏检测）
+    secret_hits, priv_hits, radar_mine_leak = scan_demo_data(demo_data)
+    if secret_hits or priv_hits or radar_mine_leak:
+        raise RuntimeError(
+            f"敏感信息扫描未通过，发现禁止内容: secrets={secret_hits}, "
+            f"priv_codes={priv_hits}, radar_is_mine={radar_mine_leak}"
+        )
     if size_bytes >= MAX_DEMO_JSON_BYTES:
         raise RuntimeError(f"docs/demo-data.json 体积超限: {size_bytes / 1024:.1f} KB >= {MAX_DEMO_JSON_BYTES / 1024:.1f} KB")
 

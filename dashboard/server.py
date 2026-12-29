@@ -63,12 +63,16 @@ try:
     from sim_portfolio import (
         DEFAULT_ACCOUNT_PATH as SIM_ACCOUNT_PATH,
         MAX_SIM_BODY_BYTES,
+        build_backfill_risk_check,
         build_portfolio_view as build_sim_portfolio_view,
+        build_trade_audit,
         evaluate_sim_trade_risk,
         execute_trade as execute_sim_trade,
         generate_ai_proposals as generate_sim_proposals,
         load_account as load_sim_account,
+        parse_order_flags,
         parse_sim_json_body,
+        parse_trade_shares,
         reset_account as reset_sim_account,
         update_position_plan as update_sim_plan,
     )
@@ -76,12 +80,16 @@ except ImportError:
     from dashboard.sim_portfolio import (
         DEFAULT_ACCOUNT_PATH as SIM_ACCOUNT_PATH,
         MAX_SIM_BODY_BYTES,
+        build_backfill_risk_check,
         build_portfolio_view as build_sim_portfolio_view,
+        build_trade_audit,
         evaluate_sim_trade_risk,
         execute_trade as execute_sim_trade,
         generate_ai_proposals as generate_sim_proposals,
         load_account as load_sim_account,
+        parse_order_flags,
         parse_sim_json_body,
+        parse_trade_shares,
         reset_account as reset_sim_account,
         update_position_plan as update_sim_plan,
     )
@@ -682,11 +690,15 @@ def _extract_quote_price(item: dict[str, Any]) -> float | None:
     return None
 
 
-def _extract_quote_num(item: dict[str, Any], keys: tuple[str, ...]) -> float | None:
+def _extract_quote_num(
+    item: dict[str, Any], keys: tuple[str, ...], *, allow_zero: bool = False
+) -> float | None:
     for key in keys:
         val = item.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
-            return float(val)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            fval = float(val)
+            if fval > 0 or (allow_zero and fval == 0):
+                return fval
     return None
 
 
@@ -715,6 +727,7 @@ def _fetch_sim_quotes(codes: list[str], refresh: bool) -> dict[str, dict[str, An
         return {}
 
     names_map = (res or {}).get("names") or {}
+    fallback_ts = normalize_quote_ts((res or {}).get("timestamp"))
     quotes: dict[str, dict[str, Any]] = {}
     for item in (res or {}).get("item") or []:
         if not isinstance(item, dict):
@@ -729,15 +742,22 @@ def _fetch_sim_quotes(codes: list[str], refresh: bool) -> dict[str, dict[str, An
             pct_change = item.get("change_ratio")
         if pct_change is None and price is not None and prev_close:
             pct_change = round((price - prev_close) / prev_close * 100, 2)
+        quote_ts = normalize_quote_ts(item.get("quote_ts"))
+        if quote_ts is None:
+            quote_ts = fallback_ts
+        raw_source = str(item.get("source") or "").strip().lower()
+        source = raw_source or ("cli" if quote_ts is not None else "unknown")
         quotes[code] = {
             "price": price,
             "prev_close": prev_close,
             "open": _extract_quote_num(item, ("open", "open_price")),
             "high": _extract_quote_num(item, ("high", "high_price")),
             "low": _extract_quote_num(item, ("low", "low_price")),
-            "volume": _extract_quote_num(item, ("volume", "vol")),
+            "volume": _extract_quote_num(item, ("volume", "vol"), allow_zero=True),
             "pct_change": pct_change,
             "name": names_map.get(code) or item.get("name"),
+            "quote_ts": quote_ts,
+            "source": source,
         }
     return quotes
 
@@ -1036,8 +1056,39 @@ def _collect_owned_codes() -> set[str]:
     return codes
 
 
-def handle_market_radar(_params, refresh):
-    return daily_brief.fetch_market_radar(run_cli, owned_codes=_collect_owned_codes(), refresh=refresh)
+def _extract_as_of(data: Any) -> str | None:
+    """从业务载荷提取真实数据日期（YYYY-MM-DD），缺失时返回 None，绝不回退为 fetched_at。"""
+    if not isinstance(data, dict):
+        return None
+    for key in ("as_of_date", "as_of", "trade_date", "date"):
+        val = data.get(key)
+        if not isinstance(val, str):
+            continue
+        text = val.strip()
+        if not text:
+            continue
+        match = re.search(r"(\d{4}-\d{2}-\d{2})", text)
+        if match:
+            return match.group(1)
+        if re.fullmatch(r"\d{8}", text):
+            return f"{text[:4]}-{text[4:6]}-{text[6:8]}"
+    for key in ("snapshot_timestamp", "index_ts", "timestamp"):
+        val = data.get(key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
+            continue
+        ts_sec = float(val) / 1000.0 if val > 1e11 else float(val)
+        try:
+            return datetime.fromtimestamp(ts_sec, SH_TZ).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            continue
+    return None
+
+
+def handle_market_radar(params, refresh):
+    raw_public = (params.get("public", ["0"])[0] or "0").strip().lower() if isinstance(params, dict) else "0"
+    is_public = raw_public in ("1", "true", "yes") or public_gateway.is_public_demo_mode()
+    owned = None if is_public else _collect_owned_codes()
+    return daily_brief.fetch_market_radar(run_cli, owned_codes=owned, refresh=refresh, public=is_public)
 
 
 def _build_current_brief(refresh: bool = False) -> dict[str, Any]:
@@ -2362,7 +2413,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             data = handler(params, refresh)
             self.send_json(
                 200,
-                {"ok": True, "data": data, "error": None, "fetched_at": now_sh_iso()},
+                {
+                    "ok": True,
+                    "data": data,
+                    "error": None,
+                    "as_of": _extract_as_of(data),
+                    "fetched_at": now_sh_iso(),
+                },
             )
         except ValueError as exc:
             self.send_json(
@@ -2590,39 +2647,71 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         try:
             payload = parse_sim_json_body(raw_body)
+            flags = parse_order_flags(payload)
             side = payload.get("side")
             thscode = validate_thscode(str(payload.get("thscode") or "")).upper()
-            shares = payload.get("shares")
+            shares = parse_trade_shares(payload.get("shares"))
             price = payload.get("price")
             name = payload.get("name") or ""
-
-            quotes_cache: dict[str, dict[str, Any]] = {}
-            if price is None or not str(name).strip():
-                quotes_cache = _fetch_sim_quotes([thscode], True)
-            q_info = quotes_cache.get(thscode) or {}
-            if price is None:
-                price = q_info.get("price")
-                if price is None:
-                    raise ValueError(f"未能获取 {thscode} 最新现价，请手动填写成交价")
-            if not str(name).strip():
-                name = q_info.get("name") or lookup_symbol_name(thscode, False) or thscode
-
-            account_before = load_sim_account(SIM_ACCOUNT_PATH)
+            source = str(payload.get("source") or "manual").strip().lower()
             today_str = _sim_today_str()
-            risk_check = evaluate_sim_trade_risk(
-                account_before,
-                side=str(side or ""),
-                thscode=thscode,
-                shares=int(shares or 0) if isinstance(shares, int) and not isinstance(shares, bool) else 100,
-                price=price,
-                quote=q_info,
-                today_str=today_str,
-            )
-            if risk_check.get("limit_blocked"):
-                raise ValueError("；".join(risk_check["reasons"]))
-            if not risk_check["allowed"] and str(payload.get("source") or "manual").strip().lower() == "ai":
-                raise ValueError("事前风控拦截：" + "；".join(risk_check["reasons"]))
+            account_before = load_sim_account(SIM_ACCOUNT_PATH)
 
+            q_info: dict[str, Any] = {}
+            if flags["backfill"]:
+                if price is None:
+                    raise ValueError("历史补录必须填写成交价")
+                if not str(name).strip():
+                    name = lookup_symbol_name(thscode, False) or thscode
+                risk_check = build_backfill_risk_check(flags["backfill_date"])
+            else:
+                # 无论客户端是否手填 price 与 name，实时模拟下单都强制拉取最新盘口
+                quotes_cache = _fetch_sim_quotes([thscode], True)
+                q_info = quotes_cache.get(thscode) or {}
+                if price is None:
+                    price = q_info.get("price")
+                    if price is None:
+                        raise ValueError(f"未能获取 {thscode} 最新现价，无法下单")
+                if not str(name).strip():
+                    name = q_info.get("name") or lookup_symbol_name(thscode, False) or thscode
+
+                mkt_ov = None
+                if str(side or "").strip().lower() == "buy":
+                    try:
+                        mkt_ov = handle_market_overview({}, False)
+                    except Exception:
+                        mkt_ov = None
+                try:
+                    sess_state = current_session(datetime.now(SH_TZ))
+                except Exception:
+                    sess_state = "unknown"
+
+                risk_check = evaluate_sim_trade_risk(
+                    account_before,
+                    side=str(side or ""),
+                    thscode=thscode,
+                    shares=shares,
+                    price=price,
+                    quote=q_info,
+                    today_str=today_str,
+                    strict_quote=True,
+                    now_ms=int(time.time() * 1000),
+                    session_state=sess_state,
+                    market_overview=mkt_ov,
+                    force_override=flags["force_override"],
+                )
+                if not risk_check["allowed"]:
+                    msg = "；".join(risk_check["reasons"])
+                    if risk_check.get("soft_blocked"):
+                        raise ValueError(f"事前风控拦截：{msg}（如需显式放行请传 force_override=true）")
+                    raise ValueError(msg if risk_check.get("limit_blocked") else f"风控拦截：{msg}")
+
+            audit = build_trade_audit(
+                risk_check=risk_check,
+                source=source,
+                force_override=flags["force_override"],
+                backfill_date=flags["backfill_date"],
+            )
             res = execute_sim_trade(
                 side=side,
                 thscode=thscode,
@@ -2631,11 +2720,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 price=price,
                 stop_price=payload.get("stop_price"),
                 target_price=payload.get("target_price"),
-                source=payload.get("source") or "manual",
+                source=source,
                 strategy=payload.get("strategy") or "",
                 reason=payload.get("reason") or "",
                 review_id=review_store.validate_ref(payload.get("review_id"),thscode),
                 account_path=SIM_ACCOUNT_PATH,
+                now=flags["trade_now"],
+                audit=audit,
             )
             account = res["account"]
             held_codes = list((account.get("positions") or {}).keys())

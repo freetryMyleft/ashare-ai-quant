@@ -78,8 +78,29 @@ def rank(names, days, batches, report):
     return _scan_all_candidates(names, days, batches, report)[:3]
 
 
+def _extract_as_of_date(value):
+    text = str(value or "").strip()
+    match = re.search(r"(\d{4}-\d{2}-\d{2})", text)
+    if match:
+        return match.group(1)
+    match = re.fullmatch(r"(\d{8})", text)
+    if match:
+        raw = match.group(1)
+        return f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
+    return ""
+
+
+def _with_as_of_date(payload):
+    if not isinstance(payload, dict):
+        return payload
+    out = dict(payload)
+    if not out.get("as_of_date"):
+        out["as_of_date"] = _extract_as_of_date(out.get("as_of"))
+    return out
+
+
 def empty():
-    return dict(status="running",message="正在核对交易日历",as_of="",universe=0,
+    return dict(status="running",message="正在核对交易日历",as_of="",as_of_date="",universe=0,
                 checked=0,missing=0,qualified=0,items=[],sectors=[],ai_selection={})
 
 
@@ -131,7 +152,7 @@ def generate(days, report, force=False, morning=False):
                 explain(pending)
                 saved["model_retried"] = True
                 review_store.save_report(result_path,saved)
-            return saved
+            return _with_as_of_date(saved)
         result = empty()
         if supplement:
             result["coverage_retried"] = True
@@ -139,7 +160,8 @@ def generate(days, report, force=False, morning=False):
             result.update(kw)
             report(**kw)
         names = feed.universe(day)
-        update(as_of=datetime.strptime(day,"%Y%m%d").strftime("%Y-%m-%d 收盘"),
+        as_of_date = datetime.strptime(day,"%Y%m%d").strftime("%Y-%m-%d")
+        update(as_of=f"{as_of_date} 收盘",as_of_date=as_of_date,
                universe=len(names),message="正在分批核查沪深北前复权日线")
         # 即使个别股票停牌导致整批行情未缓存，也保存其余标的的收盘记录供跟踪。
         tracked = {r["item"]["code"] for r in review_store.records()}
@@ -206,6 +228,7 @@ def generate(days, report, force=False, morning=False):
                       not sector_data.get("mapped") or sector_data.get("mapped") != sector_data.get("expected"))
         result.update(items=items,sectors=sectors,ai_selection=ai_selection,status="partial" if incomplete else "ready",
                       message="沪深北 A 股 · 量价使用收盘日线，估值和热榜使用生成时快照。缺失项不加分。")
+        result = _with_as_of_date(result)
         review_store.save_report(result_path,result)
         return result
 
@@ -242,7 +265,7 @@ def handle(params,refresh=False):
             _period = period
             _state.update(empty())
             threading.Thread(target=_worker,args=(now, force_refresh),daemon=True).start()
-        return dict(_state)
+        return _with_as_of_date(dict(_state))
 
 
 if __name__=="__main__":

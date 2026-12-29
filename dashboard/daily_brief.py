@@ -50,14 +50,45 @@ def _fmt_yi(val: Any) -> str:
     return f"{num:.0f} 亿"
 
 
+def sanitize_market_radar(radar: Mapping[str, Any] | None) -> dict[str, Any]:
+    """剥离市场雷达中的私有持仓标记并按公开顺序重排，供公开演示快照使用。"""
+    rd = radar if isinstance(radar, Mapping) else {}
+    sky_items: list[dict[str, Any]] = []
+    for idx, row in enumerate(rd.get("skyrocket") or [], start=1):
+        if not isinstance(row, Mapping):
+            continue
+        clean = {k: v for k, v in row.items() if k != "is_mine"}
+        rank_raw = clean.get("rank")
+        if not isinstance(rank_raw, (int, float)) or isinstance(rank_raw, bool):
+            clean["rank"] = idx
+        sky_items.append(clean)
+    sky_items.sort(key=lambda x: x["rank"])
+
+    ano_items: list[dict[str, Any]] = []
+    for row in rd.get("anomalies") or []:
+        if not isinstance(row, Mapping):
+            continue
+        ano_items.append({k: v for k, v in row.items() if k != "is_mine"})
+
+    out = {k: v for k, v in rd.items() if k not in ("skyrocket", "anomalies", "mine_hits")}
+    out["skyrocket"] = sky_items[:15]
+    out["anomalies"] = ano_items[:20]
+    out["mine_hits"] = 0
+    return out
+
+
 def fetch_market_radar(
     cli: Callable[..., Any],
     *,
     owned_codes: Iterable[str] | None = None,
     refresh: bool = False,
+    public: bool = False,
 ) -> dict[str, Any]:
-    """并发拉取盘中热度飙升榜与公告异动列表，并对持仓标的置顶标记。"""
-    owned = {_clean_code(c) for c in (owned_codes or ()) if _clean_code(c)}
+    """并发拉取盘中热度飙升榜与公告异动列表，并对持仓标的置顶标记。
+
+    `public=True` 时强制走空持仓上下文，剥离 `is_mine` 字段并严格保持公开排序。
+    """
+    owned = set() if public else {_clean_code(c) for c in (owned_codes or ()) if _clean_code(c)}
 
     def _safe_call(args: list[str], ttl: int) -> dict[str, Any]:
         try:
@@ -83,18 +114,21 @@ def fetch_market_radar(
         rank = int(rank_raw) if isinstance(rank_raw, (int, float)) and not isinstance(rank_raw, bool) else idx
         chg_raw = row.get("rank_change")
         rank_change = int(chg_raw) if isinstance(chg_raw, (int, float)) and not isinstance(chg_raw, bool) else 0
-        sky_items.append(
-            {
-                "thscode": code,
-                "name": str(row.get("name") or code).strip(),
-                "rank": rank,
-                "heat": _to_float(row.get("heat")),
-                "rank_change": rank_change,
-                "rank_trend": str(row.get("rank_trend") or "flat"),
-                "is_mine": code in owned,
-            }
-        )
-    sky_items.sort(key=lambda x: (0 if x["is_mine"] else 1, x["rank"]))
+        row_out = {
+            "thscode": code,
+            "name": str(row.get("name") or code).strip(),
+            "rank": rank,
+            "heat": _to_float(row.get("heat")),
+            "rank_change": rank_change,
+            "rank_trend": str(row.get("rank_trend") or "flat"),
+        }
+        if not public:
+            row_out["is_mine"] = code in owned
+        sky_items.append(row_out)
+    if public:
+        sky_items.sort(key=lambda x: x["rank"])
+    else:
+        sky_items.sort(key=lambda x: (0 if x["is_mine"] else 1, x["rank"]))
     sky_items = sky_items[:15]
 
     ano_items: list[dict[str, Any]] = []
@@ -107,18 +141,23 @@ def fetch_market_radar(
         summary = " ".join(str(row.get("analysis_content") or "").split())[:160]
         if not summary:
             continue
-        ano_items.append(
-            {
-                "thscode": code,
-                "name": str(row.get("stock_name") or row.get("name") or code).strip(),
-                "summary": summary,
-                "is_mine": code in owned,
-            }
-        )
-    ano_items.sort(key=lambda x: (0 if x["is_mine"] else 1))
+        row_out = {
+            "thscode": code,
+            "name": str(row.get("stock_name") or row.get("name") or code).strip(),
+            "summary": summary,
+        }
+        if not public:
+            row_out["is_mine"] = code in owned
+        ano_items.append(row_out)
+    if not public:
+        ano_items.sort(key=lambda x: (0 if x["is_mine"] else 1))
     ano_items = ano_items[:20]
 
-    mine_hits = sum(1 for x in sky_items if x["is_mine"]) + sum(1 for x in ano_items if x["is_mine"])
+    mine_hits = (
+        0
+        if public
+        else sum(1 for x in sky_items if x.get("is_mine")) + sum(1 for x in ano_items if x.get("is_mine"))
+    )
     return {
         "skyrocket": sky_items,
         "anomalies": ano_items,

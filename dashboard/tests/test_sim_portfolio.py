@@ -414,8 +414,20 @@ class TestSimPortfolioHTTP(unittest.TestCase):
             self.account_path.unlink()
 
     def test_http_account_proposals_trade_plan_reset_and_security(self) -> None:
+        now_ms = int(datetime.now(SH_TZ).timestamp() * 1000)
         fake_quotes = {
-            "002039.SZ": {"price": 16.5, "prev_close": 16.0, "pct_change": 3.13, "name": "黔源电力"},
+            "002039.SZ": {
+                "price": 16.5,
+                "prev_close": 16.0,
+                "open": 16.1,
+                "high": 16.6,
+                "low": 16.0,
+                "volume": 120000.0,
+                "pct_change": 3.13,
+                "name": "黔源电力",
+                "quote_ts": now_ms,
+                "source": "tencent",
+            },
         }
         fake_picks = {
             "status": "ready",

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import math
 import os
 import re
@@ -48,6 +49,13 @@ COMMISSION_RATE = Decimal("0.00025")
 MIN_COMMISSION = Decimal("5.00")
 STAMP_TAX_RATE = Decimal("0.0005")
 MIN_PROPOSAL_ORDER_AMOUNT = Decimal("2500.00")
+
+# 实时报价新鲜度：盘中超过 5 分钟视为过期；非盘中沿用最近一次报价但不得早于 4 天
+QUOTE_MAX_AGE_MS = 5 * 60 * 1000
+QUOTE_OFFHOURS_MAX_AGE_MS = 4 * 24 * 3600 * 1000
+QUOTE_FUTURE_SKEW_MS = 60 * 1000
+
+_AUDIT_LOG = logging.getLogger("sim_portfolio.audit")
 
 LOT_SIZE = 100
 MAX_SIM_BODY_BYTES = 16384
@@ -361,8 +369,12 @@ def execute_trade(
     review_id: str = "",
     account_path: Path = DEFAULT_ACCOUNT_PATH,
     now: datetime | None = None,
+    audit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """执行模拟买入或卖出（严格遵循 100 股一手、T+1、费用扣减）。"""
+    """执行模拟买入或卖出（严格遵循 100 股一手、T+1、费用扣减）。
+
+    `audit` 非空时（force_override 放行或历史补录），会把审计信息同时写入成交记录与复盘日志。
+    """
     clean_side = str(side or "").strip().lower()
     if clean_side not in ("buy", "sell"):
         raise ValueError("交易方向必须为 buy 或 sell")
@@ -534,6 +546,26 @@ def execute_trade(
             "cash_after":account["cash"],
         }
         events.append(_trade_event(trade_record))
+        if audit:
+            audit_info = {k: v for k, v in dict(audit).items()}
+            audit_info["trade_id"] = trade_id
+            trade_record["audit"] = audit_info
+            events.append(
+                dict(
+                    id="audit-" + trade_id,
+                    time=now_iso,
+                    kind="风控放行审计",
+                    code=code,
+                    name=trade_name,
+                    reason=str(audit_info.get("summary") or "显式放行/历史补录"),
+                    details=audit_info,
+                    ref=trade_id,
+                )
+            )
+            _AUDIT_LOG.warning(
+                "sim trade audit: trade=%s code=%s side=%s kind=%s overrides=%s",
+                trade_id, code, clean_side, audit_info.get("kind"), audit_info.get("overrides"),
+            )
 
         trades = account.setdefault("trades", [])
         trades.append(trade_record)
@@ -882,6 +914,171 @@ def _estimate_peak_equity(account: dict[str, Any], current_equity: float) -> flo
     return peak
 
 
+def parse_trade_shares(value: Any) -> int:
+    """下单股数严格解析为正整数（拒绝布尔、小数与缺省值，不再静默默认 100 股）。"""
+    return _to_positive_int(value, "股数必须为正整数")
+
+
+def parse_order_flags(payload: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
+    """解析模拟下单的显式放行标记 force_override 与历史补录标记 backfill/backfill_date。"""
+    force_override = payload.get("force_override", False)
+    if force_override is None:
+        force_override = False
+    if not isinstance(force_override, bool):
+        raise ValueError("force_override 必须为布尔值")
+    backfill = payload.get("backfill", False)
+    if backfill is None:
+        backfill = False
+    if not isinstance(backfill, bool):
+        raise ValueError("backfill 必须为布尔值")
+    raw_date = payload.get("backfill_date")
+    now_dt = _now_sh(now)
+    trade_now: datetime | None = None
+    backfill_date = ""
+    if backfill:
+        if not isinstance(raw_date, str) or not raw_date.strip():
+            raise ValueError("历史补录必须同时填写 backfill_date（YYYY-MM-DD）")
+        try:
+            day = datetime.strptime(raw_date.strip(), "%Y-%m-%d")
+        except ValueError as exc:
+            raise ValueError("backfill_date 格式必须为 YYYY-MM-DD") from exc
+        if day.date() > now_dt.date():
+            raise ValueError("补录日期不能晚于今天")
+        backfill_date = day.strftime("%Y-%m-%d")
+        trade_now = (
+            now_dt if day.date() == now_dt.date()
+            else datetime(day.year, day.month, day.day, 15, 0, 0, tzinfo=SH_TZ)
+        )
+    elif raw_date not in (None, ""):
+        raise ValueError("backfill_date 仅可与 backfill=true 同时使用")
+    return {
+        "force_override": force_override,
+        "backfill": backfill,
+        "backfill_date": backfill_date,
+        "trade_now": trade_now,
+    }
+
+
+def build_backfill_risk_check(backfill_date: str) -> dict[str, Any]:
+    """历史补录不依赖当前盘口，跳过实时校验但必须留痕。"""
+    note = f"历史补录（{backfill_date}）：已跳过实时盘口、涨跌停、大盘红灯与最低开仓额校验"
+    return {
+        "allowed": True,
+        "risk_level": "backfill",
+        "scale_factor": 1.0,
+        "drawdown_pct": 0.0,
+        "projected_position_pct": 0.0,
+        "reasons": [],
+        "warnings": [note],
+        "limit_blocked": False,
+        "hard_blocked": False,
+        "soft_blocked": False,
+        "soft_reasons": [],
+        "overridden": [note],
+        "backfill": True,
+        "quote_ts": None,
+        "quote_source": None,
+    }
+
+
+def build_trade_audit(
+    *,
+    risk_check: dict[str, Any],
+    source: str,
+    force_override: bool,
+    backfill_date: str = "",
+) -> dict[str, Any] | None:
+    """若本次成交依赖 force_override 或历史补录放行，返回审计字典；否则返回 None。"""
+    overrides = [str(x) for x in (risk_check.get("overridden") or [])]
+    if not overrides:
+        return None
+    kind = "backfill" if backfill_date else "force_override"
+    return {
+        "kind": kind,
+        "overrides": overrides,
+        "source": "ai" if str(source).strip().lower() == "ai" else "manual",
+        "force_override": bool(force_override),
+        "backfill_date": backfill_date or None,
+        "quote_ts": risk_check.get("quote_ts"),
+        "quote_source": risk_check.get("quote_source"),
+        "summary": ("历史补录：" if backfill_date else "force_override 放行：") + "；".join(overrides),
+    }
+
+
+def check_quote_freshness(
+    quote: dict[str, Any] | None,
+    *,
+    now_ms: int,
+    session_state: str | None,
+) -> tuple[bool, str]:
+    """校验报价 quote_ts：盘中（open）超过 5 分钟、缺时间戳或时间晚于当前均视为不可用于成交。"""
+    q = quote if isinstance(quote, dict) else {}
+    ts = q.get("quote_ts")
+    if isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
+        return False, "报价缺少时间戳 quote_ts，无法确认新鲜度，已拒单"
+    age = now_ms - ts
+    if age < -QUOTE_FUTURE_SKEW_MS:
+        return False, "报价时间晚于当前时间，疑似异常，已拒单"
+    if session_state == "open":
+        if age > QUOTE_MAX_AGE_MS:
+            return False, (
+                f"盘中报价已过期（{max(0, age) // 1000} 秒前，超过 {QUOTE_MAX_AGE_MS // 1000} 秒），"
+                "请刷新行情后再下单"
+            )
+    elif age > QUOTE_OFFHOURS_MAX_AGE_MS:
+        return False, "报价时间过旧（超过 4 天），请刷新行情后再下单"
+    return True, ""
+
+
+def evaluate_market_red_light(
+    market_overview: dict[str, Any] | None,
+    sim_summary: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """大盘/短线情绪任一层红灯即返回 (True, 原因)；缺少大盘数据或门控模块时不阻断。"""
+    if entry_gates is None or market_overview is None:
+        return False, ""
+    gate_res = entry_gates.evaluate_entry_gates(market_overview, None, sim_summary=sim_summary)
+    red = [
+        g
+        for g in (gate_res.get("gates") or [])
+        if g.get("key") in ("market", "sentiment") and g.get("level") == "red"
+    ]
+    if not red:
+        return False, ""
+    return True, "；".join(f"{g['label']}：{g['summary']}" for g in red)
+
+
+def _is_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _risk_blocked(
+    reasons: list[str],
+    *,
+    limit: bool = False,
+    kind: str = "hard",
+    quote: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    q = quote if isinstance(quote, dict) else {}
+    return {
+        "allowed": False,
+        "risk_level": "blocked",
+        "scale_factor": 1.0,
+        "drawdown_pct": 0.0,
+        "projected_position_pct": 0.0,
+        "reasons": list(reasons),
+        "warnings": [],
+        "limit_blocked": limit,
+        "hard_blocked": True,
+        "soft_blocked": False,
+        "soft_reasons": [],
+        "overridden": [],
+        "block_kind": kind,
+        "quote_ts": q.get("quote_ts"),
+        "quote_source": q.get("source"),
+    }
+
+
 def evaluate_sim_trade_risk(
     account: dict[str, Any],
     *,
@@ -894,47 +1091,75 @@ def evaluate_sim_trade_risk(
     total_equity: float | None = None,
     sector: str = "",
     held_sectors: list[str] | tuple[str, ...] = (),
+    strict_quote: bool = False,
+    now_ms: int | None = None,
+    session_state: str | None = None,
+    market_overview: dict[str, Any] | None = None,
+    force_override: bool = False,
 ) -> dict[str, Any]:
-    """整合 RQAlpha 一字涨跌停拦截与 vn.py 事前风控闸门，用于模拟下单前校验。"""
+    """整合 RQAlpha 一字涨跌停拦截与 vn.py 事前风控闸门，用于模拟下单前校验。
+
+    硬护栏（涨跌停/停牌/盘口缺失或过期/单票上限/回撤熔断/单日笔数，ai 与 manual 均强制拦截，不可被 force_override 绕过）；
+    软护栏（大盘红灯禁买、新开仓低于最低开仓额）仅当 force_override=True 时放行，并在 `overridden` 中列出供审计。
+    `strict_quote=True` 为 HTTP 下单模式：必须带齐盘口 OHLC/昨收/成交量，且 quote_ts 须满足新鲜度要求。
+    """
     clean_side = str(side or "").strip().lower()
     code = _validate_thscode(thscode)
     q = quote if isinstance(quote, dict) else {}
     stock_name = str(q.get("name") or (account.get("positions") or {}).get(code, {}).get("name") or "")
 
-    # 1. RQAlpha 一字涨跌停 / 停牌检查（仅在拿到盘口 OHLC 与昨收时严格校验）
+    if strict_quote:
+        if not q:
+            return _risk_blocked(
+                ["未取得实时盘口，无法校验涨跌停与停牌，已拒单（请稍后重试）"], kind="no_quote", quote=q
+            )
+        ok_fresh, why = check_quote_freshness(
+            q,
+            now_ms=int(now_ms if now_ms is not None else datetime.now(SH_TZ).timestamp() * 1000),
+            session_state=session_state,
+        )
+        if not ok_fresh:
+            return _risk_blocked([why], kind="stale_quote", quote=q)
+        missing = []
+        if not (_is_num(q.get("prev_close")) and float(q["prev_close"]) > 0):
+            missing.append("昨收")
+        for key, label in (("open", "开盘价"), ("high", "最高价"), ("low", "最低价"), ("volume", "成交量")):
+            if not (_is_num(q.get(key)) and float(q[key]) >= 0):
+                missing.append(label)
+        if missing:
+            return _risk_blocked(
+                [f"盘口数据不完整（缺少{'、'.join(missing)}），无法校验涨跌停与停牌，已拒单"],
+                kind="incomplete_quote",
+                quote=q,
+            )
+
+    # 1. RQAlpha 一字涨跌停 / 停牌检查
     op = q.get("open")
     hp = q.get("high")
     lp = q.get("low")
     pc = q.get("prev_close")
     vol = q.get("volume")
-    if (
-        isinstance(op, (int, float)) and op > 0
-        and isinstance(pc, (int, float)) and pc > 0
-        and isinstance(hp, (int, float)) and hp > 0
-        and isinstance(lp, (int, float)) and lp > 0
-    ):
-        vol_val = float(vol) if isinstance(vol, (int, float)) and vol >= 0 else 1.0
+    has_ohlc = all(_is_num(x) and float(x) > 0 for x in (op, pc, hp, lp))
+    if strict_quote or has_ohlc:
+        if not (_is_num(vol) and float(vol) >= 0):
+            # 不再把缺失成交量默认为 1.0，避免无量停牌股被放行
+            return _risk_blocked(
+                ["RQAlpha 撮合边界拦截：盘口缺少成交量，无法确认是否停牌"], limit=True, kind="no_volume", quote=q
+            )
         ok_exec, exec_reason = trade_guard.check_bar_execution(
             side=clean_side,
             open_price=float(op),
             high_price=float(hp),
             low_price=float(lp),
-            volume=vol_val,
-            prev_close=float(pc),
+            volume=float(vol),
+            prev_close=float(pc) if _is_num(pc) else None,
             code=code,
             name=stock_name,
         )
         if not ok_exec:
-            return {
-                "allowed": False,
-                "risk_level": "blocked",
-                "scale_factor": 1.0,
-                "drawdown_pct": 0.0,
-                "projected_position_pct": 0.0,
-                "reasons": [f"RQAlpha 撮合边界拦截：{exec_reason}"],
-                "warnings": [],
-                "limit_blocked": True,
-            }
+            return _risk_blocked(
+                [f"RQAlpha 撮合边界拦截：{exec_reason}"], limit=True, kind="limit_or_suspended", quote=q
+            )
 
     if clean_side != "buy":
         return {
@@ -946,6 +1171,12 @@ def evaluate_sim_trade_risk(
             "reasons": [],
             "warnings": [],
             "limit_blocked": False,
+            "hard_blocked": False,
+            "soft_blocked": False,
+            "soft_reasons": [],
+            "overridden": [],
+            "quote_ts": q.get("quote_ts"),
+            "quote_source": q.get("source"),
         }
 
     # 2. vn.py 事前风控闸门（单票上限、单日笔数上限、板块上限、账户回撤缩容/熔断）
@@ -975,6 +1206,32 @@ def evaluate_sim_trade_risk(
         held_sectors=held_sectors,
     )
     gate["limit_blocked"] = False
+    gate["hard_blocked"] = not gate["allowed"]
+    gate["soft_blocked"] = False
+    gate["soft_reasons"] = []
+    gate["overridden"] = []
+    gate["quote_ts"] = q.get("quote_ts")
+    gate["quote_source"] = q.get("source")
+
+    # 3. 软护栏：大盘红灯禁买 / 新开仓最低金额（仅 force_override=True 可放行并留痕）
+    soft: list[str] = []
+    red_blocked, red_reason = evaluate_market_red_light(market_overview)
+    if red_blocked:
+        soft.append(f"大盘门控红灯禁买：{red_reason}")
+    if strict_quote and not existing_pos and Decimal(str(round(planned_amt, 2))) < MIN_PROPOSAL_ORDER_AMOUNT:
+        soft.append(
+            f"新开仓金额 {planned_amt:.2f} 元低于最低开仓额 {MIN_PROPOSAL_ORDER_AMOUNT:.0f} 元（防 5 元最低佣金高摩擦）"
+        )
+    if soft:
+        gate["soft_reasons"] = soft
+        if gate["allowed"] and force_override:
+            gate["overridden"] = soft
+            gate["warnings"] = list(gate.get("warnings") or []) + [f"已显式 force_override 放行：{s}" for s in soft]
+        elif gate["allowed"]:
+            gate["allowed"] = False
+            gate["soft_blocked"] = True
+            gate["risk_level"] = "blocked"
+            gate["reasons"] = list(gate.get("reasons") or []) + soft
     return gate
 
 
@@ -1009,22 +1266,9 @@ def generate_ai_proposals(
         min_order_dec = MIN_PROPOSAL_ORDER_AMOUNT
 
     # 仅检查大盘与短线情绪两层：任一层红灯即冻结新开仓提案（绝不拦截卖出）
-    market_blocked = False
-    market_block_reason = ""
-    if entry_gates is not None and market_overview is not None:
-        gate_res = entry_gates.evaluate_entry_gates(
-            market_overview, None, sim_summary=view["summary"]
-        )
-        red_market_gates = [
-            g
-            for g in (gate_res.get("gates") or [])
-            if g.get("key") in ("market", "sentiment") and g.get("level") == "red"
-        ]
-        if red_market_gates:
-            market_blocked = True
-            market_block_reason = "；".join(
-                f"{g['label']}：{g['summary']}" for g in red_market_gates
-            )
+    market_blocked, market_block_reason = evaluate_market_red_light(
+        market_overview, view["summary"]
+    )
 
     sell_proposals: list[dict[str, Any]] = []
     held_codes = set()
