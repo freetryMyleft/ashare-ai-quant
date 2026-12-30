@@ -55,14 +55,8 @@ export function initDashboardCore() {
     const RISK_STATE_KEY = "hithink_dashboard_risk_state_v1";
     // SAG 最多 8 秒，Neon CLI 最多 60 秒，另留进程清理和响应时间。
     const EXPLANATION_TIMEOUT_MS = 75000;
-    const WATCHLIST_SEEDS = [
-      ["hithink_dashboard_watchlist_seed_20261217_v1", ["601727.SH", "600930.SH", "002039.SZ"]],
-      ["hithink_dashboard_watchlist_seed_20261225_v1", ["000888.SZ", "159327.SZ", "603228.SH", "600693.SH"]],
-    ];
-    const DEFAULT_WATCHLIST = Array.from(new Set([
-      "518850.SH", "002195.SZ", "002685.SZ", "000981.SZ", "600519.SH", "300033.SZ",
-      ...WATCHLIST_SEEDS.flatMap(([, codes]) => codes),
-    ]));
+    const WATCHLIST_SEEDS = [];
+    const DEFAULT_WATCHLIST = ["600519.SH", "518850.SH", "300033.SZ"];
     let archive = null;
     if (!REVIEW_MODE) {
       try {

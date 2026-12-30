@@ -14,10 +14,11 @@ dashboard/.real-trades.jsonl
 Financial-API/
 .playwright-cli/
 
-# Python 与系统垃圾文件
+# Python、IDE 与系统垃圾文件
 __pycache__/
 *.py[cod]
 .DS_Store
+.idea/
 .env
 .env.*
 
@@ -26,6 +27,7 @@ dashboard/.kronos-env/
 dashboard/.kronos-repo/
 dashboard/frontend/node_modules/
 
-# Open-Core 私留策略内核与演示输出
+# Open-Core 私留策略内核、实验记录与演示输出
 dashboard/.private-core/
+decisions.tsv
 output/

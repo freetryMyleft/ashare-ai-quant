@@ -431,5 +431,66 @@ class TestAsOfPassthrough(unittest.TestCase):
             httpd.server_close()
 
 
+class TestBuildDemoAssetsGuardrails(unittest.TestCase):
+    """_build_demo_assets_from_dist() 产物生成与敏感内容拦截门禁单测。"""
+
+    def _make_dist(self, root: Path, *, js_content: str, html_content: str | None = None) -> tuple[Path, Path]:
+        dist_dir = root / "dist"
+        docs_dir = root / "docs"
+        (dist_dir / "assets").mkdir(parents=True)
+        docs_dir.mkdir(parents=True)
+        (dist_dir / "assets" / "app.js").write_text(js_content, encoding="utf-8")
+        html = html_content if html_content is not None else (
+            '<!doctype html><html><head><script type="module" src="./assets/app.js"></script></head>'
+            '<body><a href="/?review=1">复盘</a>'
+            '<label>飞书自定义机器人 Webhook</label>'
+            '<input placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />'
+            '</body></html>'
+        )
+        (dist_dir / "index.html").write_text(html, encoding="utf-8")
+        return dist_dir, docs_dir
+
+    def test_build_demo_assets_from_dist_outputs_clean_html_and_js(self) -> None:
+        js_src = 'const WATCHLIST_SEEDS=[];const DEFAULT_WATCHLIST=["600519.SH","518850.SH","300033.SZ"];const label="Webhook";'
+        with tempfile.TemporaryDirectory() as tmp:
+            dist_dir, docs_dir = self._make_dist(Path(tmp), js_content=js_src)
+            with (
+                mock.patch.object(build_demo, "DIST_DIR", dist_dir),
+                mock.patch.object(build_demo, "DOCS_DIR", docs_dir),
+            ):
+                html_bytes, js_bytes = build_demo._build_demo_assets_from_dist()
+
+            out_html = (docs_dir / "index.html").read_text(encoding="utf-8")
+            out_js = (docs_dir / "assets" / "app.js").read_text(encoding="utf-8")
+            self.assertGreater(html_bytes, 0)
+            self.assertEqual(js_bytes, len(js_src.encode("utf-8")))
+            self.assertEqual(out_js, js_src)
+            self.assertIn('<script src="demo-shim.js"></script>', out_html)
+            self.assertIn('href="?review=1"', out_html)
+            self.assertIn("本地部署后可在此填入自定义机器人地址", out_html)
+            self.assertIn("飞书自定义机器人提醒地址", out_html)
+            for pat in build_demo.SECRET_PATTERNS:
+                self.assertNotIn(pat, out_html.lower())
+            for code in build_demo.PRIVATE_ONLY_CODES:
+                self.assertNotIn(code, out_html)
+                self.assertNotIn(code, out_js)
+
+    def test_build_demo_assets_from_dist_rejects_private_codes_and_webhook_urls(self) -> None:
+        cases = [
+            ("private_code", 'const list=["600519.SH","002195.SZ"];'),
+            ("feishu_url", 'const hook="https://open.feishu.cn/open-apis/bot/v2/hook/secret";'),
+            ("generic_webhook_url", 'const hook="https://hooks.example.com/services/webhook/abc";'),
+        ]
+        for label, bad_js in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                dist_dir, docs_dir = self._make_dist(Path(tmp), js_content=bad_js)
+                with (
+                    mock.patch.object(build_demo, "DIST_DIR", dist_dir),
+                    mock.patch.object(build_demo, "DOCS_DIR", docs_dir),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        build_demo._build_demo_assets_from_dist()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2641,60 +2641,27 @@ def scan_demo_data(demo_data: dict[str, Any]) -> tuple[list[str], list[str], boo
 
 
 def _build_demo_assets_from_dist() -> tuple[int, int]:
-    """从 dashboard/dist 构建 docs/index.html 与 docs/assets，并彻底剔除硬编码自选种子。"""
+    """从 dashboard/dist 复制构建 docs/index.html 与 docs/assets，并校验脱敏门禁。"""
     assets_src = DIST_DIR / "assets"
     assets_dst = DOCS_DIR / "assets"
     if assets_dst.exists():
         shutil.rmtree(assets_dst)
     shutil.copytree(assets_src, assets_dst)
 
-    demo_seed_expr = (
-        '[["demo_wl_v1",["600519.SH","518850.SH","300033.SZ"]]]'
-    )
-    demo_default_expr = '["600519.SH","518850.SH","300033.SZ"]'
     js_total_bytes = 0
     for js_file in sorted(assets_dst.glob("*.js")):
         txt = js_file.read_text(encoding="utf-8")
-        # 替换 Vite 压缩后的 WATCHLIST_SEEDS（匹配 hithink_dashboard_watchlist_seed_20261217_v1 所在二维数组）
-        txt_new, n_seed = re.subn(
-            r'\[\["hithink_dashboard_watchlist_seed_20261217_v1",\[[^\]]*\]\](?:,\["hithink_dashboard_watchlist_seed_[^"]+",\[[^\]]*\]\])*\]',
-            demo_seed_expr,
-            txt,
-            count=1,
-        )
-        # 替换紧随其后的 DEFAULT_WATCHLIST 种子数组（包含私人自选代码）
-        txt_new, n_def = re.subn(
-            r'Array\.from\(new Set\(\["518850\.SH","002195\.SZ","002685\.SZ","000981\.SZ","600519\.SH","300033\.SZ",\.\.\.[A-Za-z0-9_$]+\.flatMap\(\([^)]*\)=>[A-Za-z0-9_$]+\)\]\)\)',
-            demo_default_expr,
-            txt_new,
-            count=1,
-        )
-        if n_seed == 0 or n_def == 0:
-            # 兜底：若变量名或压缩形态变化，直接用未压缩正则尝试
-            txt_new = re.sub(
-                r'const WATCHLIST_SEEDS = \[[\s\S]*?\];',
-                f'const WATCHLIST_SEEDS = {demo_seed_expr};',
-                txt_new,
-                count=1,
-            )
-            txt_new = re.sub(
-                r'const DEFAULT_WATCHLIST = Array\.from\(new Set\(\[[\s\S]*?\]\)\);',
-                f'const DEFAULT_WATCHLIST = {demo_default_expr};',
-                txt_new,
-                count=1,
-            )
-        # 严格校验脱敏后 JS 不含任何私有代码或真实 Webhook URL（前端代码允许 UI 文案中的 "Webhook" 字段名）
-        lower_js = txt_new.lower()
+        # 严格校验 JS 不含任何私有代码或真实 Webhook URL（前端代码允许 UI 文案中的 "Webhook" 字段名）
+        lower_js = txt.lower()
         url_secret_hits = [pat for pat in ("feishu.cn", "open.feishu", "larksuite") if pat in lower_js]
         if re.search(r"https?://[^\s\"'`]*webhook", lower_js):
             url_secret_hits.append("webhook_url")
-        priv_hits = [code for code in PRIVATE_ONLY_CODES if code in txt_new]
+        priv_hits = [code for code in PRIVATE_ONLY_CODES if code in txt]
         if url_secret_hits or priv_hits:
             raise RuntimeError(
                 f"docs/assets/{js_file.name} 脱敏校验失败: secrets={url_secret_hits}, priv_codes={priv_hits}"
             )
-        js_file.write_text(txt_new, encoding="utf-8")
-        js_total_bytes += len(txt_new.encode("utf-8"))
+        js_total_bytes += len(txt.encode("utf-8"))
 
     html = (DIST_DIR / "index.html").read_text(encoding="utf-8")
     shim_tag = '<script src="demo-shim.js"></script>\n  '
